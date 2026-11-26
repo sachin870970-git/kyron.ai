@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   Plus,
   MessageSquare,
@@ -6,7 +6,6 @@ import {
   Pin,
   Trash2,
   Settings,
-  Sparkles,
   ChevronDown,
   ChevronRight,
   ChevronLeft,
@@ -21,12 +20,13 @@ import {
   Cpu,
   Globe,
   Code,
-  PenTool,
+  Palette,
   BookOpen,
   Edit2,
   Zap,
   Layers,
   Activity,
+  Sparkles,
 } from 'lucide-react';
 import { KyronLogo } from './KyronLogo';
 import { AIMode, ChatSession, WorkspaceTab } from '../types';
@@ -59,62 +59,53 @@ const AI_STUDIO_TOOLS: {
   label: string;
   description: string;
   icon: React.ReactNode;
-  badge?: string;
-  badgeColor?: string;
 }[] = [
   {
     id: 'image-studio',
     label: 'Image Studio',
-    description: '4K Diffusion, Styles & Inpainting',
-    icon: <ImageIcon className="w-4 h-4 text-rose-400" />,
-    badge: '4K',
-    badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+    description: 'Diffusion, Styles & Editing',
+    icon: <ImageIcon className="w-4 h-4 text-rose-500" />,
   },
   {
     id: 'video-studio',
     label: 'Video Studio',
-    description: 'Cinematic Camera Vectors',
-    icon: <Film className="w-4 h-4 text-purple-400" />,
-    badge: 'HD',
-    badgeColor: 'bg-purple-500/20 text-purple-300 border-purple-500/30',
+    description: 'Storyboards & Camera Vectors',
+    icon: <Film className="w-4 h-4 text-violet-500" />,
   },
   {
     id: 'video-editor',
     label: 'Video Editor',
     description: 'Timeline, Trim & Subtitles',
-    icon: <Scissors className="w-4 h-4 text-pink-400" />,
+    icon: <Scissors className="w-4 h-4 text-fuchsia-500" />,
   },
   {
     id: 'multiverse',
-    label: 'Multiverse Simulator',
-    description: '3D Parallel Cosmos Engine',
-    icon: <Orbit className="w-4 h-4 text-cyan-400" />,
-    badge: '3D',
-    badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+    label: 'Multiverse Lab',
+    description: 'Parallel Model Council',
+    icon: <Orbit className="w-4 h-4 text-cyan-500" />,
   },
   {
     id: 'scientific-engine',
     label: 'Scientific Engine',
-    description: 'ISA Physics, Heat & Live Telemetry',
-    icon: <Calculator className="w-4 h-4 text-emerald-400" />,
-    badge: 'ISA',
-    badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+    description: 'Math Proofs & Physics',
+    icon: <Calculator className="w-4 h-4 text-emerald-500" />,
   },
   {
     id: 'privacy-center',
     label: 'Privacy Vault',
-    description: 'Local-First Zero Data Exposure',
-    icon: <Lock className="w-4 h-4 text-amber-400" />,
+    description: 'Local-First Session Controls',
+    icon: <Lock className="w-4 h-4 text-amber-500" />,
   },
 ];
 
 const COGNITIVE_MODES: { id: AIMode; label: string; icon: React.ReactNode }[] = [
-  { id: 'immediate', label: 'Ultra-Fast', icon: <Zap className="w-3.5 h-3.5 text-emerald-400" /> },
-  { id: 'deep-reasoning', label: 'Reasoning', icon: <Cpu className="w-3.5 h-3.5 text-violet-400" /> },
-  { id: 'research', label: 'Web Research', icon: <Globe className="w-3.5 h-3.5 text-sky-400" /> },
-  { id: 'code', label: 'Coding', icon: <Code className="w-3.5 h-3.5 text-amber-400" /> },
-  { id: 'writing', label: 'Prose', icon: <PenTool className="w-3.5 h-3.5 text-fuchsia-400" /> },
-  { id: 'study', label: 'Socratic Tutor', icon: <BookOpen className="w-3.5 h-3.5 text-blue-400" /> },
+  { id: 'immediate', label: 'Instant', icon: <Zap className="w-3.5 h-3.5 text-cyan-500" /> },
+  { id: 'standard', label: 'Fast', icon: <Sparkles className="w-3.5 h-3.5 text-violet-500" /> },
+  { id: 'deep-reasoning', label: 'Reasoning', icon: <Cpu className="w-3.5 h-3.5 text-violet-500" /> },
+  { id: 'research', label: 'Research', icon: <Globe className="w-3.5 h-3.5 text-emerald-500" /> },
+  { id: 'code', label: 'Coding', icon: <Code className="w-3.5 h-3.5 text-amber-500" /> },
+  { id: 'creative', label: 'Creative', icon: <Palette className="w-3.5 h-3.5 text-fuchsia-500" /> },
+  { id: 'study', label: 'Study', icon: <BookOpen className="w-3.5 h-3.5 text-sky-500" /> },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -135,20 +126,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   userPlan = 'pro',
   onOpenSubscription,
   onOpenAdmin,
-  dailyQuotaUsed = 12,
+  dailyQuotaUsed = 0,
   dailyQuotaLimit = 20,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
 
-  // Expandable AI Tools state with localStorage persistence
   const [isAiToolsExpanded, setIsAiToolsExpanded] = useState<boolean>(() => {
     try {
       const stored = localStorage.getItem('ultimate_ai_tools_expanded');
-      return stored !== null ? stored === 'true' : true;
+      return stored !== null ? stored === 'true' : false;
     } catch {
-      return true;
+      return false;
     }
   });
 
@@ -184,7 +174,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (onSelectWorkspaceTab) {
       onSelectWorkspaceTab(toolId);
     }
-    // Auto-close on mobile screen
     if (window.innerWidth < 768) {
       onToggleOpen();
     }
@@ -200,7 +189,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  // Render individual session item
   const renderSessionItem = (session: ChatSession) => {
     const isActive = session.id === activeSessionId && activeWorkspaceTab === 'chat';
     const isEditing = editingSessionId === session.id;
@@ -209,16 +197,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div
         key={session.id}
         onClick={() => !isEditing && handleSessionClick(session.id)}
-        className={`group relative flex items-center justify-between px-2.5 py-2 rounded-xl text-left cursor-pointer transition-all ${
+        className={`group relative flex items-center justify-between px-2.5 py-2 rounded-xl text-left cursor-pointer transition-colors ${
           isActive
-            ? 'bg-indigo-600/20 text-white border border-indigo-500/40 shadow-sm'
-            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/80 border border-transparent'
+            ? 'bg-violet-600/12 dark:bg-violet-600/20 text-violet-900 dark:text-white border border-violet-300 dark:border-violet-500/40'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-900/80 border border-transparent'
         }`}
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <MessageSquare
             className={`w-3.5 h-3.5 shrink-0 transition-colors ${
-              isActive ? 'text-indigo-400' : 'text-slate-500 group-hover:text-slate-300'
+              isActive ? 'text-violet-600 dark:text-cyan-400' : 'text-slate-400 dark:text-slate-500'
             }`}
           />
           {isEditing ? (
@@ -229,41 +217,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onChange={(e) => setEditingTitle(e.target.value)}
                 onBlur={() => saveEditing(session.id)}
                 autoFocus
-                className="w-full bg-slate-900 border border-indigo-500 rounded px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                className="w-full bg-white dark:bg-slate-900 border border-violet-500 rounded px-1.5 py-0.5 text-xs text-slate-900 dark:text-white focus:outline-none"
               />
             </form>
           ) : (
-            <span className="text-xs truncate font-medium">{session.title || 'Untitled Session'}</span>
+            <span className="text-xs truncate font-medium">{session.title || 'New Conversation'}</span>
           )}
         </div>
 
-        {/* Hover Action Controls */}
-        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+        <div className="flex items-center gap-0.5 opacity-80 md:opacity-0 md:group-hover:opacity-100 transition-opacity shrink-0">
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               onTogglePin(session.id);
             }}
-            className={`p-1 rounded hover:bg-slate-800 ${
-              session.isPinned ? 'text-amber-400' : 'text-slate-400 hover:text-slate-200'
+            className={`p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer ${
+              session.isPinned ? 'text-amber-500' : 'text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
-            title={session.isPinned ? 'Unpin' : 'Pin to top'}
+            title={session.isPinned ? 'Unpin' : 'Pin chat'}
           >
             <Pin className="w-3 h-3" />
           </button>
           <button
+            type="button"
             onClick={(e) => startEditing(session, e)}
-            className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200"
-            title="Rename"
+            className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            title="Rename chat"
           >
             <Edit2 className="w-3 h-3" />
           </button>
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               onDeleteSession(session.id);
             }}
-            className="p-1 rounded hover:bg-rose-950/50 text-slate-400 hover:text-rose-400"
+            className="p-1.5 rounded hover:bg-rose-500/15 text-slate-400 hover:text-rose-500 cursor-pointer"
             title="Delete chat"
           >
             <Trash2 className="w-3 h-3" />
@@ -273,54 +263,63 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  // Compact Rail View on Desktop when collapsed
   if (!isOpen) {
     return (
-      <div className="hidden md:flex flex-col items-center py-4 px-2 w-16 bg-slate-950 border-r border-slate-800/80 shrink-0 justify-between select-none">
+      <div className="hidden md:flex flex-col items-center py-4 px-2 w-16 bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800/80 shrink-0 justify-between select-none">
         <div className="flex flex-col items-center gap-3">
           <button
+            type="button"
             onClick={onToggleOpen}
             aria-label="Expand sidebar"
-            className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 hover:text-white transition-colors"
+            className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
             title="Expand sidebar"
           >
             <ChevronRight className="w-4 h-4" />
           </button>
 
           <button
+            type="button"
             onClick={() => onNewChat(currentMode)}
             aria-label="Start new chat"
-            className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/30 transition-all"
+            className="p-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white shadow-sm transition-colors cursor-pointer"
             title="New Conversation"
           >
             <Plus className="w-4 h-4" />
           </button>
 
-          <div className="w-8 h-px bg-slate-800/80 my-1" />
+          <div className="w-8 h-px bg-slate-200 dark:bg-slate-800 my-1" />
 
-          {/* Quick studio shortcuts in rail */}
           <button
+            type="button"
             onClick={() => handleToolClick('chat')}
-            className={`p-2.5 rounded-xl transition-colors ${
-              activeWorkspaceTab === 'chat' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+            className={`p-2.5 rounded-xl transition-colors cursor-pointer ${
+              activeWorkspaceTab === 'chat'
+                ? 'bg-violet-600 text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
             title="Chat Assistant"
           >
             <MessageSquare className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={() => handleToolClick('image-studio')}
-            className={`p-2.5 rounded-xl transition-colors ${
-              activeWorkspaceTab === 'image-studio' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-white'
+            className={`p-2.5 rounded-xl transition-colors cursor-pointer ${
+              activeWorkspaceTab === 'image-studio'
+                ? 'bg-rose-600 text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
             title="Image Studio"
           >
             <ImageIcon className="w-4 h-4" />
           </button>
           <button
+            type="button"
             onClick={() => handleToolClick('video-studio')}
-            className={`p-2.5 rounded-xl transition-colors ${
-              activeWorkspaceTab === 'video-studio' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
+            className={`p-2.5 rounded-xl transition-colors cursor-pointer ${
+              activeWorkspaceTab === 'video-studio'
+                ? 'bg-violet-600 text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
             title="Video Studio"
           >
@@ -331,18 +330,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex flex-col items-center gap-2">
           {onOpenSubscription && (
             <button
+              type="button"
               onClick={onOpenSubscription}
               aria-label="Subscription"
-              className="p-2.5 text-amber-400 hover:text-amber-300 rounded-xl hover:bg-slate-900 transition-colors"
+              className="p-2.5 text-amber-500 hover:text-amber-400 rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
               title="Subscription Plan"
             >
-              <Crown className="w-4 h-4 fill-amber-400" />
+              <Crown className="w-4 h-4" />
             </button>
           )}
           <button
+            type="button"
             onClick={onOpenSettings}
             aria-label="Settings"
-            className="p-2.5 text-slate-400 hover:text-white rounded-xl hover:bg-slate-900 transition-colors"
+            className="p-2.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
             title="Settings"
           >
             <Settings className="w-4 h-4" />
@@ -354,125 +355,97 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      {/* Mobile Drawer Backdrop */}
       <div
-        className="fixed inset-0 bg-black/70 backdrop-blur-sm z-40 md:hidden animate-in fade-in duration-200"
+        className="fixed inset-0 bg-black/60 backdrop-blur-sm z-40 md:hidden"
         onClick={onToggleOpen}
         aria-hidden="true"
       />
 
       <aside
         aria-label="Main navigation sidebar"
-        className="fixed md:static inset-y-0 left-0 w-72 lg:w-80 h-full bg-slate-950 border-r border-slate-800/80 flex flex-col shrink-0 select-none z-50 shadow-2xl md:shadow-none animate-in slide-in-from-left duration-200"
+        className="fixed md:static inset-y-0 left-0 w-72 lg:w-80 h-full bg-slate-50 dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800/80 flex flex-col shrink-0 select-none z-50 shadow-2xl md:shadow-none"
       >
         {/* Brand Header */}
-        <div className="p-4 border-b border-slate-800/80 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2.5">
-            <KyronLogo size={34} animated={true} />
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-black tracking-wider bg-gradient-to-r from-cyan-400 via-sky-300 to-indigo-300 bg-clip-text text-transparent font-sans">
-                  KYRON AI
-                </span>
-                <span className="text-[10px] font-mono font-semibold px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
-                  CORE
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400">Celestial Intelligence Hub</p>
-            </div>
-          </div>
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between shrink-0">
+          <KyronLogo size={34} animated={true} variant="sidebar" />
           <button
+            type="button"
             onClick={onToggleOpen}
             aria-label="Collapse sidebar"
-            className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-900 transition-colors cursor-pointer"
+            className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
             title="Collapse sidebar"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
         </div>
 
-        {/* SECTION A: New Chat Button */}
+        {/* New Chat Button */}
         <div className="p-3 pb-2 shrink-0">
           <button
+            type="button"
             onClick={() => {
               onNewChat(currentMode);
               if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
               if (window.innerWidth < 768) onToggleOpen();
             }}
-            className="w-full flex items-center justify-between py-2 px-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white font-semibold text-xs shadow-md shadow-indigo-600/25 transition-all hover:scale-[1.01] active:scale-[0.99] cursor-pointer"
+            className="w-full min-h-[40px] flex items-center justify-between py-2 px-3.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-sm transition-colors cursor-pointer"
           >
             <div className="flex items-center gap-2">
               <Plus className="w-4 h-4" />
               <span>New Chat</span>
             </div>
-            <kbd className="hidden sm:inline-block text-[10px] font-mono bg-indigo-700/60 px-1.5 py-0.5 rounded text-indigo-200">
+            <kbd className="hidden sm:inline-block text-[10px] font-mono bg-white/15 px-1.5 py-0.5 rounded text-white">
               ⌘K
             </kbd>
           </button>
         </div>
 
-        {/* SECTION C: Expandable AI Tools Menu (ONE Single Accordion Menu) */}
+        {/* Expandable AI Tools & Cognitive Modes Accordion */}
         <div className="px-3 py-1 shrink-0">
-          <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 overflow-hidden">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 overflow-hidden">
             <button
+              type="button"
               onClick={toggleAiTools}
-              className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800/60 transition-colors cursor-pointer"
+              className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
             >
               <div className="flex items-center gap-2">
-                <Layers className="w-4 h-4 text-indigo-400" />
-                <span>AI Tools & Studios</span>
-                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">
-                  {AI_STUDIO_TOOLS.length}
-                </span>
+                <Layers className="w-4 h-4 text-violet-600 dark:text-cyan-400" />
+                <span>AI Studios &amp; Modes</span>
               </div>
-              <div className="flex items-center gap-1 text-slate-400">
-                {isAiToolsExpanded ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
-              </div>
+              {isAiToolsExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              )}
             </button>
 
-            {/* Collapsible Submenu */}
             {isAiToolsExpanded && (
-              <div className="p-1.5 pt-0 space-y-0.5 border-t border-slate-800/60 bg-slate-950/60 animate-in fade-in duration-150">
+              <div className="p-1.5 pt-1 space-y-0.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
                 {AI_STUDIO_TOOLS.map((tool) => {
                   const isActive = activeWorkspaceTab === tool.id;
                   return (
                     <button
                       key={tool.id}
+                      type="button"
                       onClick={() => handleToolClick(tool.id)}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition-all cursor-pointer ${
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                         isActive
-                          ? 'bg-slate-800 text-white font-medium border border-indigo-500/40'
-                          : 'text-slate-300 hover:text-white hover:bg-slate-900'
+                          ? 'bg-violet-600/15 text-violet-900 dark:text-white font-medium border border-violet-300 dark:border-violet-500/40'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-900 border border-transparent'
                       }`}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="shrink-0">{tool.icon}</span>
-                        <div className="truncate">
-                          <p className="text-xs font-medium leading-none">{tool.label}</p>
-                          <p className="text-[10px] text-slate-500 truncate mt-0.5">{tool.description}</p>
-                        </div>
+                      <span className="shrink-0">{tool.icon}</span>
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium leading-none">{tool.label}</p>
+                        <p className="text-[10px] text-slate-500 truncate mt-0.5">{tool.description}</p>
                       </div>
-                      {tool.badge && (
-                        <span
-                          className={`text-[9px] font-mono px-1.5 py-0.2 rounded border font-semibold ${
-                            tool.badgeColor || 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
-                        >
-                          {tool.badge}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
 
-                {/* Inline Cognitive Mode Selector */}
-                <div className="pt-2 mt-1 border-t border-slate-800/60 px-1 pb-1">
-                  <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-                    Cognitive Mode
+                <div className="pt-2 mt-1 border-t border-slate-200 dark:border-slate-800 px-1 pb-1">
+                  <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">
+                    AI Modes
                   </p>
                   <div className="grid grid-cols-2 gap-1">
                     {COGNITIVE_MODES.map((m) => {
@@ -480,14 +453,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       return (
                         <button
                           key={m.id}
+                          type="button"
                           onClick={() => {
                             onModeSelect(m.id);
                             if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
                           }}
-                          className={`flex items-center gap-1.5 p-1 rounded-md text-[11px] transition-colors cursor-pointer ${
+                          className={`flex items-center gap-1.5 p-1.5 rounded-md text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                             isModeActive
-                              ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40 font-medium'
-                              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                              ? 'bg-violet-600/15 dark:bg-violet-600/30 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-500/40 font-semibold'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-900'
                           }`}
                         >
                           <span className="shrink-0">{m.icon}</span>
@@ -502,27 +476,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* SECTION B: Chat History (Search & Conversations) */}
+        {/* Search Chat History */}
         <div className="px-3 pt-2 pb-1 shrink-0">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-500" />
+            <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search chat history..."
+              placeholder="Search chats..."
               aria-label="Search conversation history"
-              className="w-full bg-slate-900/80 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
+              className="w-full bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-violet-500"
             />
           </div>
         </div>
 
         {/* Scrollable Chat Sessions List */}
         <div className="flex-1 overflow-y-auto px-2 py-1 space-y-3 min-h-0">
-          {/* Pinned Chats */}
           {pinnedSessions.length > 0 && (
             <div>
-              <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-semibold text-amber-400/90 uppercase tracking-wider">
+              <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 uppercase tracking-wider">
                 <Pin className="w-3 h-3" />
                 <span>Pinned ({pinnedSessions.length})</span>
               </div>
@@ -532,15 +505,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           )}
 
-          {/* Recent Chats */}
           <div>
-            <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider flex items-center justify-between">
-              <span>Recent Chats ({regularSessions.length})</span>
+            <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+              Recent Chats ({regularSessions.length})
             </div>
             <div className="space-y-0.5 mt-0.5">
               {regularSessions.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-slate-500">
-                  {searchQuery ? 'No matching conversations' : 'No chats yet. Start a new conversation!'}
+                  {searchQuery ? 'No matching conversations' : 'No chats yet. Start a conversation.'}
                 </div>
               ) : (
                 regularSessions.map((session) => renderSessionItem(session))
@@ -549,84 +521,72 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* SECTION D & E: User Profile, Daily Quotas & Settings */}
-        <footer className="p-3 border-t border-slate-800/80 bg-slate-950/95 shrink-0 flex flex-col gap-2">
-          {/* Daily Quota Indicator Bar */}
-          <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-2.5">
+        {/* Bottom Quota & Controls */}
+        <footer className="p-3 border-t border-slate-200 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-950 shrink-0 flex flex-col gap-2">
+          <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
             <div className="flex items-center justify-between text-[11px] mb-1">
-              <span className="text-slate-400 flex items-center gap-1">
-                <Activity className="w-3 h-3 text-indigo-400" />
-                <span>Daily Quota</span>
+              <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Activity className="w-3 h-3 text-violet-600 dark:text-cyan-400" />
+                <span>Daily Usage</span>
               </span>
-              <span className="font-mono font-semibold text-slate-200">
-                {userPlan === 'ultra' ? 'Unlimited' : `${dailyQuotaUsed} / ${dailyQuotaLimit}`}
+              <span className="font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200">
+                {userPlan === 'premium' || userPlan === 'ultra' || userPlan === 'ultra-max' ? 'Unlimited' : `${dailyQuotaUsed} / ${dailyQuotaLimit}`}
               </span>
             </div>
-            {userPlan !== 'ultra' && (
-              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            {userPlan !== 'premium' && userPlan !== 'ultra' && userPlan !== 'ultra-max' && (
+              <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 <div
                   className={`h-full transition-all rounded-full ${
                     dailyQuotaUsed >= dailyQuotaLimit
                       ? 'bg-rose-500'
-                      : dailyQuotaUsed / dailyQuotaLimit > 0.75
+                      : dailyQuotaUsed / Math.max(1, dailyQuotaLimit) > 0.75
                       ? 'bg-amber-500'
-                      : 'bg-indigo-500'
+                      : 'bg-violet-600'
                   }`}
-                  style={{ width: `${Math.min(100, (dailyQuotaUsed / dailyQuotaLimit) * 100)}%` }}
+                  style={{ width: `${Math.min(100, (dailyQuotaUsed / Math.max(1, dailyQuotaLimit)) * 100)}%` }}
                 />
               </div>
             )}
           </div>
 
-          {/* User Plan Card */}
           {onOpenSubscription && (
             <button
+              type="button"
               onClick={onOpenSubscription}
-              className="w-full flex items-center justify-between p-2 rounded-xl bg-gradient-to-r from-amber-500/10 via-rose-500/10 to-indigo-500/10 border border-amber-500/30 hover:border-amber-500/60 transition-all text-left group cursor-pointer"
+              className="w-full flex items-center justify-between p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/50 transition-colors text-left cursor-pointer"
             >
               <div className="flex items-center gap-2">
-                <div className="w-6 h-6 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center">
-                  <Crown className="w-3.5 h-3.5 fill-amber-400" />
-                </div>
-                <div>
-                  <div className="text-[11px] font-bold text-white capitalize">{userPlan} Plan Active</div>
-                  <div className="text-[10px] text-slate-400">High-speed priority models</div>
-                </div>
+                <Crown className="w-4 h-4 text-amber-500" />
+                <span className="text-[11px] font-bold text-slate-900 dark:text-white capitalize">
+                  {userPlan} Plan
+                </span>
               </div>
-              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/20 text-amber-300">
+              <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                 {userPlan === 'free' ? 'UPGRADE' : 'MANAGE'}
               </span>
             </button>
           )}
 
-          {/* Bottom Settings & Admin Bar */}
-          <div className="flex items-center justify-between pt-1">
+          <div className="flex items-center justify-between pt-0.5">
             <button
+              type="button"
               onClick={onOpenSettings}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-slate-900 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
             >
-              <Settings className="w-3.5 h-3.5 text-slate-400" />
+              <Settings className="w-3.5 h-3.5" />
               <span>Settings</span>
             </button>
 
             {onOpenAdmin && (
               <button
+                type="button"
                 onClick={onOpenAdmin}
-                className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs text-rose-300 hover:text-rose-200 hover:bg-rose-950/30 transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-rose-600 dark:text-rose-300 hover:bg-rose-500/10 transition-colors cursor-pointer"
               >
-                <ShieldAlert className="w-3 h-3 text-rose-400" />
+                <ShieldAlert className="w-3.5 h-3.5" />
                 <span>Admin</span>
               </button>
             )}
-          </div>
-
-          {/* Creator Attribution */}
-          <div className="pt-2 border-t border-slate-800/60 flex items-center justify-between text-[11px] text-slate-400 px-1">
-            <span className="flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>Created by <strong className="text-slate-200 font-semibold">Sachin</strong></span>
-            </span>
-            <span className="text-[10px] text-indigo-300 font-mono font-medium">Gemini AI Engine</span>
           </div>
         </footer>
       </aside>

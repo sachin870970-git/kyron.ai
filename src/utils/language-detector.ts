@@ -32,7 +32,10 @@ const HINGLISH_KEYWORDS = new Set([
   'baad', 'sath', 'saath', 'madad', 'madat', 'kripya', 'dhanyawad', 'shukriya',
   'alvida', 'zindagi', 'waqt', 'samay', 'seekhna', 'seekhni', 'bata', 'dikhao',
   'lagta', 'lagti', 'hoga', 'hogi', 'yaar', 'bhaiya', 'didi', 'apna', 'apni',
-  'apne', 'sab', 'sabko', 'kaunsa', 'kaunsi', 'kaise ho', 'kya haal', 'bhaijaan'
+  'apne', 'sab', 'sabko', 'kaunsa', 'kaunsi', 'tumhe', 'tujhe', 'kisne', 'banaya',
+  'matlab', 'kyunki', 'isliye', 'lekin', 'abhi', 'aaj', 'kal', 'sunao', 'likho',
+  'chalo', 'samjha', 'karenge', 'karunga', 'karungi', 'sikhao', 'padhao', 'dikha',
+  'badhiya', 'badiya', 'haal', 'chal', 'kisko', 'kaha', 'milte', 'phir',
 ]);
 
 /**
@@ -80,11 +83,11 @@ export function detectPromptLanguage(text: string, selectedSpeechLang?: string):
   // Also check two-word colloquialisms (e.g. "kya hai", "kaise ho", "batao na")
   const lowerTrimmed = trimmed.toLowerCase();
   const hasHinglishPhrase =
-    /\b(kaise ho|kya hai|kya hal|kya chal|batao na|suno na|mujhe batao|kuch batao|karna hai|karein kya|theek hai|accha hai|kya kare)\b/i.test(
+    /\b(kaise ho|kya hai|kya hal|kya chal|batao na|suno na|mujhe batao|kuch batao|karna hai|karein kya|theek hai|accha hai|kya kare|kisne banaya)\b/i.test(
       lowerTrimmed
     );
 
-  if (hinglishWordCount >= 1 || hasHinglishPhrase || selectedSpeechLang === 'hi-Latn' || selectedSpeechLang === 'en-IN') {
+  if (hinglishWordCount >= 1 || hasHinglishPhrase || selectedSpeechLang === 'hi-Latn') {
     return {
       detectedLanguage: 'hinglish',
       // Strict User Directive: Spoken in Hinglish -> Caption in Hinglish!

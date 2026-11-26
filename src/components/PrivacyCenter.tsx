@@ -75,6 +75,7 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
   }>({ localStorageKb: 0, sessionsCount: 0, cachedImagesKb: 0 });
 
   const [notification, setNotification] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'chats' | 'all' | null>(null);
 
   const calculateStorage = () => {
     let totalLength = 0;
@@ -129,21 +130,28 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
   };
 
   const handlePurgeChats = () => {
-    if (window.confirm('Are you sure you want to purge all local conversation histories? This action is irreversible.')) {
-      localStorage.removeItem('ultimate_ai_sessions_v1');
-      calculateStorage();
-      setNotification('All conversation histories purged from client memory.');
-      setTimeout(() => setNotification(null), 3000);
+    if (confirmAction !== 'chats') {
+      setConfirmAction('chats');
+      return;
     }
+    localStorage.removeItem('ultimate_ai_sessions_v1');
+    localStorage.removeItem('ultimate_ai_sessions_v2');
+    calculateStorage();
+    setConfirmAction(null);
+    setNotification('All conversation histories purged from client memory.');
+    setTimeout(() => setNotification(null), 3000);
   };
 
   const handlePurgeAllLocalData = () => {
-    if (window.confirm('CRITICAL: Purge all local preferences, keys, history, and cached media? You will be reset to a clean slate.')) {
-      localStorage.clear();
-      calculateStorage();
-      setNotification('Client device wiped cleanly of all KYRON AI local footprints.');
-      setTimeout(() => setNotification(null), 3000);
+    if (confirmAction !== 'all') {
+      setConfirmAction('all');
+      return;
     }
+    localStorage.clear();
+    calculateStorage();
+    setConfirmAction(null);
+    setNotification('Client device wiped cleanly of all KYRON AI local footprints.');
+    setTimeout(() => setNotification(null), 3000);
   };
 
   return (
@@ -509,27 +517,41 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={handlePurgeChats}
               className="p-4 rounded-2xl bg-slate-950 border border-slate-800 hover:border-amber-800/50 text-left transition-all flex flex-col justify-between group cursor-pointer"
             >
               <div>
                 <Trash2 className="w-5 h-5 text-amber-400 mb-2 group-hover:scale-110 transition-transform" />
-                <h4 className="text-xs font-bold text-white">Clear Chat Histories</h4>
-                <p className="text-[11px] text-slate-400 mt-1">Permanently remove all {storageUsage.sessionsCount} conversations from browser cache.</p>
+                <h4 className="text-xs font-bold text-white">
+                  {confirmAction === 'chats' ? 'Confirm Purge Chats?' : 'Clear Chat Histories'}
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Permanently remove all {storageUsage.sessionsCount} conversations from browser cache.
+                </p>
               </div>
-              <span className="text-[10px] text-amber-400 font-mono mt-3 block">Purge Chats →</span>
+              <span className="text-[10px] text-amber-400 font-mono mt-3 block">
+                {confirmAction === 'chats' ? 'Click again to confirm →' : 'Purge Chats →'}
+              </span>
             </button>
 
             <button
+              type="button"
               onClick={handlePurgeAllLocalData}
               className="p-4 rounded-2xl bg-slate-950 border border-slate-800 hover:border-rose-800/50 text-left transition-all flex flex-col justify-between group cursor-pointer"
             >
               <div>
                 <AlertTriangle className="w-5 h-5 text-rose-400 mb-2 group-hover:scale-110 transition-transform" />
-                <h4 className="text-xs font-bold text-white">Wipe All Local Footprints</h4>
-                <p className="text-[11px] text-slate-400 mt-1">Full cryptographic reset: clear all sessions, models, and cache data.</p>
+                <h4 className="text-xs font-bold text-white">
+                  {confirmAction === 'all' ? 'Confirm Full Wipe?' : 'Wipe All Local Footprints'}
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Full reset: clear all sessions, preferences, and local cache data.
+                </p>
               </div>
-              <span className="text-[10px] text-rose-400 font-mono mt-3 block">Full Device Wipe →</span>
+              <span className="text-[10px] text-rose-400 font-mono mt-3 block">
+                {confirmAction === 'all' ? 'Click again to confirm →' : 'Full Device Wipe →'}
+              </span>
             </button>
           </div>
         </div>

@@ -10,6 +10,8 @@ interface State {
   error: Error | null;
   errorInfo: ErrorInfo | null;
   copied: boolean;
+  confirmReset: boolean;
+  exportError: string | null;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -18,6 +20,8 @@ export class ErrorBoundary extends Component<Props, State> {
     error: null,
     errorInfo: null,
     copied: false,
+    confirmReset: false,
+    exportError: null,
   };
 
   public static getDerivedStateFromError(error: Error): State {
@@ -26,6 +30,8 @@ export class ErrorBoundary extends Component<Props, State> {
       error,
       errorInfo: null,
       copied: false,
+      confirmReset: false,
+      exportError: null,
     };
   }
 
@@ -65,16 +71,18 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleFactoryReset = () => {
-    if (window.confirm('Reset local storage cache? This will create a fresh session.')) {
-      try {
-        localStorage.removeItem('ultimate_ai_sessions_v2');
-        localStorage.removeItem('ultimate_ai_settings_v2');
-        localStorage.removeItem('ultimate_ai_perf_monitor_v2');
-      } catch (e) {
-        console.error('Error clearing storage:', e);
-      }
-      window.location.reload();
+    if (!this.state.confirmReset) {
+      this.setState({ confirmReset: true });
+      return;
     }
+    try {
+      localStorage.removeItem('ultimate_ai_sessions_v2');
+      localStorage.removeItem('ultimate_ai_settings_v2');
+      localStorage.removeItem('ultimate_ai_perf_monitor_v2');
+    } catch (e) {
+      console.error('Error clearing storage:', e);
+    }
+    window.location.reload();
   };
 
   private handleExportBackup = () => {
@@ -90,11 +98,11 @@ export class ErrorBoundary extends Component<Props, State> {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `ultimate-ai-emergency-backup-${Date.now()}.json`;
+      a.download = `kyron-ai-emergency-backup-${Date.now()}.json`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) {
-      alert('Unable to export backup: ' + (e as Error).message);
+      this.setState({ exportError: 'Unable to export backup: ' + (e as Error).message });
     }
   };
 
@@ -173,9 +181,13 @@ export class ErrorBoundary extends Component<Props, State> {
                 className="flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 border border-rose-800/40 text-xs font-medium transition-colors cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Clear Cache & Reset Safely</span>
+                <span>{this.state.confirmReset ? 'Click Again to Confirm Reset' : 'Clear Cache & Reset Safely'}</span>
               </button>
             </div>
+
+            {this.state.exportError && (
+              <p className="text-xs text-rose-400 mb-3">{this.state.exportError}</p>
+            )}
 
             {/* Diagnostic Footer */}
             <div className="flex items-center justify-between text-[11px] text-slate-400 border-t border-slate-800/80 pt-4">

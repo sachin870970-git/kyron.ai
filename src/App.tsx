@@ -31,10 +31,12 @@ import {
   WorkspaceTab,
   SubscriptionState,
   AdminConfig,
-  PlanTier,
-  BillingInterval,
+  ContextCompassState,
+  CreditWallet,
 } from './types';
 import { parseArtifacts, extractCitations, isImageGenerationRequest, extractImagePrompt } from './utils/ai-helpers';
+import { createDefaultCompassState, deriveContextCompass } from './utils/context-compass';
+import { buildAnswerTransparency } from './utils/answer-transparency';
 import {
   MessageSquare,
   Image as ImageIcon,
@@ -42,7 +44,6 @@ import {
   Scissors,
   Crown,
   ShieldAlert,
-  Zap,
   Settings,
   Sparkles,
   Menu,
@@ -51,8 +52,8 @@ import {
   Lock,
   ChevronDown,
   Activity,
-  BarChart2,
   Check,
+  X,
 } from 'lucide-react';
 
 const STORAGE_KEY_SESSIONS = 'ultimate_ai_sessions_v2';
@@ -67,16 +68,27 @@ const DEFAULT_SETTINGS: UserSettings = {
   voice: 'Kore',
   temperature: 0.7,
   customSystemPrompt: '',
+  preferredModel: 'gemini-3.5-flash-lite',
+  contextTurnLimit: 8,
 };
 
 const DEFAULT_SUBSCRIPTION: SubscriptionState = {
-  plan: 'pro',
+  plan: 'free',
   interval: 'monthly',
   status: 'active',
-  renewalDate: '2026-12-02',
-  dailyMessagesUsed: 12,
-  imageGenerationsUsed: 3,
-  videoGenerationsUsed: 1,
+  renewalDate: new Date(Date.now() + 30 * 86400 * 1000).toISOString().split('T')[0],
+  dailyMessagesUsed: 0,
+  imageGenerationsUsed: 0,
+  videoGenerationsUsed: 0,
+};
+
+const DEFAULT_CREDITS: CreditWallet = {
+  userId: 'guest',
+  balance: 100,
+  monthlyAllowance: 100,
+  totalSpent: 0,
+  voiceSecondsUsed: 0,
+  updatedAt: Date.now(),
 };
 
 const DEFAULT_ADMIN_CONFIG: AdminConfig = {
@@ -90,7 +102,7 @@ const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   ultraPriceYearly: 290,
   ultraDailyMessages: -1,
   ultraDailyImages: 500,
-  activeModelOverride: 'gemini-3.1-flash-lite',
+  activeModelOverride: 'gemini-3.5-flash-lite',
   maintenanceMode: false,
   watermarkConfig: {
     enabled: true,
@@ -186,6 +198,7 @@ function createInitialSession(mode: AIMode = 'immediate'): ChatSession {
     updatedAt: Date.now(),
     messages: [],
     mode,
+    compass: createDefaultCompassState(mode),
   };
 }
 
@@ -220,7 +233,9 @@ export default function App() {
   const [videoEditorInitialTitle, setVideoEditorInitialTitle] = useState<string>('');
 
   const [isLoading, setIsLoading] = useState(false);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [isArtifactPanelOpen, setIsArtifactPanelOpen] = useState(false);
   const [activeArtifact, setActiveArtifact] = useState<Artifact | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -234,7 +249,10 @@ export default function App() {
   // Authentication & Security state
   const {
     user: authUser,
+    isFirebaseSignedIn,
     activeSessions: authSessions,
+    getAuthHeaders,
+    loginWithGoogle: authGoogleLogin,
     login: authLogin,
     signup: authSignup,
     guestLogin: authGuestLogin,
@@ -245,15 +263,30 @@ export default function App() {
 
   // Unified Studio Hub dropdown open/close state
   const [isStudioDropdownOpen, setIsStudioDropdownOpen] = useState(false);
+  const [toastBanner, setToastBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Subscription state
+  const showToast = (text: string, type: 'success' | 'error' = 'success') => {
+    setToastBanner({ type, text });
+    setTimeout(() => setToastBanner(null), 4000);
+  };
+
+  // Subscription state (Strict default: 'free'; never restore stale fake paid tier without server verification)
   const [subscription, setSubscription] = useState<SubscriptionState>(() => {
     try {
       const stored = localStorage.getItem(STORAGE_KEY_SUBSCRIPTION);
-      if (stored) return { ...DEFAULT_SUBSCRIPTION, ...JSON.parse(stored) };
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        return {
+          ...DEFAULT_SUBSCRIPTION,
+          ...parsed,
+          plan: 'free',
+        };
+      }
     } catch {}
     return DEFAULT_SUBSCRIPTION;
   });
+
+  const [credits, setCredits] = useState<CreditWallet>(DEFAULT_CREDITS);
 
   // Admin settings state
   const [adminConfig, setAdminConfig] = useState<AdminConfig>(() => {
@@ -280,7 +313,7 @@ export default function App() {
     tokenCount: 0,
     ttftMs: null,
     liveTokensPerSec: 0,
-    model: 'gemini-3.1-flash-lite',
+    model: 'gemini-3.5-flash-lite',
   });
 
   const [settings, setSettings] = useState<UserSettings>(() => {
@@ -334,7 +367,7 @@ export default function App() {
         clearTimeout(saveSessionsTimeoutRef.current);
       }
     };
-  }, [sessions]);
+  }, [sessions, authUser.incognitoMode]);
 
   // Ensure sessions is never empty
   useEffect(() => {
@@ -345,7 +378,7 @@ export default function App() {
     }
   }, [sessions]);
 
-  // Sync settings to localStorage and apply theme class
+  // Sync settings to localStorage and apply Tailwind v4 dark/light theme classes properly
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
@@ -354,13 +387,31 @@ export default function App() {
     }
 
     const root = document.documentElement;
-    root.classList.remove('theme-light', 'theme-midnight', 'theme-dark');
-    if (settings.theme === 'light') {
-      root.classList.add('theme-light');
-    } else if (settings.theme === 'midnight') {
-      root.classList.add('theme-midnight');
-    } else {
-      root.classList.add('theme-dark');
+    const applyTheme = (themeSetting: UserSettings['theme']) => {
+      root.classList.remove('theme-light', 'theme-midnight', 'theme-dark', 'dark');
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const isDark =
+        themeSetting === 'dark' ||
+        themeSetting === 'midnight' ||
+        (themeSetting === 'system' && prefersDark);
+
+      if (isDark) {
+        root.classList.add('dark');
+        root.classList.add(themeSetting === 'midnight' ? 'theme-midnight' : 'theme-dark');
+      } else {
+        root.classList.add('theme-light');
+      }
+    };
+
+    applyTheme(settings.theme);
+
+    if (settings.theme === 'system' && typeof window !== 'undefined') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onChange = () => applyTheme('system');
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
     }
   }, [settings]);
 
@@ -381,6 +432,79 @@ export default function App() {
       console.error('Failed to persist admin config:', e);
     }
   }, [adminConfig]);
+
+  // Sync real server subscription & credit wallet when authenticated with Firebase
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch('/api/subscription/status', { headers });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (data.authenticated && data.subscription?.plan) {
+          setSubscription((prev) => ({
+            ...prev,
+            plan: data.subscription.plan,
+            interval: data.subscription.interval || prev.interval,
+            status: data.subscription.status || 'active',
+            renewalDate: data.subscription.renewalDate || prev.renewalDate,
+            expiryDateMs: data.subscription.expiryDateMs,
+          }));
+        } else if (!isFirebaseSignedIn) {
+          setSubscription((prev) => ({ ...prev, plan: 'free', status: 'active' }));
+        }
+        if (data.credits) {
+          setCredits(data.credits);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isFirebaseSignedIn, authUser.id, getAuthHeaders]);
+
+  // Handle redirect callback verification from Cashfree / PhonePe / Stripe
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isFirebaseSignedIn) return;
+    const params = new URLSearchParams(window.location.search);
+    const orderId = params.get('order_id');
+    const gatewayParam = params.get('payment_gateway');
+    const sessionId = params.get('session_id');
+    if (!orderId || !gatewayParam) return;
+
+    (async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+        const res = await fetch(`/api/payment/status/${encodeURIComponent(orderId)}${q}`, { headers });
+        const data = await res.json();
+        if (res.ok && data.status === 'paid') {
+          if (data.subscription?.plan) {
+            setSubscription((prev) => ({
+              ...prev,
+              plan: data.subscription.plan,
+              interval: data.subscription.interval || prev.interval,
+              status: data.subscription.status || 'active',
+              renewalDate: data.subscription.renewalDate || prev.renewalDate,
+            }));
+          }
+          if (data.credits) setCredits(data.credits);
+          showToast('Payment cryptographically verified! Your KYRON plan is now active.', 'success');
+        } else if (data.status === 'failed' || data.status === 'cancelled') {
+          showToast(data.reason || `Payment ${data.status}. Plan was not charged.`, 'error');
+        } else {
+          showToast('Payment confirmation pending with gateway. Check Wallet & Invoices shortly.', 'error');
+        }
+      } catch {
+        showToast('Could not verify payment return URL. Please check Wallet & Invoices.', 'error');
+      } finally {
+        const cleanUrl = window.location.pathname + window.location.hash;
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+    })();
+  }, [isFirebaseSignedIn, getAuthHeaders]);
 
   // Sync perf monitor preference to localStorage
   useEffect(() => {
@@ -412,31 +536,36 @@ export default function App() {
 
   const activeSession = (sessions && sessions.length > 0 ? (sessions.find((s) => s.id === activeSessionId) || sessions[0]) : null) || createInitialSession();
 
-  // Aggregated real-time session latency and speed statistics
-  const assistantMessagesWithLatency = (activeSession?.messages || []).filter(
-    (m) => m.role === 'model' && m.latency && typeof m.latency.ttftMs === 'number'
+  // Aggregated real-time session latency and error statistics (no fake defaults)
+  const modelMessages = (activeSession?.messages || []).filter((m) => m.role === 'model' && !m.isStreaming);
+  const assistantMessagesWithLatency = modelMessages.filter(
+    (m) => m.latency && typeof m.latency.ttftMs === 'number'
   );
-  const totalResponses = assistantMessagesWithLatency.length;
+  const totalResponses = modelMessages.length;
+  const errorCount = modelMessages.filter((m) => Boolean(m.error)).length;
+  const errorRatePct =
+    totalResponses > 0 ? Math.round((errorCount / totalResponses) * 1000) / 10 : 0;
+
   const avgTtftMs =
-    totalResponses > 0
+    assistantMessagesWithLatency.length > 0
       ? Math.round(
           assistantMessagesWithLatency.reduce((acc, m) => acc + (m.latency?.ttftMs || 0), 0) /
-            totalResponses
+            assistantMessagesWithLatency.length
         )
       : 0;
   const avgTokensPerSec =
-    totalResponses > 0
+    assistantMessagesWithLatency.length > 0
       ? Math.round(
           (assistantMessagesWithLatency.reduce(
             (acc, m) => acc + (m.latency?.tokensPerSec || 0),
             0
           ) /
-            totalResponses) *
+            assistantMessagesWithLatency.length) *
             10
         ) / 10
       : 0;
   const fastestTtftMs =
-    totalResponses > 0
+    assistantMessagesWithLatency.length > 0
       ? Math.min(...assistantMessagesWithLatency.map((m) => m.latency?.ttftMs || 999999))
       : 0;
   const sessionStats = {
@@ -444,10 +573,12 @@ export default function App() {
     avgTtftMs,
     avgTokensPerSec,
     fastestTtftMs: fastestTtftMs === 999999 ? 0 : fastestTtftMs,
+    errorCount,
+    errorRatePct,
   };
   const lastAssistantMessage = [...(activeSession?.messages || [])]
     .reverse()
-    .find((m) => m.role === 'model' && m.latency);
+    .find((m) => m.role === 'model' && !m.isStreaming);
 
   const handleSelectSession = (id: string) => {
     setActiveSessionId(id);
@@ -503,22 +634,379 @@ export default function App() {
     setIsLoading(false);
   };
 
+  const streamAssistantForMessages = async (
+    targetSessionId: string,
+    conversationUpToUser: Message[],
+    userPromptContent: string,
+    mode: AIMode,
+    aspectRatio: string,
+    assistantPlaceholderId: string
+  ) => {
+    setIsLoading(true);
+
+    if (mode === 'image' || isImageGenerationRequest(userPromptContent)) {
+      setSubscription((prev) => ({
+        ...prev,
+        imageGenerationsUsed: prev.imageGenerationsUsed + 1,
+      }));
+
+      try {
+        const cleanPrompt = extractImagePrompt(userPromptContent);
+        const imgRes = await fetch('/api/generate-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: cleanPrompt, aspectRatio }),
+        });
+
+        if (!imgRes.ok) {
+          const errData = await imgRes.json().catch(() => ({}));
+          throw new Error(errData.error || `Image generation failed with status ${imgRes.status}`);
+        }
+
+        const imgData = await imgRes.json();
+
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content: `Image generated for **"${cleanPrompt}"**\n\n${imgData.description || ''}`,
+                        imageOutput: {
+                          imageUrl: imgData.imageUrl,
+                          prompt: cleanPrompt,
+                          aspectRatio: imgData.aspectRatio || aspectRatio,
+                        },
+                        isStreaming: false,
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
+        setIsLoading(false);
+        return;
+      } catch (err: any) {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content: `Image generation failed: ${err.message}`,
+                        error: err.message,
+                        isStreaming: false,
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
+        setIsLoading(false);
+        return;
+      }
+    }
+
+    const requestStartTime = performance.now();
+    let ttftRecorded: number | null = null;
+    let accumulatedText = '';
+    let accumulatedGrounding: any = null;
+    let tokenCount = 0;
+    let lastRenderTimestamp = 0;
+    let activeModel = settings.preferredModel || 'gemini-3.5-flash-lite';
+
+    setLiveMetrics({
+      isStreaming: true,
+      elapsedMs: 0,
+      tokenCount: 0,
+      ttftMs: null,
+      liveTokensPerSec: 0,
+      model: activeModel,
+    });
+
+    try {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const lastTurnIdx = conversationUpToUser.length - 1;
+      const outboundMessages = conversationUpToUser.map((m, idx) => ({
+        role: m.role,
+        content: m.content,
+        attachments: idx === lastTurnIdx ? m.attachments : undefined,
+      }));
+
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          messages: outboundMessages,
+          mode,
+          customSystemPrompt: settings.customSystemPrompt,
+          temperature: settings.temperature,
+          preferredModel: settings.preferredModel || 'gemini-3.5-flash-lite',
+          contextTurnLimit: settings.contextTurnLimit || 8,
+          aspectRatio,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        if (response.status === 413) {
+          throw new Error('Attachment payload exceeds the 4.5 MB serverless upload limit. Please attach smaller files (under 3 MB).');
+        }
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || `Server returned ${response.status}`);
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('No readable stream available from server.');
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      const processSseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data: ')) return;
+
+        const dataPayload = trimmed.slice(6);
+        if (dataPayload === '[DONE]') return;
+
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(dataPayload);
+        } catch {
+          return;
+        }
+
+        if (parsed.type === 'start') {
+          if (parsed.model) activeModel = parsed.model;
+          return;
+        }
+
+        if (parsed.type === 'chunk' && parsed.text) {
+          if (ttftRecorded === null) {
+            ttftRecorded = Math.max(1, Math.round(performance.now() - requestStartTime));
+          }
+
+          accumulatedText += parsed.text;
+          tokenCount += Math.ceil(parsed.text.length / 3.5);
+
+          const now = performance.now();
+          const elapsedSec = (now - requestStartTime) / 1000;
+          const liveTokensPerSec = elapsedSec > 0 ? Math.round((tokenCount / elapsedSec) * 10) / 10 : 0;
+
+          setLiveMetrics({
+            isStreaming: true,
+            elapsedMs: Math.round(now - requestStartTime),
+            tokenCount,
+            ttftMs: ttftRecorded,
+            liveTokensPerSec,
+            model: activeModel,
+          });
+
+          if (lastRenderTimestamp === 0 || now - lastRenderTimestamp > 16) {
+            lastRenderTimestamp = now;
+            const currentTextSnapshot = accumulatedText;
+            setSessions((prev) =>
+              prev.map((s) => {
+                if (s.id === targetSessionId) {
+                  return {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.id === assistantPlaceholderId
+                        ? { ...m, content: currentTextSnapshot, isStreaming: true }
+                        : m
+                    ),
+                  };
+                }
+                return s;
+              })
+            );
+          }
+        } else if (parsed.type === 'grounding' && parsed.groundingMetadata) {
+          accumulatedGrounding = parsed.groundingMetadata;
+        } else if (parsed.type === 'done' && parsed.model) {
+          activeModel = parsed.model;
+        } else if (parsed.type === 'error') {
+          throw new Error(parsed.error || 'Server stream failed');
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          processSseLine(line);
+        }
+      }
+
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) {
+          processSseLine(line);
+        }
+      }
+
+      if (!accumulatedText.trim()) {
+        throw new Error('Empty response received from AI engine. Please try again.');
+      }
+
+      const totalRequestDurationMs = Math.max(1, Math.round(performance.now() - requestStartTime));
+      const totalSec = totalRequestDurationMs / 1000;
+      const finalTokensPerSec = totalSec > 0 ? Math.round((tokenCount / totalSec) * 10) / 10 : 0;
+
+      const latency: LatencyMetrics = {
+        ttftMs: ttftRecorded ?? totalRequestDurationMs,
+        totalMs: totalRequestDurationMs,
+        tokensPerSec: finalTokensPerSec,
+      };
+
+      const extractedArtifacts = parseArtifacts(accumulatedText);
+      const extractedCitations = extractCitations(accumulatedGrounding);
+      const lastUserMessage = [...conversationUpToUser].reverse().find((m) => m.role === 'user');
+      const transparency = buildAnswerTransparency({
+        content: accumulatedText,
+        userPrompt: lastUserMessage?.content || '',
+        mode,
+        citations: extractedCitations,
+        hasAttachments: Boolean(lastUserMessage?.attachments?.length),
+        modelUsed: activeModel,
+      });
+
+      setLiveMetrics({
+        isStreaming: false,
+        elapsedMs: totalRequestDurationMs,
+        tokenCount,
+        ttftMs: latency.ttftMs,
+        liveTokensPerSec: finalTokensPerSec,
+        model: activeModel,
+      });
+
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id === targetSessionId) {
+            const updatedMessages = s.messages.map((m) =>
+              m.id === assistantPlaceholderId
+                ? {
+                    ...m,
+                    content: accumulatedText,
+                    isStreaming: false,
+                    modelUsed: activeModel,
+                    artifacts: extractedArtifacts.length > 0 ? extractedArtifacts : undefined,
+                    citations: extractedCitations.length > 0 ? extractedCitations : undefined,
+                    latency,
+                    transparency,
+                  }
+                : m
+            );
+            return {
+              ...s,
+              updatedAt: Date.now(),
+              messages: updatedMessages,
+              compass: deriveContextCompass(updatedMessages, mode, s.compass),
+            };
+          }
+          return s;
+        })
+      );
+
+      if (extractedArtifacts.length > 0) {
+        setActiveArtifact(extractedArtifacts[0]);
+      }
+
+      if (conversationMode === 'voice' && !isVoiceModalOpen && accumulatedText) {
+        const cleanSpeech = accumulatedText
+          .replace(/```[\s\S]*?```/g, 'Code block output omitted.')
+          .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+          .replace(/[*#_`>]/g, '')
+          .trim();
+        if (cleanSpeech) {
+          speakAiVoice(assistantPlaceholderId, cleanSpeech.slice(0, 750));
+        }
+      }
+    } catch (err: any) {
+      setLiveMetrics((prev) => ({ ...prev, isStreaming: false }));
+      if (err.name === 'AbortError') {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content: accumulatedText || '*(Generation stopped by user)*',
+                        isStreaming: false,
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
+      } else {
+        console.error('Chat generation error:', err);
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id === targetSessionId) {
+              return {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantPlaceholderId
+                    ? {
+                        ...m,
+                        content: `**Request failed:** ${err.message || 'Unable to complete response. Please verify your connection or server key.'}`,
+                        error: err.message || 'Request failed',
+                        isStreaming: false,
+                      }
+                    : m
+                ),
+              };
+            }
+            return s;
+          })
+        );
+      }
+    } finally {
+      setIsLoading(false);
+      abortControllerRef.current = null;
+    }
+  };
+
   const handleSendMessage = async (
     content: string,
     attachments: Attachment[] = [],
     mode: AIMode = currentMode,
-    aspectRatio: string = '1:1',
-    isVoiceQuery: boolean = false
+    aspectRatio: string = '1:1'
   ) => {
+    if (isLoading) return;
     if (!content.trim() && attachments.length === 0) return;
 
-    // Increment message quota usage
     setSubscription((prev) => ({
       ...prev,
       dailyMessagesUsed: prev.dailyMessagesUsed + 1,
     }));
 
-    // PII Redactor: Mask sensitive card & phone numbers if privacy protection is enabled
     let effectiveContent = content.trim();
     if (authUser.piiMasking && effectiveContent) {
       effectiveContent = effectiveContent
@@ -538,7 +1026,7 @@ export default function App() {
     const currentMessages = activeSession.messages;
     const isFirstMessage = currentMessages.length === 0;
     const sessionTitle = isFirstMessage
-      ? content.slice(0, 32).trim() || 'Multimodal Request'
+      ? effectiveContent.slice(0, 36).trim() || 'Multimodal Request'
       : activeSession.title;
 
     const assistantPlaceholderId = `msg-${Date.now()}-model`;
@@ -551,338 +1039,143 @@ export default function App() {
       isStreaming: true,
     };
 
+    const nextMessages = [...currentMessages, userMessage];
+
     setSessions((prev) =>
-      prev.map((s) => {
-        if (s.id === activeSession.id) {
-          return {
-            ...s,
-            title: sessionTitle,
-            updatedAt: Date.now(),
-            messages: [...s.messages, userMessage, assistantMessage],
-          };
-        }
-        return s;
-      })
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              title: sessionTitle,
+              mode,
+              updatedAt: Date.now(),
+              messages: [...nextMessages, assistantMessage],
+            }
+          : s
+      )
     );
 
-    setIsLoading(true);
+    await streamAssistantForMessages(
+      activeSession.id,
+      nextMessages,
+      effectiveContent,
+      mode,
+      aspectRatio,
+      assistantPlaceholderId
+    );
+  };
 
-    // If user explicitly asks for image generation
-    if (mode === 'image' || isImageGenerationRequest(content)) {
-      setSubscription((prev) => ({
-        ...prev,
-        imageGenerationsUsed: prev.imageGenerationsUsed + 1,
-      }));
+  const handleEditMessage = async (messageId: string, newContent: string) => {
+    if (isLoading) return;
+    const idx = activeSession.messages.findIndex((m) => m.id === messageId && m.role === 'user');
+    if (idx === -1) return;
 
-      try {
-        const cleanPrompt = extractImagePrompt(content);
-        const imgRes = await fetch('/api/generate-image', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: cleanPrompt, aspectRatio }),
-        });
-
-        if (!imgRes.ok) {
-          const errData = await imgRes.json().catch(() => ({}));
-          throw new Error(errData.error || `Image generation failed with status ${imgRes.status}`);
-        }
-
-        const imgData = await imgRes.json();
-
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id === activeSession.id) {
-              return {
-                ...s,
-                messages: s.messages.map((m) => {
-                  if (m.id === assistantPlaceholderId) {
-                    return {
-                      ...m,
-                      content: `I've created an image for you: **"${cleanPrompt}"**\n\n${imgData.description || ''}`,
-                      imageOutput: {
-                        imageUrl: imgData.imageUrl,
-                        prompt: cleanPrompt,
-                        aspectRatio: imgData.aspectRatio || aspectRatio,
-                      },
-                      isStreaming: false,
-                    };
-                  }
-                  return m;
-                }),
-              };
-            }
-            return s;
-          })
-        );
-        setIsLoading(false);
-        return;
-      } catch (err: any) {
-        console.error('Image generation error:', err);
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id === activeSession.id) {
-              return {
-                ...s,
-                messages: s.messages.map((m) => {
-                  if (m.id === assistantPlaceholderId) {
-                    return {
-                      ...m,
-                      content: `Sorry, I encountered an issue generating the image: ${err.message}`,
-                      error: err.message,
-                      isStreaming: false,
-                    };
-                  }
-                  return m;
-                }),
-              };
-            }
-            return s;
-          })
-        );
-        setIsLoading(false);
-        return;
-      }
-    }
-
-    // Text & Multimodal Streaming Request
-    const requestStartTime = performance.now();
-    let ttftRecorded: number | null = null;
-    let accumulatedText = '';
-    let accumulatedGrounding: any = null;
-    let tokenCount = 0;
-    let lastRenderTimestamp = 0;
-
-    setLiveMetrics({
+    const editedUserMsg: Message = {
+      ...activeSession.messages[idx],
+      content: newContent.trim(),
+      timestamp: Date.now(),
+    };
+    const truncatedHistory = [...activeSession.messages.slice(0, idx), editedUserMsg];
+    const mode = editedUserMsg.mode || currentMode;
+    const assistantPlaceholderId = `msg-${Date.now()}-model`;
+    const assistantPlaceholder: Message = {
+      id: assistantPlaceholderId,
+      role: 'model',
+      content: '',
+      timestamp: Date.now(),
+      mode,
       isStreaming: true,
-      elapsedMs: 0,
-      tokenCount: 0,
-      ttftMs: null,
-      liveTokensPerSec: 0,
-      model: 'gemini-3.1-flash-lite',
-    });
+    };
 
-    try {
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
-      const outboundMessages = [...currentMessages, userMessage].map((m) => ({
-        role: m.role,
-        content: m.content,
-        attachments: m.attachments,
-      }));
-
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'text/event-stream',
-        },
-        body: JSON.stringify({
-          messages: outboundMessages,
-          mode,
-          customSystemPrompt: settings.customSystemPrompt,
-          temperature: settings.temperature,
-          aspectRatio,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || `Server returned ${response.status}`);
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('No readable stream available from server.');
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data: ')) continue;
-
-          const dataPayload = trimmed.slice(6);
-          if (dataPayload === '[DONE]') continue;
-
-          try {
-            const parsed = JSON.parse(dataPayload);
-
-            if (parsed.type === 'start') {
-              continue;
-            }
-
-            if (parsed.type === 'chunk' && parsed.text) {
-              if (ttftRecorded === null) {
-                ttftRecorded = Math.round(performance.now() - requestStartTime);
-              }
-
-              accumulatedText += parsed.text;
-              tokenCount += Math.ceil(parsed.text.length / 3.5);
-
-              const now = performance.now();
-              const elapsedSec = (now - requestStartTime) / 1000;
-              const liveTokensPerSec = elapsedSec > 0 ? Math.round((tokenCount / elapsedSec) * 10) / 10 : 0;
-
-              setLiveMetrics({
-                isStreaming: true,
-                elapsedMs: Math.round(now - requestStartTime),
-                tokenCount,
-                ttftMs: ttftRecorded,
-                liveTokensPerSec,
-                model: 'gemini-3.1-flash-lite',
-              });
-
-              if (now - lastRenderTimestamp > 35) {
-                lastRenderTimestamp = now;
-                const currentTextSnapshot = accumulatedText;
-                setSessions((prev) =>
-                  prev.map((s) => {
-                    if (s.id === activeSession.id) {
-                      return {
-                        ...s,
-                        messages: s.messages.map((m) =>
-                          m.id === assistantPlaceholderId
-                            ? { ...m, content: currentTextSnapshot, isStreaming: true }
-                            : m
-                        ),
-                      };
-                    }
-                    return s;
-                  })
-                );
-              }
-            } else if (parsed.type === 'grounding' && parsed.groundingMetadata) {
-              accumulatedGrounding = parsed.groundingMetadata;
-            } else if (parsed.type === 'error') {
-              throw new Error(parsed.error || 'Server stream failed');
-            }
-          } catch (parseErr: any) {
-            if (parseErr.message && !parseErr.message.includes('JSON')) {
-              throw parseErr;
-            }
-          }
-        }
-      }
-
-      const totalRequestDurationMs = Math.round(performance.now() - requestStartTime);
-      const totalSec = totalRequestDurationMs / 1000;
-      const finalTokensPerSec = totalSec > 0 ? Math.round((tokenCount / totalSec) * 10) / 10 : 0;
-
-      const latency: LatencyMetrics = {
-        ttftMs: ttftRecorded ?? totalRequestDurationMs,
-        totalMs: totalRequestDurationMs,
-        tokensPerSec: finalTokensPerSec,
-      };
-
-      const extractedArtifacts = parseArtifacts(accumulatedText);
-      const extractedCitations = extractCitations(accumulatedGrounding);
-
-      setLiveMetrics({
-        isStreaming: false,
-        elapsedMs: totalRequestDurationMs,
-        tokenCount,
-        ttftMs: latency.ttftMs,
-        liveTokensPerSec: finalTokensPerSec,
-        model: 'gemini-3.1-flash-lite',
-      });
-
-      setSessions((prev) =>
-        prev.map((s) => {
-          if (s.id === activeSession.id) {
-            return {
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
               ...s,
-              messages: s.messages.map((m) =>
-                m.id === assistantPlaceholderId
-                  ? {
-                      ...m,
-                      content: accumulatedText,
-                      isStreaming: false,
-                      artifacts: extractedArtifacts.length > 0 ? extractedArtifacts : undefined,
-                      citations: extractedCitations.length > 0 ? extractedCitations : undefined,
-                      latency,
-                    }
-                  : m
-              ),
-            };
-          }
-          return s;
-        })
-      );
-
-      if (extractedArtifacts.length > 0) {
-        setActiveArtifact(extractedArtifacts[0]);
-      }
-
-      // Voice output: Automatically speak response ONLY if in standalone voice mode AND voice modal is NOT active
-      if (conversationMode === 'voice' && !isVoiceModalOpen && accumulatedText) {
-        const cleanSpeech = accumulatedText
-          .replace(/```[\s\S]*?```/g, 'Code block output omitted.')
-          .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-          .replace(/[*#_`>]/g, '')
-          .trim();
-        if (cleanSpeech) {
-          speakAiVoice(assistantPlaceholderId, cleanSpeech.slice(0, 750));
-        }
-      }
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id === activeSession.id) {
-              return {
-                ...s,
-                messages: s.messages.map((m) =>
-                  m.id === assistantPlaceholderId
-                    ? { ...m, content: accumulatedText || '*(Generation paused by user)*', isStreaming: false }
-                    : m
-                ),
-              };
+              updatedAt: Date.now(),
+              messages: [...truncatedHistory, assistantPlaceholder],
             }
-            return s;
-          })
-        );
-      } else {
-        console.error('Chat generation error:', err);
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id === activeSession.id) {
-              return {
-                ...s,
-                messages: s.messages.map((m) =>
-                  m.id === assistantPlaceholderId
-                    ? {
-                        ...m,
-                        content: `**Error:** ${err.message || 'Unable to complete response. Please verify network or key.'}`,
-                        error: err.message,
-                        isStreaming: false,
-                      }
-                    : m
-                ),
-              };
+          : s
+      )
+    );
+
+    await streamAssistantForMessages(
+      activeSession.id,
+      truncatedHistory,
+      editedUserMsg.content,
+      mode,
+      '1:1',
+      assistantPlaceholderId
+    );
+  };
+
+  const handleRegenerate = async () => {
+    if (isLoading) return;
+    const msgs = activeSession.messages;
+    if (msgs.length === 0) return;
+
+    const lastUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user');
+    if (lastUserIdx === -1) return;
+    const actualUserIdx = msgs.length - 1 - lastUserIdx;
+    const targetUserMsg = msgs[actualUserIdx];
+    const truncatedHistory = msgs.slice(0, actualUserIdx + 1);
+    const mode = targetUserMsg.mode || currentMode;
+    const assistantPlaceholderId = `msg-${Date.now()}-model`;
+    const assistantPlaceholder: Message = {
+      id: assistantPlaceholderId,
+      role: 'model',
+      content: '',
+      timestamp: Date.now(),
+      mode,
+      isStreaming: true,
+    };
+
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              updatedAt: Date.now(),
+              messages: [...truncatedHistory, assistantPlaceholder],
             }
-            return s;
-          })
-        );
-      }
-    } finally {
-      setIsLoading(false);
-      abortControllerRef.current = null;
-    }
+          : s
+      )
+    );
+
+    await streamAssistantForMessages(
+      activeSession.id,
+      truncatedHistory,
+      targetUserMsg.content,
+      mode,
+      '1:1',
+      assistantPlaceholderId
+    );
+  };
+
+  const handleUpdateCompass = (nextCompass: ContextCompassState) => {
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSession.id ? { ...s, compass: nextCompass } : s))
+    );
+  };
+
+  const handleClearCompass = () => {
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? { ...s, compass: createDefaultCompassState(s.mode || currentMode) }
+          : s
+      )
+    );
   };
 
   const handleAddVoiceTurn = (
     userContent: string,
     assistantContent: string,
-    captionMeta?: { text: string; language: 'english' | 'hindi' | 'hinglish'; promptLanguage?: 'english' | 'hinglish' | 'hindi' }
+    captionMeta?: {
+      text: string;
+      language: 'english' | 'hindi' | 'hinglish';
+      promptLanguage?: 'english' | 'hinglish' | 'hindi';
+    }
   ) => {
     if (!userContent.trim()) return;
     const userMsg: Message = {
@@ -892,6 +1185,11 @@ export default function App() {
       timestamp: Date.now(),
       mode: currentMode,
     };
+    const transparency = buildAnswerTransparency({
+      content: assistantContent.trim(),
+      userPrompt: userContent.trim(),
+      mode: currentMode,
+    });
     const assistantMsg: Message = {
       id: `msg-${Date.now() + 1}-model`,
       role: 'model',
@@ -900,6 +1198,7 @@ export default function App() {
       mode: currentMode,
       isStreaming: false,
       caption: captionMeta,
+      transparency,
     };
     setSubscription((prev) => ({
       ...prev,
@@ -909,26 +1208,19 @@ export default function App() {
       prev.map((s) => {
         if (s.id === activeSession.id) {
           const isFirstMessage = s.messages.length === 0;
-          const sessionTitle = isFirstMessage ? userContent.slice(0, 32).trim() : s.title;
+          const sessionTitle = isFirstMessage ? userContent.slice(0, 36).trim() : s.title;
+          const updatedMessages = [...s.messages, userMsg, assistantMsg];
           return {
             ...s,
             title: sessionTitle,
             updatedAt: Date.now(),
-            messages: [...s.messages, userMsg, assistantMsg],
+            messages: updatedMessages,
+            compass: deriveContextCompass(updatedMessages, currentMode, s.compass),
           };
         }
         return s;
       })
     );
-  };
-
-  const handleRegenerate = () => {
-    const msgs = activeSession.messages;
-    if (msgs.length === 0) return;
-    const lastUserMsg = [...msgs].reverse().find((m) => m.role === 'user');
-    if (lastUserMsg) {
-      handleSendMessage(lastUserMsg.content, lastUserMsg.attachments, lastUserMsg.mode);
-    }
   };
 
   const handleClearAllChats = () => {
@@ -965,9 +1257,9 @@ export default function App() {
         if (parsed.settings) {
           setSettings((prev) => ({ ...prev, ...parsed.settings }));
         }
-        alert('Data imported successfully!');
-      } catch (err) {
-        alert('Invalid JSON file format.');
+        showToast('Backup data imported successfully.', 'success');
+      } catch {
+        showToast('Invalid JSON backup file format.', 'error');
       }
     };
     reader.readAsText(file);
@@ -1004,6 +1296,7 @@ export default function App() {
   if (!authUser.isAuthenticated) {
     return (
       <AuthGate
+        onGoogleLogin={authGoogleLogin}
         onLogin={authLogin}
         onSignup={authSignup}
         onGuestAccess={authGuestLogin}
@@ -1015,7 +1308,28 @@ export default function App() {
   const CurrentStudioIcon = currentStudio.icon;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans transition-colors">
+      {/* Inline Status Toast */}
+      {toastBanner && (
+        <div
+          className={`fixed top-16 right-4 z-50 flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-lg ${
+            toastBanner.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/90 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/90 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <span>{toastBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setToastBanner(null)}
+            aria-label="Dismiss notification"
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Sidebar Navigation */}
       <Sidebar
         sessions={sessions}
@@ -1047,56 +1361,51 @@ export default function App() {
       {/* Main Workspace Frame */}
       <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative">
         {/* Top Master Workspace Switcher Bar */}
-        <header className="h-13 border-b border-slate-800/80 bg-slate-950/95 backdrop-blur px-4 flex items-center justify-between shrink-0 z-30">
-          <div className="flex items-center gap-3">
+        <header className="h-13 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-slate-950/95 backdrop-blur px-2.5 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             {!isSidebarOpen && (
               <button
+                type="button"
                 onClick={() => setIsSidebarOpen(true)}
                 aria-label="Open sidebar"
-                className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white"
+                className="p-2 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0 cursor-pointer"
               >
                 <Menu className="w-4 h-4" />
               </button>
             )}
 
             {/* KYRON AI Brand Mark */}
-            <div className="flex items-center gap-2">
-              <KyronLogo size={32} animated={true} />
-              <div className="hidden sm:block">
-                <div className="text-sm font-black tracking-wider bg-gradient-to-r from-cyan-400 via-sky-300 to-indigo-300 bg-clip-text text-transparent font-sans">
-                  KYRON AI
-                </div>
-                <div className="text-[9px] text-cyan-300/80 -mt-0.5 font-mono tracking-widest uppercase">Celestial Core</div>
-              </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <KyronLogo size={30} variant="compact" animated={false} />
             </div>
 
-            {/* ONLY ONE Unified Studio Hub Dropdown Button */}
-            <div className="relative">
+            {/* Unified Studio Hub Dropdown Button */}
+            <div className="relative min-w-0">
               <button
+                type="button"
                 onClick={() => setIsStudioDropdownOpen((prev) => !prev)}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700/80 hover:border-indigo-500/50 hover:bg-slate-800 text-xs font-semibold text-slate-200 transition-all shadow-sm group"
+                className="flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:border-violet-500/50 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-sm min-w-0 cursor-pointer"
                 title="Integrated Studio Hub — Click to switch workspace"
               >
-                <div className={`w-2 h-2 rounded-full ${currentStudio.dotColor} animate-pulse`} />
-                <span className="text-indigo-400 font-mono text-[11px] uppercase tracking-wider hidden sm:inline">⚡ Studio Hub:</span>
-                <CurrentStudioIcon className="w-3.5 h-3.5 text-indigo-300" />
-                <span className="text-white font-medium">{currentStudio.name}</span>
+                <CurrentStudioIcon className="w-3.5 h-3.5 text-violet-600 dark:text-cyan-400 shrink-0" />
+                <span className="font-medium truncate max-w-[110px] sm:max-w-none">{currentStudio.name}</span>
                 <ChevronDown
-                  className={`w-3.5 h-3.5 text-slate-400 transition-transform ${isStudioDropdownOpen ? 'rotate-180 text-indigo-400' : ''}`}
+                  className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                    isStudioDropdownOpen ? 'rotate-180 text-violet-500' : ''
+                  }`}
                 />
               </button>
 
-              {/* Dropdown Menu attaching all 7 Studios */}
               {isStudioDropdownOpen && (
                 <>
                   <div
                     className="fixed inset-0 z-40"
                     onClick={() => setIsStudioDropdownOpen(false)}
                   />
-                  <div className="absolute left-0 mt-2 w-80 rounded-2xl bg-slate-900/95 border border-slate-700/80 shadow-2xl backdrop-blur-xl p-2 z-50 animate-in fade-in zoom-in-95 duration-150">
-                    <div className="px-3 py-2 border-b border-slate-800 text-[10px] uppercase font-mono tracking-wider text-slate-400 flex items-center justify-between">
+                  <div className="absolute left-0 mt-2 w-80 rounded-2xl bg-white dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700/80 shadow-2xl backdrop-blur-xl p-2 z-50">
+                    <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase font-mono tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
                       <span>Unified Studio Suite</span>
-                      <span className="text-cyan-400 font-bold">7 Engines</span>
+                      <span className="text-violet-600 dark:text-cyan-400 font-bold">7 Engines</span>
                     </div>
                     <div className="space-y-1 mt-1 max-h-96 overflow-y-auto">
                       {STUDIO_MODULES.map((item) => {
@@ -1105,14 +1414,15 @@ export default function App() {
                         return (
                           <button
                             key={item.id}
+                            type="button"
                             onClick={() => {
                               setWorkspaceTab(item.id);
                               setIsStudioDropdownOpen(false);
                             }}
-                            className={`w-full flex items-start gap-3 p-2.5 rounded-xl text-left transition-all ${
+                            className={`w-full flex items-start gap-3 p-2.5 rounded-xl text-left transition-all cursor-pointer ${
                               isSelected
-                                ? 'bg-indigo-600/20 border border-indigo-500/40 text-white'
-                                : 'hover:bg-slate-800/80 text-slate-300 hover:text-white border border-transparent'
+                                ? 'bg-violet-500/15 border border-violet-500/40 text-slate-900 dark:text-white'
+                                : 'hover:bg-slate-100 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-300 border border-transparent'
                             }`}
                           >
                             <div className={`p-2 rounded-lg border shrink-0 ${item.color}`}>
@@ -1122,13 +1432,15 @@ export default function App() {
                               <div className="flex items-center justify-between">
                                 <span className="text-xs font-semibold">{item.name}</span>
                                 <div className="flex items-center gap-1.5">
-                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
                                     {item.badge}
                                   </span>
-                                  {isSelected && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                                  {isSelected && <Check className="w-3.5 h-3.5 text-violet-500" />}
                                 </div>
                               </div>
-                              <p className="text-[11px] text-slate-400 line-clamp-1 mt-0.5">{item.desc}</p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1 mt-0.5">
+                                {item.desc}
+                              </p>
                             </div>
                           </button>
                         );
@@ -1140,88 +1452,93 @@ export default function App() {
             </div>
           </div>
 
-          {/* Right Header Badges */}
-          <div className="flex items-center gap-2">
-            {/* Live Real-Time Telemetry & Performance Analysis Widget */}
+          {/* Right Header Controls */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Real Telemetry Status Pill */}
             <button
+              type="button"
               onClick={() => setIsPerfMonitorOpen((prev) => !prev)}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-mono font-medium transition-all shadow-sm ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-mono font-medium transition-all shadow-sm cursor-pointer tabular-nums ${
                 isPerfMonitorOpen
-                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-emerald-500/10'
-                  : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                  : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
               }`}
-              title="Toggle Real-Time Telemetry & Performance Analysis Dashboard"
+              title="Toggle Real-Time Telemetry Monitor"
             >
-              <div className="relative flex items-center justify-center">
-                <div className={`w-2 h-2 rounded-full ${liveMetrics.isStreaming ? 'bg-emerald-400 animate-ping' : 'bg-emerald-500'}`} />
-                <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 absolute" />
-              </div>
-              <span className="font-semibold text-slate-200">Analysis:</span>
-              <span className="text-emerald-400 font-bold">
+              <span className="hidden sm:inline font-semibold">Telemetry:</span>
+              <span className="text-emerald-600 dark:text-emerald-400 font-bold whitespace-nowrap">
                 {liveMetrics.isStreaming && liveMetrics.liveTokensPerSec > 0
                   ? `${liveMetrics.liveTokensPerSec} t/s`
-                  : '84 t/s'}
+                  : lastAssistantMessage?.latency?.tokensPerSec
+                  ? `${lastAssistantMessage.latency.tokensPerSec} t/s`
+                  : 'Ready'}
               </span>
-              <span className="text-slate-500 text-[10px] hidden md:inline">•</span>
-              <span className="text-cyan-300 text-[11px] hidden md:inline">
-                {liveMetrics.isStreaming && liveMetrics.ttftMs
-                  ? `${liveMetrics.ttftMs}ms`
-                  : '220ms'}
-              </span>
-              <Activity className={`w-3.5 h-3.5 ml-0.5 ${isPerfMonitorOpen ? 'text-emerald-400 animate-pulse' : 'text-slate-400'}`} />
+              {(liveMetrics.isStreaming ? liveMetrics.ttftMs : lastAssistantMessage?.latency?.ttftMs) ? (
+                <>
+                  <span className="opacity-40 hidden md:inline">•</span>
+                  <span className="text-cyan-700 dark:text-cyan-300 text-[11px] hidden md:inline">
+                    {liveMetrics.isStreaming
+                      ? `${liveMetrics.ttftMs}ms`
+                      : `${lastAssistantMessage?.latency?.ttftMs}ms`}
+                  </span>
+                </>
+              ) : null}
+              <Activity className="w-3.5 h-3.5 hidden sm:inline" />
             </button>
 
             <button
+              type="button"
               onClick={() => setIsSubscriptionOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-indigo-500/15 border border-amber-500/30 hover:border-amber-500/60 text-xs text-amber-300 font-semibold transition-all shadow-sm group"
+              className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/60 text-xs text-amber-700 dark:text-amber-300 font-semibold transition-all shrink-0 cursor-pointer"
             >
-              <Crown className="w-3.5 h-3.5 fill-amber-400 text-amber-400 group-hover:scale-110 transition-transform" />
-              <span className="uppercase tracking-wider">{subscription.plan} TIER</span>
+              <Crown className="w-3.5 h-3.5 text-amber-500" />
+              <span className="uppercase tracking-wider whitespace-nowrap">
+                {subscription.plan}
+                <span className="hidden sm:inline"> TIER</span>
+              </span>
             </button>
 
-            {/* Incognito Status Badge */}
             {authUser.incognitoMode && (
-              <span className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[10px] font-mono font-bold animate-pulse">
-                <span className="w-1.5 h-1.5 rounded-full bg-purple-400" />
+              <span className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30 text-[10px] font-mono font-bold">
                 <span>INCOGNITO</span>
               </span>
             )}
 
-            {/* Account & Security Profile Button */}
             <button
+              type="button"
               onClick={() => setIsAuthModalOpen(true)}
-              className="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-200 transition-all cursor-pointer group"
-              title="Account Credentials & Security"
+              className="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 text-xs text-slate-800 dark:text-slate-200 transition-all cursor-pointer"
+              title="Account & Security"
             >
-              <div className="w-6 h-6 rounded-lg bg-gradient-to-tr from-indigo-500 to-purple-600 flex items-center justify-center text-white text-[11px] font-bold shadow-sm">
-                {authUser.name ? authUser.name.charAt(0) : 'S'}
+              <div className="w-6 h-6 rounded-lg bg-gradient-to-tr from-violet-600 to-cyan-500 flex items-center justify-center text-white text-[11px] font-bold">
+                {authUser.name ? authUser.name.charAt(0).toUpperCase() : 'K'}
               </div>
               <div className="hidden md:flex flex-col text-left">
-                <span className="text-[11px] font-bold text-white leading-tight flex items-center gap-1">
-                  <span>{authUser.name.split(' ')[0]}</span>
-                  {authUser.isAuthenticated && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  )}
+                <span className="text-[11px] font-bold leading-tight">
+                  {authUser.name.split(' ')[0]}
                 </span>
-                <span className="text-[9px] text-slate-400 leading-tight">
-                  {authUser.isAuthenticated ? 'Verified Vault' : 'Sign In'}
+                <span className="text-[9px] text-slate-500 dark:text-slate-400 leading-tight">
+                  {authUser.isAuthenticated ? 'Signed In' : 'Sign In'}
                 </span>
               </div>
             </button>
 
             <button
+              type="button"
               onClick={() => setIsAdminOpen(true)}
-              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:bg-slate-800 text-slate-300 text-xs font-medium transition-colors"
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition-colors cursor-pointer"
               title="System Admin & Quota Controls"
             >
-              <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
               <span>Admin</span>
             </button>
 
             <button
+              type="button"
               onClick={() => setIsSettingsOpen(true)}
-              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-900 transition-colors"
+              className="p-2 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
               title="Preferences"
+              aria-label="Open Settings"
             >
               <Settings className="w-4 h-4" />
             </button>
@@ -1229,107 +1546,115 @@ export default function App() {
         </header>
 
         {/* Dynamic Workspace Views */}
-        {workspaceTab === 'chat' && (
-          <main className="flex-1 flex flex-col h-[calc(100%-3.25rem)] min-w-0 overflow-hidden relative">
-            <ChatArea
-              session={activeSession}
-              isLoading={isLoading}
-              onSendMessage={handleSendMessage}
-              onRegenerate={handleRegenerate}
-              onOpenArtifact={(art) => {
-                setActiveArtifact(art);
-                setIsArtifactPanelOpen(true);
-              }}
-              isArtifactPanelOpen={isArtifactPanelOpen}
-              onToggleArtifactPanel={() => setIsArtifactPanelOpen((prev) => !prev)}
-              onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
-              voiceName={settings.voice}
-              isPerfMonitorOpen={isPerfMonitorOpen}
-              onTogglePerfMonitor={() => setIsPerfMonitorOpen((prev) => !prev)}
-              lastMetrics={lastAssistantMessage?.latency}
-              liveMetrics={liveMetrics}
-              currentMode={currentMode}
-              onModeChange={(m) => {
-                setCurrentMode(m);
-                setSessions((prev) =>
-                  prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
-                );
-              }}
-              sessionStats={sessionStats}
-              onOpenSubscription={() => setIsSubscriptionOpen(true)}
-              onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
-              conversationMode={conversationMode}
-              onToggleConversationMode={(m) => setConversationMode(m)}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative">
+          {workspaceTab === 'chat' && (
+            <main className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden relative">
+              <ChatArea
+                session={activeSession}
+                isLoading={isLoading}
+                onSendMessage={handleSendMessage}
+                onEditMessage={handleEditMessage}
+                onRegenerate={handleRegenerate}
+                onOpenArtifact={(art) => {
+                  setActiveArtifact(art);
+                  setIsArtifactPanelOpen(true);
+                }}
+                isArtifactPanelOpen={isArtifactPanelOpen}
+                onToggleArtifactPanel={() => setIsArtifactPanelOpen((prev) => !prev)}
+                onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
+                voiceName={settings.voice}
+                isPerfMonitorOpen={isPerfMonitorOpen}
+                onTogglePerfMonitor={() => setIsPerfMonitorOpen((prev) => !prev)}
+                lastMetrics={lastAssistantMessage?.latency}
+                liveMetrics={liveMetrics}
+                currentMode={currentMode}
+                onModeChange={(m) => {
+                  setCurrentMode(m);
+                  setSessions((prev) =>
+                    prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
+                  );
+                }}
+                sessionStats={sessionStats}
+                onOpenSubscription={() => setIsSubscriptionOpen(true)}
+                onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+                conversationMode={conversationMode}
+                onToggleConversationMode={(m) => setConversationMode(m)}
+                onUpdateCompass={handleUpdateCompass}
+                onClearCompass={handleClearCompass}
+              />
+
+              <ChatInput
+                onSendMessage={handleSendMessage}
+                isLoading={isLoading}
+                onStop={handleStop}
+                currentMode={currentMode}
+                onModeChange={(m) => {
+                  setCurrentMode(m);
+                  setSessions((prev) =>
+                    prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
+                  );
+                }}
+                onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+              />
+            </main>
+          )}
+
+          {workspaceTab === 'image-studio' && (
+            <ImageStudio
+              userPlan={subscription.plan}
+              onUpgradePrompt={() => setIsSubscriptionOpen(true)}
+              onSendToVideoStudio={handleSendImageToVideoStudio}
+              watermarkConfig={adminConfig.watermarkConfig}
             />
+          )}
 
-            <ChatInput
-              onSendMessage={handleSendMessage}
-              isLoading={isLoading}
-              onStop={handleStop}
-              currentMode={currentMode}
-              onModeChange={(m) => {
-                setCurrentMode(m);
-                setSessions((prev) =>
-                  prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
-                );
-              }}
-              onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+          {workspaceTab === 'video-studio' && (
+            <VideoStudio
+              initialImage={videoStudioInitialImage}
+              userPlan={subscription.plan}
+              onSendToVideoEditor={handleSendVideoToEditor}
+              watermarkConfig={adminConfig.watermarkConfig}
             />
-          </main>
-        )}
+          )}
 
-        {workspaceTab === 'image-studio' && (
-          <ImageStudio
-            userPlan={subscription.plan}
-            onUpgradePrompt={() => setIsSubscriptionOpen(true)}
-            onSendToVideoStudio={handleSendImageToVideoStudio}
-            watermarkConfig={adminConfig.watermarkConfig}
-          />
-        )}
+          {workspaceTab === 'video-editor' && (
+            <VideoEditor
+              initialVideoUrl={videoEditorInitialUrl}
+              initialTitle={videoEditorInitialTitle}
+              userPlan={subscription.plan}
+            />
+          )}
 
-        {workspaceTab === 'video-studio' && (
-          <VideoStudio
-            initialImage={videoStudioInitialImage}
-            userPlan={subscription.plan}
-            onSendToVideoEditor={handleSendVideoToEditor}
-            watermarkConfig={adminConfig.watermarkConfig}
-          />
-        )}
+          {workspaceTab === 'multiverse' && (
+            <Multiverse
+              onSendToVideoStudio={handleSendImageToVideoStudio}
+              onSendToImageStudio={() => setWorkspaceTab('image-studio')}
+            />
+          )}
 
-        {workspaceTab === 'video-editor' && (
-          <VideoEditor
-            initialVideoUrl={videoEditorInitialUrl}
-            initialTitle={videoEditorInitialTitle}
-            userPlan={subscription.plan}
-          />
-        )}
+          {workspaceTab === 'scientific-engine' && <ScientificEngine />}
 
-        {workspaceTab === 'multiverse' && (
-          <Multiverse
-            onSendToVideoStudio={handleSendImageToVideoStudio}
-            onSendToImageStudio={() => setWorkspaceTab('image-studio')}
-          />
-        )}
+          {workspaceTab === 'privacy-center' && (
+            <PrivacyCenter
+              user={authUser}
+              onOpenAuthModal={() => setIsAuthModalOpen(true)}
+              onUpdatePrivacySettings={authUpdatePrivacy}
+              onLogout={authLogout}
+              activeSessions={authSessions}
+              onRevokeOtherSessions={authRevokeSessions}
+            />
+          )}
+        </div>
 
-        {workspaceTab === 'scientific-engine' && <ScientificEngine />}
-
-        {workspaceTab === 'privacy-center' && (
-          <PrivacyCenter
-            user={authUser}
-            onOpenAuthModal={() => setIsAuthModalOpen(true)}
-            onUpdatePrivacySettings={authUpdatePrivacy}
-            onLogout={authLogout}
-            activeSessions={authSessions}
-            onRevokeOtherSessions={authRevokeSessions}
-          />
-        )}
-
-        {/* Mobile Ergonomic Bottom Navigation Bar (iOS / Android Modern Dock) */}
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-950/95 backdrop-blur-xl border-t border-slate-800/90 px-3 py-1.5 flex items-center justify-around shadow-2xl">
+        {/* Mobile Ergonomic Bottom Navigation Bar */}
+        <nav className="md:hidden shrink-0 z-40 bg-white/95 dark:bg-slate-950/95 backdrop-blur-xl border-t border-slate-200 dark:border-slate-800/90 px-2 py-1 flex items-center justify-around shadow-lg">
           <button
+            type="button"
             onClick={() => setWorkspaceTab('chat')}
-            className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'chat' ? 'text-indigo-400 font-bold scale-105' : 'text-slate-400 hover:text-slate-200'
+            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'chat'
+                ? 'text-violet-600 dark:text-cyan-400 font-bold'
+                : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             <MessageSquare className="w-4 h-4" />
@@ -1337,9 +1662,12 @@ export default function App() {
           </button>
 
           <button
+            type="button"
             onClick={() => setWorkspaceTab(workspaceTab === 'image-studio' ? 'video-studio' : 'image-studio')}
-            className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'image-studio' || workspaceTab === 'video-studio' ? 'text-indigo-400 font-bold scale-105' : 'text-slate-400 hover:text-slate-200'
+            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'image-studio' || workspaceTab === 'video-studio'
+                ? 'text-violet-600 dark:text-cyan-400 font-bold'
+                : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             <Sparkles className="w-4 h-4" />
@@ -1347,9 +1675,12 @@ export default function App() {
           </button>
 
           <button
+            type="button"
             onClick={() => setWorkspaceTab('multiverse')}
-            className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'multiverse' ? 'text-cyan-400 font-bold scale-105' : 'text-slate-400 hover:text-slate-200'
+            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'multiverse'
+                ? 'text-violet-600 dark:text-cyan-400 font-bold'
+                : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             <Orbit className="w-4 h-4" />
@@ -1357,9 +1688,12 @@ export default function App() {
           </button>
 
           <button
+            type="button"
             onClick={() => setWorkspaceTab('video-editor')}
-            className={`flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'video-editor' ? 'text-purple-400 font-bold scale-105' : 'text-slate-400 hover:text-slate-200'
+            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'video-editor'
+                ? 'text-violet-600 dark:text-cyan-400 font-bold'
+                : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             <Scissors className="w-4 h-4" />
@@ -1367,11 +1701,12 @@ export default function App() {
           </button>
 
           <button
+            type="button"
             onClick={() => setIsSubscriptionOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl transition-all text-amber-400 hover:text-amber-300 cursor-pointer"
+            className="flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all text-amber-600 dark:text-amber-400 cursor-pointer"
           >
-            <Crown className="w-4 h-4 fill-amber-400" />
-            <span className="text-[10px] font-semibold">Pro</span>
+            <Crown className="w-4 h-4" />
+            <span className="text-[10px] font-semibold">Plans</span>
           </button>
         </nav>
       </div>
@@ -1410,6 +1745,10 @@ export default function App() {
         currentMode={currentMode}
         activeSessionTitle={activeSession.title}
         defaultVoice={settings.voice}
+        getAuthHeaders={getAuthHeaders}
+        creditBalance={credits.balance}
+        onCreditsUpdated={(nextBal) => setCredits((prev) => ({ ...prev, balance: nextBal }))}
+        isFirebaseSignedIn={isFirebaseSignedIn}
       />
 
       {/* Premium Subscription & Billing Modal */}
@@ -1417,14 +1756,21 @@ export default function App() {
         isOpen={isSubscriptionOpen}
         onClose={() => setIsSubscriptionOpen(false)}
         subscription={subscription}
-        onUpdateSubscription={(newPlan, interval) => {
+        credits={credits}
+        onUpdateSubscription={(newPlan, interval, status) => {
           setSubscription((prev) => ({
             ...prev,
             plan: newPlan,
             interval,
-            status: 'active',
+            status: status || 'active',
           }));
         }}
+        onCreditsUpdated={(wallet) => setCredits(wallet)}
+        getAuthHeaders={getAuthHeaders}
+        isFirebaseSignedIn={isFirebaseSignedIn}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        userEmail={authUser.email}
+        userName={authUser.name}
       />
 
       {/* Admin Dashboard Console Modal */}
@@ -1433,6 +1779,10 @@ export default function App() {
         onClose={() => setIsAdminOpen(false)}
         config={adminConfig}
         onSaveConfig={(newConfig) => setAdminConfig(newConfig)}
+        getAuthHeaders={getAuthHeaders}
+        isFirebaseSignedIn={isFirebaseSignedIn}
+        isAdmin={authUser.role === 'admin'}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
       />
 
       {/* User Authentication & Security Credentials Modal */}
@@ -1440,17 +1790,20 @@ export default function App() {
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
         user={authUser}
+        onGoogleLogin={authGoogleLogin}
         onLogin={authLogin}
         onSignup={authSignup}
         onLogout={authLogout}
         onUpdatePrivacySettings={authUpdatePrivacy}
+        isFirebaseSignedIn={isFirebaseSignedIn}
       />
 
       {/* Real-time Analysis & Telemetry HUD */}
       <PerformanceMonitor
         isOpen={isPerfMonitorOpen}
         onClose={() => setIsPerfMonitorOpen(false)}
-        lastMetrics={activeSession.messages.slice().reverse().find((m) => m.metrics || m.latency)?.metrics || activeSession.messages.slice().reverse().find((m) => m.metrics || m.latency)?.latency}
+        lastMetrics={lastAssistantMessage?.latency || lastAssistantMessage?.metrics}
+        lastModelUsed={lastAssistantMessage?.modelUsed}
         liveMetrics={liveMetrics}
         currentMode={currentMode}
         onModeChange={(m) => {
@@ -1459,30 +1812,7 @@ export default function App() {
             prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
           );
         }}
-        sessionStats={{
-          totalResponses: activeSession.messages.filter((m) => m.role === 'model').length,
-          avgTtftMs:
-            Math.round(
-              activeSession.messages
-                .filter((m) => (m.metrics?.ttftMs || m.latency?.ttftMs))
-                .reduce((acc, m) => acc + (m.metrics?.ttftMs || m.latency?.ttftMs || 0), 0) /
-                Math.max(1, activeSession.messages.filter((m) => m.metrics?.ttftMs || m.latency?.ttftMs).length)
-            ) || 240,
-          avgTokensPerSec:
-            Math.round(
-              activeSession.messages
-                .filter((m) => (m.metrics?.tokensPerSec || m.latency?.tokensPerSec))
-                .reduce((acc, m) => acc + (m.metrics?.tokensPerSec || m.latency?.tokensPerSec || 0), 0) /
-                Math.max(1, activeSession.messages.filter((m) => m.metrics?.tokensPerSec || m.latency?.tokensPerSec).length)
-            ) || 84,
-          fastestTtftMs:
-            Math.min(
-              ...activeSession.messages
-                .filter((m) => m.metrics?.ttftMs || m.latency?.ttftMs)
-                .map((m) => (m.metrics?.ttftMs || m.latency?.ttftMs)!),
-              195
-            ),
-        }}
+        sessionStats={sessionStats}
       />
     </div>
   );

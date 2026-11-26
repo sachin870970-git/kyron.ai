@@ -25,6 +25,7 @@ export type UserIntent =
   | 'CREATIVE_WRITING'
   | 'JOKE_OR_HUMOR'
   | 'FOLLOW_UP'
+  | 'META_PERFORMANCE'
   | 'CREATOR_IDENTITY'
   | 'GENERAL_DISCUSSION';
 
@@ -42,43 +43,51 @@ export interface IntentClassificationResult {
   };
 }
 
-// Regex patterns for greetings
+// Regex patterns for greetings (allows trailing colons/punctuation and optional address like "hello:", "hi there", "hello kyron")
 const GREETING_REGEX =
-  /^(hello|hi|hey|heyy|heya|hiya|greetings|good\s+(morning|afternoon|evening|day)|namaste|namaskar|pranam|ram\s*ram|salaam|adaab|hola|bonjour)[\s!.,?~-]*$/i;
+  /^(?:hello|hi|hey|heyy|heya|hiya|greetings|good\s+(?:morning|afternoon|evening|day)|namaste|namaskar|pranam|ram\s*ram|salaam|adaab|hola|bonjour)(?:\s+(?:there|everyone|all|kyron|ai|assistant|friend|buddy|bro|bhai|ji|sir|ma'?am))?[\s!:;.,?~-]*$/i;
 
 // Regex patterns for casual check-ins and conversational inquiries
 const CASUAL_CHAT_REGEX =
-  /(how\s+(are\s+you|r\s+u|have\s+you\s+been|is\s+it\s+going|are\s+things)|what'?s\s+up|wassup|sup|kya\s+haal|kaise\s+ho|kaisi\s+ho|kaisa\s+hai|sab\s+theek|aap\s+kaise\s+hai|aap\s+kaise\s+ho|how\s+are\s+you\s+doing)/i;
+  /^(?:(?:hello|hi|hey|ok|okay|namaste)[,:\s]+)?(?:how\s+(?:are\s+you|r\s+u|have\s+you\s+been|is\s+it\s+going|are\s+things|are\s+you\s+doing)(?:\s+today)?|what'?s\s+up|wassup|sup|kya\s+haal(?:\s+chal)?(?:\s+hai)?|kaise\s+ho|kaisi\s+ho|kaisa\s+hai|sab\s+(?:theek|thik|badhiya)(?:\s+hai)?|aap\s+kaise\s+(?:hain|ho))[\s!:;.,?~-]*$/i;
 
-// Regex patterns for thanks
+// Regex patterns for thanks (strict word boundaries + anchors so words like "gravity" never match "ty")
 const THANKS_REGEX =
-  /(thank\s+you|thanks|thx|ty|thank\s+u|thanks\s+a\s+lot|thank\s+you\s+so\s+much|shukriya|dhanyawad|bahut\s+shukriya|many\s+thanks)/i;
+  /^(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?|thx|\bty\b|thank\s+u|shukriya|dhanyawad|bahut\s+shukriya|many\s+thanks)[\s!:;.,?~-]*$/i;
 
 // Regex patterns for acknowledgements
 const ACKNOWLEDGEMENT_REGEX =
-  /^(okay|ok|okk|okie|alright|fine|cool|got\s+it|understood|noted|thik\s+hai|theek\s+hai|accha|achha|sahi\s+hai|sure|sounds\s+good|yep|yes|haan|ha)[\s!.,?~-]*$/i;
+  /^(okay|ok|okk|okie|alright|fine|cool|got\s+it|understood|noted|thik\s+hai|theek\s+hai|accha|achha|sahi\s+hai|sure|sounds\s+good|yep|yes|haan|ha)[\s!:;.,?~-]*$/i;
 
 // Regex patterns for farewells
 const FAREWELL_REGEX =
-  /^(bye|goodbye|bye\s+bye|cya|see\s+you|see\s+ya|tata|alvida|phir\s+milte\s+hain|good\s+night|gn|have\s+a\s+good\s+(one|day))[\s!.,?~-]*$/i;
+  /^(bye|goodbye|bye\s+bye|cya|see\s+you|see\s+ya|tata|alvida|phir\s+milte\s+hain|good\s+night|gn|have\s+a\s+good\s+(one|day))[\s!:;.,?~-]*$/i;
 
-// Follow-up patterns
+// Follow-up patterns (both multi-word phrases and short contextual follow-ups)
 const FOLLOW_UP_PATTERNS = [
+  /^(?:why|how|continue|go\s+on|more|elaborate|explain\s+more|tell\s+me\s+more|expand|next|and\s+then|aur\s+batao|aage\s+batao|aur\s+samjhao|kyu|kyun)[\s?!.,]*$/i,
   /explain\s+(it\s+)?in\s+hindi/i,
   /hindi\s+mein\s+samjhao/i,
   /hindi\s+me\s+batao/i,
   /in\s+hindi(\s+please)?/i,
+  /in\s+hinglish(\s+please)?/i,
+  /in\s+english(\s+please)?/i,
   /now\s+explain\s+with\s+(an?\s+)?example/i,
   /give\s+(me\s+)?(an?\s+)?example/i,
   /example\s+dekar\s+samjhao/i,
   /example\s+batao/i,
   /tell\s+me\s+more/i,
-  /explain\s+further/i,
+  /explain\s+(further|more|that|this|again)/i,
   /what\s+are\s+its\s+(functions|parts|uses|benefits)/i,
   /its\s+main\s+functions/i,
   /what\s+else/i,
   /how\s+does\s+it\s+work/i,
+  /summarize\s+(that|this|it|above)/i,
+  /simplify\s+(that|this|it)/i,
 ];
+
+const META_PERFORMANCE_REGEX =
+  /(?:why\s+(?:are\s+you|r\s+u|is\s+it|so)\s+.*?(?:late|slow|delay|taking\s+(?:so\s+)?long)|(?:late|slow)\s+(?:respons|reply|replies|answer)|(?:itna|bahut|bhot)\s+(?:slow|late)|der\s+se\s+(?:reply|jawab)|itna\s+time\s+kyu)/i;
 
 /**
  * Detect language of the input
@@ -88,7 +97,7 @@ export function detectInputLanguage(text: string): 'english' | 'hindi' | 'hingli
   if (/[\u0900-\u097F]/.test(trimmed)) {
     return 'hindi';
   }
-  const hinglishMarkers = /\b(namaste|kaise|kaisi|kaisa|kya|kyun|kyu|kar|karo|karna|raha|rahe|rahi|hai|hain|ho|hoon|nahi|nahin|haan|bhai|batao|samjhao|mujhe|mera|aap|tum|thik|achha|bahut)\b/i;
+  const hinglishMarkers = /\b(hinglish|namaste|kaise|kaisi|kaisa|kya|kyun|kyu|kar|karo|karna|karein|raha|rahe|rahi|hai|hain|ho|hoon|hun|nahi|nahin|haan|bhai|batao|bataiye|samjhao|mujhe|mera|aap|aapka|aapko|tum|tumhe|tumhara|tujhe|kisne|banaya|kaun|thik|theek|achha|accha|bahut|shukriya|dhanyawad)\b/i;
   if (hinglishMarkers.test(trimmed)) {
     return 'hinglish';
   }
@@ -232,7 +241,18 @@ export function classifyUserIntent(prompt: string, messages: any[] = []): Intent
     };
   }
 
-  // 7. Follow-up Intent ("Explain it in Hindi", "Now explain with an example", etc.)
+  // 6.5 Meta-performance questions ("Why are you giving such late responses?")
+  if (META_PERFORMANCE_REGEX.test(lower)) {
+    return {
+      intent: 'META_PERFORMANCE',
+      confidence: 0.96,
+      isSimpleConversational: false,
+      language: lang,
+      recommendedLength: 'concise',
+    };
+  }
+
+  // 7. Follow-up Intent ("Explain it in Hindi", "Why?", "Continue", "Give an example")
   const isFollowUpPattern = FOLLOW_UP_PATTERNS.some((pattern) => pattern.test(lower));
   if (isFollowUpPattern || lower.startsWith('okay, now explain') || lower.startsWith('now explain')) {
     const priorTopic = extractPriorTopic(messages, clean);
@@ -274,7 +294,7 @@ export function classifyUserIntent(prompt: string, messages: any[] = []): Intent
     return {
       intent: 'SIMPLE_FACTUAL',
       confidence: 0.95,
-      isSimpleConversational: true,
+      isSimpleConversational: false,
       language: lang,
       recommendedLength: 'concise',
     };

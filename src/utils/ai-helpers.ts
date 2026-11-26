@@ -222,6 +222,72 @@ export interface ContextMessage {
  *    - Merges consecutive turns of identical roles into single turns
  *    - Last turn MUST be 'user'
  */
+export const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB per file
+export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+
+const TEXT_FILE_EXTENSIONS = new Set([
+  'txt', 'md', 'markdown', 'csv', 'json', 'js', 'jsx', 'ts', 'tsx',
+  'py', 'html', 'htm', 'css', 'xml', 'yaml', 'yml', 'sql', 'log', 'env',
+]);
+
+const ALLOWED_BINARY_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+]);
+
+export function isTextDocumentAttachment(name: string, mimeType: string): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
+    return true;
+  }
+  const ext = (name || '').split('.').pop()?.toLowerCase() || '';
+  return TEXT_FILE_EXTENSIONS.has(ext);
+}
+
+export function validateAttachmentFile(file: {
+  name: string;
+  size: number;
+  mimeType: string;
+}): { valid: boolean; reason?: string } {
+  const name = file.name || 'file';
+  const mime = (file.mimeType || '').toLowerCase();
+
+  if (typeof file.size === 'number' && file.size > MAX_ATTACHMENT_BYTES) {
+    return {
+      valid: false,
+      reason: `"${name}" exceeds the 15 MB upload limit.`,
+    };
+  }
+
+  if (ALLOWED_BINARY_MIMES.has(mime) || isTextDocumentAttachment(name, mime)) {
+    return { valid: true };
+  }
+
+  return {
+    valid: false,
+    reason: `Unsupported file type for "${name}". Upload images (PNG/JPG/WebP/GIF), PDF, or code/text documents (.txt, .md, .csv, .json, .py, .js, .ts).`,
+  };
+}
+
+export function decodeBase64Utf8(dataUrlOrBase64: string): string {
+  const raw = dataUrlOrBase64.includes('base64,')
+    ? dataUrlOrBase64.split('base64,')[1]
+    : dataUrlOrBase64;
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(raw, 'base64').toString('utf8');
+  }
+  const binary = atob(raw);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 export function pruneConversationContext(
   messages: ContextMessage[],
   maxTurns: number = 12
@@ -238,7 +304,7 @@ export function pruneConversationContext(
   if (validMessages.length === 0) return [];
 
   // Sliding window over the most recent N turns
-  let windowed = validMessages.slice(-maxTurns);
+  const windowed = validMessages.slice(-maxTurns);
   const lastIdx = windowed.length - 1;
 
   // Process and sanitize each turn
@@ -263,10 +329,13 @@ export function pruneConversationContext(
       }
     }
 
-    // Only allow heavy binary attachments on the latest turn
-    const attachments = isLatest && msg.attachments && msg.attachments.length > 0
-      ? msg.attachments
-      : undefined;
+    // Only allow heavy binary attachments on the latest turn; annotate prior turns lightly
+    const hasMsgAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+    const attachments = isLatest && hasMsgAttachments ? msg.attachments : undefined;
+    if (!isLatest && hasMsgAttachments && msg.attachments) {
+      const names = msg.attachments.map((a) => a.name || a.mimeType).join(', ');
+      text = `${text}\n[Prior attachment: ${names}]`.trim();
+    }
 
     return {
       role,

@@ -1,0 +1,630 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator membership registry",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public-safe user profile without PII",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Strictly isolated PII document for authenticated user",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "preferredLocale": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "email", "createdAt", "updatedAt"]
+    },
+    "VoicePreferences": {
+      "title": "VoicePreferences",
+      "description": "User-saved voice synthesis preferences and tuning parameters",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "preferredVoiceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "preferredProvider": {
+          "type": "string",
+          "enum": ["gemini", "sarvam", "google_cloud", "elevenlabs", "azure", "openai", "polly"]
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "accent": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["female", "male", "neutral"]
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["warm", "professional", "cheerful", "calm", "empathetic", "energetic"]
+        },
+        "speed": {
+          "type": "number"
+        },
+        "pitch": {
+          "type": "number"
+        },
+        "volume": {
+          "type": "number"
+        },
+        "autoLanguageDetect": {
+          "type": "boolean"
+        },
+        "autoPunctuation": {
+          "type": "boolean"
+        },
+        "autoPlay": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "preferredVoiceId",
+        "preferredProvider",
+        "language",
+        "accent",
+        "gender",
+        "tone",
+        "speed",
+        "pitch",
+        "volume",
+        "autoLanguageDetect",
+        "autoPunctuation",
+        "autoPlay",
+        "updatedAt"
+      ]
+    },
+    "VoiceProviderConfig": {
+      "title": "VoiceProviderConfig",
+      "description": "Configured TTS provider availability and routing priority",
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "isEnabled": {
+          "type": "boolean"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "priority": {
+          "type": "number"
+        },
+        "supportsHindi": {
+          "type": "boolean"
+        },
+        "supportsStreaming": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["providerId", "displayName", "isEnabled", "isActive", "priority", "supportsHindi", "supportsStreaming", "updatedAt"]
+    },
+    "VoiceUsageHistory": {
+      "title": "VoiceUsageHistory",
+      "description": "Server-logged voice synthesis history and failover telemetry",
+      "type": "object",
+      "properties": {
+        "usageId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "providerId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "voiceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "characterCount": {
+          "type": "number"
+        },
+        "creditsUsed": {
+          "type": "number"
+        },
+        "latencyMs": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "failed", "fallback"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["usageId", "userId", "providerId", "voiceId", "language", "characterCount", "creditsUsed", "latencyMs", "status", "createdAt"]
+    },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Subscription tier catalog and quota entitlements",
+      "type": "object",
+      "properties": {
+        "planId": {
+          "type": "string",
+          "enum": ["free", "basic", "pro", "premium", "ultra", "ultra-max", "enterprise"]
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "monthlyPriceINR": {
+          "type": "number"
+        },
+        "yearlyPriceINR": {
+          "type": "number"
+        },
+        "monthlyPriceUSD": {
+          "type": "number"
+        },
+        "yearlyPriceUSD": {
+          "type": "number"
+        },
+        "monthlyCredits": {
+          "type": "number"
+        },
+        "dailyMessageLimit": {
+          "type": "number"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "planId",
+        "name",
+        "monthlyPriceINR",
+        "yearlyPriceINR",
+        "monthlyPriceUSD",
+        "yearlyPriceUSD",
+        "monthlyCredits",
+        "dailyMessageLimit",
+        "isActive",
+        "updatedAt"
+      ]
+    },
+    "UserSubscription": {
+      "title": "UserSubscription",
+      "description": "Server-verified user subscription state",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["free", "basic", "pro", "premium", "ultra", "ultra-max", "enterprise"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expired", "cancelled", "pending"]
+        },
+        "interval": {
+          "type": "string",
+          "enum": ["monthly", "yearly"]
+        },
+        "gateway": {
+          "type": "string",
+          "enum": ["system", "razorpay", "cashfree", "phonepe", "stripe", "admin_grant"]
+        },
+        "lastOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastTransactionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "startDateMs": {
+          "type": "number"
+        },
+        "expiryDateMs": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "plan", "status", "interval", "gateway", "startDateMs", "expiryDateMs", "updatedAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Server-initiated payment order tracked prior to gateway capture",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gateway": {
+          "type": "string",
+          "enum": ["razorpay", "cashfree", "phonepe", "stripe"]
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "interval": {
+          "type": "string",
+          "enum": ["monthly", "yearly"]
+        },
+        "amountMinor": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["INR", "USD"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["created", "pending", "paid", "failed", "cancelled", "refunded"]
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["orderId", "userId", "gateway", "planId", "interval", "amountMinor", "currency", "status", "idempotencyKey", "createdAt", "updatedAt"]
+    },
+    "VerifiedTransaction": {
+      "title": "VerifiedTransaction",
+      "description": "Cryptographically & gateway API verified payment ledger record",
+      "type": "object",
+      "properties": {
+        "transactionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gateway": {
+          "type": "string",
+          "enum": ["razorpay", "cashfree", "phonepe", "stripe", "admin_grant"]
+        },
+        "gatewayPaymentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "interval": {
+          "type": "string",
+          "enum": ["monthly", "yearly"]
+        },
+        "amountMinor": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["INR", "USD"]
+        },
+        "method": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["paid", "failed", "cancelled", "refunded"]
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "verifiedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "transactionId",
+        "orderId",
+        "userId",
+        "gateway",
+        "gatewayPaymentId",
+        "planId",
+        "interval",
+        "amountMinor",
+        "currency",
+        "method",
+        "status",
+        "invoiceNumber",
+        "verifiedAt"
+      ]
+    },
+    "PaymentWebhookEvent": {
+      "title": "PaymentWebhookEvent",
+      "description": "Idempotent gateway webhook delivery log",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gateway": {
+          "type": "string",
+          "enum": ["razorpay", "cashfree", "phonepe", "stripe"]
+        },
+        "eventType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "processedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["eventId", "gateway", "eventType", "verified", "processedAt"]
+    },
+    "UserCredits": {
+      "title": "UserCredits",
+      "description": "Authoritative user credit balance and cycle counters",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "balance": {
+          "type": "number"
+        },
+        "monthlyAllowance": {
+          "type": "number"
+        },
+        "totalSpent": {
+          "type": "number"
+        },
+        "voiceSecondsUsed": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "balance", "monthlyAllowance", "totalSpent", "voiceSecondsUsed", "updatedAt"]
+    },
+    "UsageLog": {
+      "title": "UsageLog",
+      "description": "Granular AI chat and voice credit deduction log",
+      "type": "object",
+      "properties": {
+        "logId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "feature": {
+          "type": "string",
+          "enum": ["tts", "tts_stream", "chat", "transcribe", "image"]
+        },
+        "creditsDeducted": {
+          "type": "number"
+        },
+        "units": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["logId", "userId", "feature", "creditsDeducted", "units", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role membership lookup collection"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Public-safe user metadata profile"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Isolated PII subcollection (email, phone)"
+    },
+    "/voice_preferences/{userId}": {
+      "schema": { "$ref": "#/entities/VoicePreferences" },
+      "description": "Saved user voice synthesis preferences"
+    },
+    "/voice_providers/{providerId}": {
+      "schema": { "$ref": "#/entities/VoiceProviderConfig" },
+      "description": "TTS provider registry and failover priorities"
+    },
+    "/voice_usage_history/{usageId}": {
+      "schema": { "$ref": "#/entities/VoiceUsageHistory" },
+      "description": "TTS request and failover logs per user"
+    },
+    "/subscription_plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPlan" },
+      "description": "Authoritative subscription plan catalog"
+    },
+    "/user_subscriptions/{userId}": {
+      "schema": { "$ref": "#/entities/UserSubscription" },
+      "description": "Server-verified active subscription per user"
+    },
+    "/payment_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentOrder" },
+      "description": "Server-created payment orders awaiting or finished verification"
+    },
+    "/verified_transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/VerifiedTransaction" },
+      "description": "Gateway-verified payment receipts and refund records"
+    },
+    "/payment_webhook_events/{eventId}": {
+      "schema": { "$ref": "#/entities/PaymentWebhookEvent" },
+      "description": "Server-only idempotent webhook audit ledger"
+    },
+    "/user_credits/{userId}": {
+      "schema": { "$ref": "#/entities/UserCredits" },
+      "description": "Real-time AI & voice credit wallet per user"
+    },
+    "/usage_logs/{logId}": {
+      "schema": { "$ref": "#/entities/UsageLog" },
+      "description": "Per-operation credit deduction ledger"
+    }
+  }
+}

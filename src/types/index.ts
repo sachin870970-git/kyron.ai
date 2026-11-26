@@ -77,12 +77,34 @@ export interface WatermarkConfig {
   fontSize: number;
 }
 
+export interface ContextCompassState {
+  enabled: boolean;
+  goal: string;
+  currentTask: string;
+  trackedContext: string[];
+  stepIndex: number;
+  totalSteps: number;
+  suggestedNextStep: string;
+  userCorrected?: boolean;
+  updatedAt: number;
+}
+
+export interface AnswerTransparencyMeta {
+  summary: string;
+  sources: Citation[];
+  assumptions: string[];
+  confidenceLevel: 'verified-search' | 'contextual-synthesis' | 'reasoning-only';
+  confidenceReason: string;
+  verifiedVsSuggestedNote: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'model' | 'system';
   content: string;
   timestamp: number;
   mode?: AIMode;
+  modelUsed?: string;
   attachments?: Attachment[];
   citations?: Citation[];
   artifacts?: Artifact[];
@@ -92,6 +114,7 @@ export interface Message {
   latency?: LatencyMetrics;
   metrics?: LatencyMetrics;
   dualWork?: DualWorkResponse;
+  transparency?: AnswerTransparencyMeta;
   caption?: {
     text: string;
     language: 'english' | 'hindi' | 'hinglish';
@@ -108,6 +131,7 @@ export interface ChatSession {
   mode: AIMode;
   customSystemPrompt?: string;
   isPinned?: boolean;
+  compass?: ContextCompassState;
 }
 
 export interface UserSettings {
@@ -155,7 +179,7 @@ export interface AuthSession {
 }
 
 // Subscription & Billing Types
-export type PlanTier = 'free' | 'basic' | 'pro' | 'ultra' | 'ultra-max' | 'enterprise';
+export type PlanTier = 'free' | 'basic' | 'pro' | 'premium' | 'ultra' | 'ultra-max' | 'enterprise';
 export type BillingInterval = 'monthly' | 'yearly';
 
 export interface PlanLimits {
@@ -168,24 +192,173 @@ export interface PlanLimits {
   priorityProcessing: boolean;
 }
 
+export interface PlanCatalogEntry {
+  id: PlanTier;
+  name: string;
+  badge: string;
+  description: string;
+  monthlyPriceINR: number;
+  yearlyPriceINR: number;
+  monthlyPriceUSD: number;
+  yearlyPriceUSD: number;
+  monthlyCredits: number;
+  dailyMessageLimit: number;
+  maxResolution: string;
+  voiceQuality: string;
+  features: string[];
+  isActive: boolean;
+}
+
 export interface SubscriptionState {
   plan: PlanTier;
   interval: BillingInterval;
-  status: 'active' | 'canceled' | 'trialing';
+  status: 'active' | 'expired' | 'canceled' | 'cancelled' | 'pending' | 'trialing';
   renewalDate: string;
+  expiryDateMs?: number;
+  gateway?: string;
   dailyMessagesUsed: number;
   imageGenerationsUsed: number;
   videoGenerationsUsed: number;
 }
 
+export interface CreditWallet {
+  userId: string;
+  balance: number;
+  monthlyAllowance: number;
+  totalSpent: number;
+  voiceSecondsUsed: number;
+  updatedAt: number;
+}
+
+export type PaymentGatewayId = 'razorpay' | 'cashfree' | 'phonepe' | 'stripe';
+
+export interface PaymentGatewayStatus {
+  id: PaymentGatewayId;
+  name: string;
+  region: 'India' | 'International' | 'Global';
+  methods: string[];
+  configured: boolean;
+  isLiveMode: boolean;
+  missingEnvVars: string[];
+  recommendedCurrency: 'INR' | 'USD';
+}
+
+export type PaymentTxStatus = 'created' | 'pending' | 'paid' | 'failed' | 'cancelled' | 'refunded';
+
+export interface VerifiedTransactionRecord {
+  transactionId: string;
+  orderId: string;
+  userId: string;
+  userEmail?: string;
+  gateway: PaymentGatewayId | 'admin_grant';
+  gatewayPaymentId: string;
+  planId: PlanTier;
+  interval: BillingInterval;
+  amountMinor: number;
+  amount: number;
+  currency: 'INR' | 'USD';
+  method: string;
+  status: PaymentTxStatus;
+  invoiceNumber: string;
+  createdAt: number;
+  verifiedAt?: number;
+  failureReason?: string;
+}
+
 export interface PaymentTransaction {
   id: string;
+  orderId?: string;
+  gatewayPaymentId?: string;
+  gateway?: string;
+  method?: string;
   date: string;
   amount: number;
+  currency?: 'INR' | 'USD';
   plan: PlanTier;
   interval: BillingInterval;
   invoiceNumber: string;
-  status: 'succeeded' | 'refunded';
+  status: 'succeeded' | 'paid' | 'pending' | 'failed' | 'cancelled' | 'refunded';
+}
+
+// Voice Providers & Preferences Types
+export type VoiceProviderId =
+  | 'gemini'
+  | 'sarvam'
+  | 'google_cloud'
+  | 'elevenlabs'
+  | 'azure'
+  | 'openai'
+  | 'polly';
+
+export type VoiceGender = 'female' | 'male' | 'neutral';
+export type VoiceEmotionTone =
+  | 'warm'
+  | 'professional'
+  | 'cheerful'
+  | 'calm'
+  | 'empathetic'
+  | 'energetic';
+
+export interface VoiceProviderStatus {
+  id: VoiceProviderId;
+  displayName: string;
+  isEnabled: boolean;
+  configured: boolean;
+  available: boolean;
+  priority: number;
+  supportsHindi: boolean;
+  supportsStreaming: boolean;
+  missingEnvVars: string[];
+  description: string;
+}
+
+export interface VoiceModelInfo {
+  id: string;
+  provider: VoiceProviderId;
+  providerName: string;
+  providerVoiceId: string;
+  name: string;
+  gender: VoiceGender;
+  language: string;
+  languageCode: string;
+  accent: string;
+  style: string;
+  supportedTones: VoiceEmotionTone[];
+  isHindiNative: boolean;
+  supportsStreaming: boolean;
+  samplePreviewText: string;
+  creditsPer1kChars: number;
+}
+
+export interface VoicePreferences {
+  userId: string;
+  preferredVoiceId: string;
+  preferredProvider: VoiceProviderId;
+  language: string;
+  accent: string;
+  gender: VoiceGender;
+  tone: VoiceEmotionTone;
+  speed: number;
+  pitch: number;
+  volume: number;
+  autoLanguageDetect: boolean;
+  autoPunctuation: boolean;
+  autoPlay: boolean;
+  updatedAt: number;
+}
+
+export interface VoiceUsageHistoryEntry {
+  usageId: string;
+  userId: string;
+  providerId: string;
+  voiceId: string;
+  language: string;
+  characterCount: number;
+  creditsUsed: number;
+  latencyMs: number;
+  status: 'success' | 'failed' | 'fallback';
+  errorMessage?: string;
+  createdAt: number;
 }
 
 export interface AdminConfig {

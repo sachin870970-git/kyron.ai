@@ -18,6 +18,10 @@ export interface QuotaClassification {
 export interface ServerApiMetrics {
   totalRequests: number;
   todayRequests: number;
+  failedRequests: number;
+  errorRatePct: number;
+  avgLatencyMs: number;
+  lastModelUsed: string | null;
   rateLimit429Errors: number;
   dailyQuotaExhaustedErrors: number;
   cacheHits: number;
@@ -33,6 +37,10 @@ class ServerQuotaManager {
   private metrics: ServerApiMetrics = {
     totalRequests: 0,
     todayRequests: 0,
+    failedRequests: 0,
+    errorRatePct: 0,
+    avgLatencyMs: 0,
+    lastModelUsed: null,
     rateLimit429Errors: 0,
     dailyQuotaExhaustedErrors: 0,
     cacheHits: 0,
@@ -43,6 +51,7 @@ class ServerQuotaManager {
     dailyQuotaLimit: 1500,
     activeProvider: 'google-gemini',
   };
+  private recentLatencies: number[] = [];
 
   // Model status: records when a model has hit daily quota or temporary rate limit
   private modelStatus: Map<string, { isDailyExhausted: boolean; exhaustedAt: number; retryUntil: number }> = new Map();
@@ -58,10 +67,13 @@ class ServerQuotaManager {
   private requestQueue: Array<() => void> = [];
 
   constructor() {
-    // Check reset daily at midnight UTC
-    setInterval(() => {
+    // Check reset daily at midnight UTC (unref so serverless workers can exit cleanly)
+    const timer = setInterval(() => {
       this.checkDailyReset();
     }, 60 * 1000);
+    if (typeof (timer as any).unref === 'function') {
+      (timer as any).unref();
+    }
   }
 
   private checkDailyReset() {
@@ -129,6 +141,8 @@ class ServerQuotaManager {
     // Daily quota exhaustion detection
     const isDailyQuota =
       message.includes('daily request limit exceeded') ||
+      message.includes('per day limit exceeded') ||
+      message.includes('generaterequestsperday') ||
       message.includes('generate_content_free_tier_requests') ||
       message.includes('per-day') ||
       message.includes('daily limit');
@@ -209,6 +223,21 @@ class ServerQuotaManager {
   }
 
   /**
+   * Briefly cool down a model that timed out so immediate failover/subsequent requests use a healthy model
+   */
+  public markModelSlow(model: string, cooldownMs = 20000): void {
+    const now = Date.now();
+    const existing = this.modelStatus.get(model);
+    if (existing && existing.retryUntil > now + cooldownMs) return;
+    this.modelStatus.set(model, {
+      isDailyExhausted: false,
+      exhaustedAt: now,
+      retryUntil: now + cooldownMs,
+    });
+    console.warn(`[QuotaManager] Model ${model} cooled down for ${Math.round(cooldownMs / 1000)}s after timeout`);
+  }
+
+  /**
    * Check if a model is currently eligible for invocation
    */
   public isModelAvailable(model: string): boolean {
@@ -263,13 +292,42 @@ class ServerQuotaManager {
   }
 
   /**
-   * Record successful request
+   * Record successful request with optional latency measurement
    */
-  public recordSuccess(model: string, tokens: number): void {
+  public recordSuccess(model: string, tokens: number, latencyMs?: number): void {
     this.metrics.totalRequests++;
     this.metrics.todayRequests++;
+    this.metrics.lastModelUsed = model;
     this.metrics.modelUsage[model] = (this.metrics.modelUsage[model] || 0) + 1;
     this.metrics.estimatedTokens += tokens;
+    if (typeof latencyMs === 'number' && latencyMs > 0) {
+      this.recentLatencies.push(latencyMs);
+      if (this.recentLatencies.length > 50) {
+        this.recentLatencies.shift();
+      }
+      const avg = this.recentLatencies.reduce((a, b) => a + b, 0) / this.recentLatencies.length;
+      this.metrics.avgLatencyMs = Math.round(avg);
+    }
+    this.recalculateErrorRate();
+  }
+
+  /**
+   * Record failed request for accurate error rate tracking
+   */
+  public recordFailure(): void {
+    this.metrics.totalRequests++;
+    this.metrics.todayRequests++;
+    this.metrics.failedRequests++;
+    this.recalculateErrorRate();
+  }
+
+  private recalculateErrorRate(): void {
+    if (this.metrics.totalRequests <= 0) {
+      this.metrics.errorRatePct = 0;
+      return;
+    }
+    this.metrics.errorRatePct =
+      Math.round((this.metrics.failedRequests / this.metrics.totalRequests) * 1000) / 10;
   }
 
   /**

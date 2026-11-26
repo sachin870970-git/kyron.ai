@@ -18,7 +18,7 @@ import {
   classifyUserIntent,
   extractPriorTopic,
   UserIntent,
-} from './intent-classifier';
+} from './intent-classifier.ts';
 
 export interface GeneratedKnowledgeResponse {
   content: string;
@@ -175,7 +175,7 @@ export function generateAutonomousResponse(
   messages: any[],
   currentPrompt: string,
   mode: string = 'standard'
-): GeneratedKnowledgeResponse {
+): GeneratedKnowledgeResponse | null {
   const p = (currentPrompt || '').trim();
   const lower = p.toLowerCase();
 
@@ -194,9 +194,15 @@ export function generateAutonomousResponse(
 
   // 2. Creator & Developer Identity (Sachin)
   if (intent === 'CREATOR_IDENTITY') {
-    if (language === 'hindi' || language === 'hinglish') {
+    if (language === 'hindi') {
       return {
         content: `मुझे **सचिन (Sachin)** ने बनाया है।\n\nमैं KYRON AI हूँ — मुझे सचिन ने डिज़ाइन और डेवलप किया है, जबकि Google Gemini AI इसके अंडरलाइंग फाउंडेशन मॉडल्स को पावर करता है।`,
+        model: 'KYRON.AI Identity & Attribution Engine',
+      };
+    }
+    if (language === 'hinglish') {
+      return {
+        content: `Mujhe **Sachin** ne banaya hai! Main KYRON AI hoon — Sachin ne mujhe design aur develop kiya hai, aur Google Gemini AI mere foundation models ko power karta hai.`,
         model: 'KYRON.AI Identity & Attribution Engine',
       };
     }
@@ -206,22 +212,29 @@ export function generateAutonomousResponse(
     };
   }
 
+  const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+
   // 3. Greetings (Hello, Hi, Good morning, etc.)
   if (intent === 'GREETING') {
     if (language === 'hindi') {
       return {
-        content: `नमस्ते! आज मैं आपकी क्या मदद कर सकती हूँ?`,
+        content: pick([
+          `नमस्ते! आज मैं आपकी क्या मदद कर सकती हूँ?`,
+          `नमस्ते! बताइए, आज हम किस विषय पर बात करें?`,
+        ]),
         model: 'KYRON.AI Conversational Engine',
       };
     }
     if (language === 'hinglish') {
       return {
-        content: `Hello! Main aapki kya madad kar sakti hoon aaj?`,
+        content: pick([
+          `Hello! Main aapki kya madad kar sakti hoon aaj?`,
+          `Hi! Bataiye, aaj kya jaanna ya karna hai?`,
+        ]),
         model: 'KYRON.AI Conversational Engine',
       };
     }
 
-    // English greetings tailored to exact greeting type
     if (/good\s+morning/i.test(lower)) {
       return {
         content: `Good morning! How can I assist you today?`,
@@ -242,13 +255,19 @@ export function generateAutonomousResponse(
     }
     if (/^hi[\s!.,?]*$/i.test(lower)) {
       return {
-        content: `Hi! What would you like to know?`,
+        content: pick([
+          `Hi! What would you like to know?`,
+          `Hi there! How can I help you today?`,
+        ]),
         model: 'KYRON.AI Conversational Engine',
       };
     }
 
     return {
-      content: `Hello! How can I help you today?`,
+      content: pick([
+        `Hello! How can I help you today?`,
+        `Hey! What can I help you with right now?`,
+      ]),
       model: 'KYRON.AI Conversational Engine',
     };
   }
@@ -263,7 +282,10 @@ export function generateAutonomousResponse(
     }
     if (language === 'hinglish') {
       return {
-        content: `Main badhiya hoon, poochhne ke liye shukriya! Aap bataiye, aaj kya chal raha hai?`,
+        content: pick([
+          `Main bilkul theek hoon, poochhne ke liye shukriya! Aap kaise hain, aaj kya chal raha hai?`,
+          `Main badhiya hoon! Aap sunaiye, kaise hain aur aaj kya help kar sakti hoon?`,
+        ]),
         model: 'KYRON.AI Conversational Engine',
       };
     }
@@ -661,11 +683,6 @@ Artificial Intelligence is fundamentally a cognitive amplifier for humanity. As 
     };
   }
 
-  // 15. General Clean Fallback (NO forced report templates!)
-  return {
-    content: `Here is a clear overview regarding **${p}**:
-
-This topic encompasses fundamental concepts, modern practical applications, and key considerations. If you have a specific question, need step-by-step guidance, code, or would like to explore a particular aspect in greater detail, please let me know!`,
-    model: 'KYRON.AI Adaptive Knowledge Engine',
-  };
+  // 15. No deterministic or local domain match — never return generic boilerplate filler
+  return null;
 }

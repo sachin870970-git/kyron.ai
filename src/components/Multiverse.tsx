@@ -302,8 +302,7 @@ export const Multiverse: React.FC<MultiverseProps> = ({
   const [councilMode, setCouncilMode] = useState<'compare' | 'debate' | 'collaborate'>('compare');
   const [selectedCouncilModels, setSelectedCouncilModels] = useState<string[]>([
     'gemini-3.1-flash-lite',
-    'gemini-flash-latest',
-    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
   ]);
   const [isCouncilLoading, setIsCouncilLoading] = useState(false);
   const [councilResponse, setCouncilResponse] = useState<MultiverseCouncilResponse | null>(null);
@@ -809,7 +808,7 @@ export const Multiverse: React.FC<MultiverseProps> = ({
               </div>
 
               {/* Model Selection Checkboxes */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[
                   {
                     id: 'gemini-3.1-flash-lite',
@@ -819,18 +818,11 @@ export const Multiverse: React.FC<MultiverseProps> = ({
                     color: 'text-cyan-400 border-cyan-800/60 bg-cyan-950/20',
                   },
                   {
-                    id: 'gemini-flash-latest',
-                    name: 'Gemini Flash Dynamic',
-                    badge: 'CREATIVE & COMPREHENSIVE',
-                    desc: 'Rich nuance, expansive prose & multi-perspective insight',
+                    id: 'gemini-4-hydrogen',
+                    name: 'Gemini 4 Hydrogen',
+                    badge: 'DEEP LOGIC & SYNTHESIS',
+                    desc: 'Rich nuance, multi-step reasoning & architecture analysis',
                     color: 'text-indigo-400 border-indigo-800/60 bg-indigo-950/20',
-                  },
-                  {
-                    id: 'gemini-3.8-flash',
-                    name: 'Gemini 3.8 Reasoning',
-                    badge: 'DEEP LOGIC & AUDIT',
-                    desc: 'Systematic multi-step reasoning & architecture scrutiny',
-                    color: 'text-violet-400 border-violet-800/60 bg-violet-950/20',
                   },
                 ].map((m) => {
                   const isChecked = selectedCouncilModels.includes(m.id);

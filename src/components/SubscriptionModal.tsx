@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { jsPDF } from 'jspdf';
 import {
   Crown,
   Check,
@@ -10,169 +11,245 @@ import {
   Download,
   AlertCircle,
   FileText,
-  Calendar,
-  Layers,
   Lock,
   RefreshCw,
   ExternalLink,
-  QrCode,
-  Copy,
+  Wallet,
+  Mic,
+  ArrowRight,
+  Ban,
 } from 'lucide-react';
-import { PlanTier, BillingInterval, SubscriptionState, PaymentTransaction } from '../types';
+import {
+  PlanTier,
+  BillingInterval,
+  SubscriptionState,
+  PaymentTransaction,
+  CreditWallet,
+  PlanCatalogEntry,
+  PaymentGatewayStatus,
+  PaymentGatewayId,
+} from '../types';
 
 interface SubscriptionModalProps {
   isOpen: boolean;
   onClose: () => void;
   subscription: SubscriptionState;
-  onUpdateSubscription: (newPlan: PlanTier, interval: BillingInterval) => void;
+  credits?: CreditWallet;
+  onUpdateSubscription: (newPlan: PlanTier, interval: BillingInterval, status?: SubscriptionState['status']) => void;
+  onCreditsUpdated?: (wallet: CreditWallet) => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
+  isFirebaseSignedIn?: boolean;
+  onOpenAuthModal?: () => void;
+  userEmail?: string;
+  userName?: string;
 }
 
-const PLAN_DETAILS: Record<PlanTier, {
-  name: string;
-  monthlyPrice: number;
-  yearlyPrice: number;
-  monthlyPriceINR: number;
-  yearlyPriceINR: number;
-  badge: string;
-  desc: string;
-  features: string[];
-}> = {
-  free: {
+const FALLBACK_DISPLAY_PLANS: PlanCatalogEntry[] = [
+  {
+    id: 'free',
     name: 'Free Starter',
-    monthlyPrice: 0,
-    yearlyPrice: 0,
+    badge: 'Starter Tier',
+    description: 'Essential AI chat, Hindi voice preview, and starter credits',
     monthlyPriceINR: 0,
     yearlyPriceINR: 0,
-    badge: 'Basic Tier',
-    desc: 'Essential AI capabilities for daily queries and lightweight creation',
+    monthlyPriceUSD: 0,
+    yearlyPriceUSD: 0,
+    monthlyCredits: 100,
+    dailyMessageLimit: 30,
+    maxResolution: 'Standard HD',
+    voiceQuality: 'Standard Neural',
     features: [
-      '50 daily AI messages',
-      'Fast Gemini 3.1-Flash-Lite & Flash-Latest engine',
-      'Basic image generation',
-      'Standard response speed',
-      'Community support',
+      '30 daily AI messages',
+      '100 monthly voice & AI credits',
+      'Hindi, English & Hinglish chat',
+      'Standard AI voice preview',
     ],
+    isActive: true,
   },
-  basic: {
+  {
+    id: 'basic',
     name: 'Basic Explorer',
-    monthlyPrice: 5,
-    yearlyPrice: 50,
-    monthlyPriceINR: 399,
-    yearlyPriceINR: 3990,
-    badge: 'Affordable Entry',
-    desc: 'Enhanced multilingual AI voice and 2K generative creation',
+    badge: 'Value Entry',
+    description: 'Natural Indian Hindi & English voice conversation with 1,500 credits',
+    monthlyPriceINR: 299,
+    yearlyPriceINR: 2990,
+    monthlyPriceUSD: 4,
+    yearlyPriceUSD: 40,
+    monthlyCredits: 1500,
+    dailyMessageLimit: 250,
+    maxResolution: '2K HD',
+    voiceQuality: 'HD Indian Multilingual',
     features: [
-      '300 daily AI messages',
-      'Natural Indian Hindi & multilingual voice conversation',
-      '2K High-Definition Image Diffusion',
-      'Video storyboards & scene generation',
-      'Faster response queuing',
+      '250 daily AI messages',
+      '1,500 monthly voice & studio credits',
+      'Natural Indian Hindi, Hinglish & English TTS',
+      '2K Image Studio generations',
     ],
+    isActive: true,
   },
-  pro: {
+  {
+    id: 'pro',
     name: 'Pro Performance',
-    monthlyPrice: 19,
-    yearlyPrice: 190,
+    badge: 'Most Popular',
+    description: 'Priority low-latency streaming voices, deep reasoning & 4K studios',
     monthlyPriceINR: 999,
     yearlyPriceINR: 9990,
-    badge: 'Most Popular',
-    desc: 'High-speed generative power for creative professionals & developers',
+    monthlyPriceUSD: 12,
+    yearlyPriceUSD: 120,
+    monthlyCredits: 6000,
+    dailyMessageLimit: 1000,
+    maxResolution: '4K UHD',
+    voiceQuality: 'Studio Neural HD + Streaming',
     features: [
-      '1,000 high-speed AI messages daily',
-      'Deep Reasoning protocol with thinking steps',
-      'Photorealistic 4K image generations daily',
-      'Full AI Video Generation Studio & export',
-      'Full Multiverse Explorer & parallel council',
-      'Priority server allocation & zero latency queues',
-      'GST invoice & commercial usage rights',
+      '1,000 high-speed daily AI messages',
+      '6,000 monthly voice & AI credits',
+      'Ultra-low latency 24kHz PCM voice streaming',
+      'Multi-provider voice routing & failover',
+      '4K Image Studio & AI Video Studio access',
+      'Verified GST PDF invoices',
     ],
+    isActive: true,
   },
-  ultra: {
-    name: 'Ultra Mastermind',
-    monthlyPrice: 29,
-    yearlyPrice: 290,
+  {
+    id: 'premium',
+    name: 'Premium Sovereign',
+    badge: 'Maximum Power',
+    description: 'Unrestricted flagship reasoning, 25,000 monthly credits & VIP voice routing',
     monthlyPriceINR: 2499,
     yearlyPriceINR: 24990,
-    badge: 'Ultimate Power',
-    desc: 'Maximum limits, highest available reasoning, 8K rendering & dedicated capacity',
+    monthlyPriceUSD: 29,
+    yearlyPriceUSD: 290,
+    monthlyCredits: 25000,
+    dailyMessageLimit: -1,
+    maxResolution: '8K Master',
+    voiceQuality: 'Master Expressive Studio',
     features: [
-      '5,000 high-speed AI messages daily',
-      'Unrestricted 4K/8K image generations daily',
-      'Full 1080p/4K master AI Video creation & timeline editor',
-      'Deep Reasoning with full chain-of-thought analysis',
-      'Advanced Multiverse Explorer & VR cosmos simulator',
-      'Highest API rate limits & dedicated pipeline',
-      'VIP priority 24/7 support & verified badge',
+      'Unlimited daily AI conversations',
+      '25,000 monthly voice & studio credits',
+      'Priority ElevenLabs, Sarvam & Gemini HD voice access',
+      '8K Image Diffusion & multi-track Video Editor',
+      'Multiverse Council & Scientific Engine priority',
+      'Priority verified support & SLA',
     ],
-  },
-  'ultra-max': {
-    name: 'Ultra Max Sovereign',
-    monthlyPrice: 59,
-    yearlyPrice: 590,
-    monthlyPriceINR: 4999,
-    yearlyPriceINR: 49990,
-    badge: 'Supreme Tier',
-    desc: 'Uncapped sovereign intelligence with VIP dedicated compute & custom fine-tuning',
-    features: [
-      'Infinite unrestricted high-priority requests',
-      'Dedicated VIP compute cluster with zero queueing',
-      'Master 8K Image Diffusion & multi-track Video Studio',
-      'Direct priority WhatsApp & Telegram VIP support',
-      'Commercial reseller & enterprise API access rights',
-      'Custom fine-tuned voice persona creation',
-    ],
-  },
-  enterprise: {
-    name: 'Enterprise Ultra',
-    monthlyPrice: 79,
-    yearlyPrice: 790,
-    monthlyPriceINR: 3999,
-    yearlyPriceINR: 39990,
-    badge: 'Corporate',
-    desc: 'Custom enterprise deployment with dedicated SLA and custom models',
-    features: [
-      'Custom rate limits and team seats',
-      'Dedicated enterprise VPC server',
-      'Custom fine-tuning and embeddings',
-      '24/7 dedicated solutions architect',
-    ],
-  },
-};
-
-const INITIAL_TRANSACTIONS: PaymentTransaction[] = [
-  {
-    id: 'tx-81920',
-    date: '2026-10-15',
-    amount: 19,
-    plan: 'pro',
-    interval: 'monthly',
-    invoiceNumber: 'INV-2026-81920',
-    status: 'succeeded',
+    isActive: true,
   },
 ];
+
+const STATUS_BADGE: Record<string, string> = {
+  paid: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+  succeeded: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+  pending: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+  created: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+  failed: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+  cancelled: 'bg-slate-500/20 text-slate-300 border-slate-500/30',
+  refunded: 'bg-purple-500/20 text-purple-300 border-purple-500/30',
+};
 
 export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   isOpen,
   onClose,
   subscription,
+  credits,
   onUpdateSubscription,
+  onCreditsUpdated,
+  getAuthHeaders,
+  isFirebaseSignedIn = false,
+  onOpenAuthModal,
+  userEmail = '',
+  userName = 'KYRON Customer',
 }) => {
   const [interval, setInterval] = useState<BillingInterval>(subscription.interval || 'monthly');
+  const [currencyMode, setCurrencyMode] = useState<'INR' | 'USD'>('INR');
   const [activeTab, setActiveTab] = useState<'plans' | 'billing'>('plans');
+  const [catalogPlans, setCatalogPlans] = useState<PlanCatalogEntry[]>(FALLBACK_DISPLAY_PLANS);
+  const [gateways, setGateways] = useState<PaymentGatewayStatus[]>([]);
   const [selectedPlanForCheckout, setSelectedPlanForCheckout] = useState<PlanTier | null>(null);
-  const [checkoutMode, setCheckoutMode] = useState<'gateway' | 'upi_qr'>('gateway');
-  const [utrInput, setUtrInput] = useState('');
-  const [copiedUpi, setCopiedUpi] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState<'razorpay' | 'upi' | 'card'>('razorpay');
+  const [selectedGateway, setSelectedGateway] = useState<PaymentGatewayId>('razorpay');
+  const [isLoadingData, setIsLoadingData] = useState(false);
   const [isProcessingCheckout, setIsProcessingCheckout] = useState(false);
-  const [paymentStatus, setPaymentStatus] = useState<'idle' | 'creating_order' | 'verifying' | 'succeeded' | 'failed'>('idle');
+  const [paymentStatus, setPaymentStatus] = useState<'idle' | 'creating_order' | 'awaiting_gateway' | 'verifying' | 'succeeded' | 'failed'>('idle');
   const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [gatewayConfig, setGatewayConfig] = useState<{ keyId: string; isLiveMode: boolean; currency: string } | null>(null);
+  const [paymentSuccessNote, setPaymentSuccessNote] = useState<string | null>(null);
   const [selectedInvoice, setSelectedInvoice] = useState<PaymentTransaction | null>(null);
-  const [transactions, setTransactions] = useState<PaymentTransaction[]>(INITIAL_TRANSACTIONS);
+  const [transactions, setTransactions] = useState<PaymentTransaction[]>([]);
+  const [confirmCancelRenewal, setConfirmCancelRenewal] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [localCredits, setLocalCredits] = useState<CreditWallet | undefined>(credits);
 
-  // Load Razorpay standard SDK script on mount and fetch payment configuration
   useEffect(() => {
+    setLocalCredits(credits);
+  }, [credits]);
+
+  const loadSubscriptionAndGateways = useCallback(async () => {
+    setIsLoadingData(true);
+    try {
+      const headers = getAuthHeaders ? await getAuthHeaders() : {};
+      const statusRes = await fetch('/api/subscription/status', { headers });
+      if (statusRes.ok) {
+        const data = await statusRes.json();
+        if (Array.isArray(data.gateways)) {
+          setGateways(data.gateways);
+          const firstConfigured = data.gateways.find((g: PaymentGatewayStatus) => g.configured);
+          if (firstConfigured) setSelectedGateway(firstConfigured.id);
+        }
+        if (data.plans && typeof data.plans === 'object') {
+          const orderedIds: PlanTier[] = ['free', 'basic', 'pro', 'premium', 'ultra', 'ultra-max', 'enterprise'];
+          const list = orderedIds
+            .map((id) => data.plans[id] as PlanCatalogEntry | undefined)
+            .filter((p): p is PlanCatalogEntry => Boolean(p && p.isActive));
+          if (list.length > 0) {
+            setCatalogPlans(list);
+          }
+        }
+        if (data.authenticated && data.subscription?.plan) {
+          onUpdateSubscription(
+            data.subscription.plan,
+            data.subscription.interval || 'monthly',
+            data.subscription.status || 'active'
+          );
+        }
+        if (data.credits) {
+          setLocalCredits(data.credits);
+          onCreditsUpdated?.(data.credits);
+        }
+      }
+
+      if (isFirebaseSignedIn && getAuthHeaders) {
+        const authHdrs = await getAuthHeaders();
+        if (authHdrs.Authorization) {
+          const txRes = await fetch('/api/transactions', { headers: authHdrs });
+          if (txRes.ok) {
+            const txData = await txRes.json();
+            if (Array.isArray(txData.transactions)) {
+              const mapped: PaymentTransaction[] = txData.transactions.map((t: any) => ({
+                id: t.transactionId || t.orderId,
+                orderId: t.orderId,
+                gatewayPaymentId: t.gatewayPaymentId,
+                gateway: t.gateway,
+                method: t.method,
+                date: new Date(t.verifiedAt || t.createdAt || Date.now()).toISOString().split('T')[0],
+                amount: t.amount ?? (t.amountMinor ? t.amountMinor / 100 : 0),
+                currency: t.currency || 'INR',
+                plan: t.planId || 'free',
+                interval: t.interval || 'monthly',
+                invoiceNumber: t.invoiceNumber || `INV-${t.orderId}`,
+                status: t.status || 'paid',
+              }));
+              setTransactions(mapped);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Subscription data load notice:', err);
+    } finally {
+      setIsLoadingData(false);
+    }
+  }, [getAuthHeaders, isFirebaseSignedIn, onUpdateSubscription, onCreditsUpdated]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
     if (typeof window !== 'undefined' && !document.getElementById('razorpay-sdk-script')) {
       const script = document.createElement('script');
       script.id = 'razorpay-sdk-script';
@@ -181,322 +258,557 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       document.body.appendChild(script);
     }
 
-    fetch('/api/payment/config')
-      .then((res) => res.json())
-      .then((data) => {
-        setGatewayConfig(data);
-      })
-      .catch((e) => console.warn('Payment config note:', e));
-
-    fetch('/api/subscription/status?userId=user_sachin&email=kumarsachin870970@gmail.com')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.subscription?.plan && data.subscription.plan !== subscription.plan) {
-          onUpdateSubscription(data.subscription.plan, data.subscription.interval || 'monthly');
-        }
-      })
-      .catch(() => {});
-  }, [subscription.plan, onUpdateSubscription]);
+    void loadSubscriptionAndGateways();
+  }, [isOpen, loadSubscriptionAndGateways]);
 
   if (!isOpen) return null;
 
-  const handleSelectPlan = (tier: PlanTier) => {
+  const displayedMainPlans = catalogPlans.filter((p) =>
+    ['free', 'basic', 'pro', 'premium'].includes(p.id)
+  );
+  const displayedStudioPlans = catalogPlans.filter((p) =>
+    ['ultra', 'ultra-max', 'enterprise'].includes(p.id)
+  );
+
+  const selectedPlanEntry = selectedPlanForCheckout
+    ? catalogPlans.find((p) => p.id === selectedPlanForCheckout) || null
+    : null;
+
+  const activeGatewayStatus = gateways.find((g) => g.id === selectedGateway);
+
+  const handleSelectPlan = async (tier: PlanTier) => {
     if (tier === subscription.plan) return;
     setPaymentError(null);
+    setPaymentSuccessNote(null);
+
+    if (tier === 'free') {
+      if (!isFirebaseSignedIn) {
+        onOpenAuthModal?.();
+        return;
+      }
+      setConfirmCancelRenewal(true);
+      setActiveTab('billing');
+      return;
+    }
+
     setPaymentStatus('idle');
     setSelectedPlanForCheckout(tier);
   };
 
-  const verifyPaymentOnServer = async (orderId: string, paymentId: string, signature: string) => {
+  const verifyRazorpayCheckout = async (orderId: string, paymentId: string, signature: string) => {
     setPaymentStatus('verifying');
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(getAuthHeaders ? await getAuthHeaders() : {}),
+      };
       const verifyRes = await fetch('/api/payment/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
+          orderId,
           razorpay_order_id: orderId,
           razorpay_payment_id: paymentId,
           razorpay_signature: signature,
-          userId: 'user_sachin',
-          userEmail: 'kumarsachin870970@gmail.com',
-          plan: selectedPlanForCheckout,
-          interval,
         }),
       });
-
       const verifyData = await verifyRes.json();
       if (!verifyRes.ok || !verifyData.success) {
-        throw new Error(verifyData.error || 'Server rejected payment verification');
+        throw new Error(verifyData.error || 'Server verification rejected the payment.');
       }
 
       setPaymentStatus('succeeded');
-      onUpdateSubscription(selectedPlanForCheckout!, interval);
+      setPaymentSuccessNote(verifyData.message || 'Payment cryptographically verified and subscription activated.');
+      onUpdateSubscription(
+        verifyData.subscription?.plan || selectedPlanForCheckout!,
+        verifyData.subscription?.interval || interval,
+        verifyData.subscription?.status || 'active'
+      );
+      if (verifyData.credits) {
+        setLocalCredits(verifyData.credits);
+        onCreditsUpdated?.(verifyData.credits);
+      }
 
-      const newTx: PaymentTransaction = {
-        id: verifyData.transaction.id,
-        date: new Date().toISOString().split('T')[0],
-        amount: verifyData.transaction.amount,
-        plan: selectedPlanForCheckout!,
-        interval,
-        invoiceNumber: `INV-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`,
-        status: 'succeeded',
-      };
-      setTransactions((prev) => [newTx, ...prev]);
+      await loadSubscriptionAndGateways();
 
       setTimeout(() => {
         setSelectedPlanForCheckout(null);
         setIsProcessingCheckout(false);
         setPaymentStatus('idle');
+        setActiveTab('billing');
       }, 1500);
     } catch (err: any) {
       setPaymentStatus('failed');
-      setPaymentError(err.message || 'Signature verification failed on server');
+      setPaymentError(err?.message || 'Verification failed on server.');
       setIsProcessingCheckout(false);
     }
   };
 
-  const handleUpiSubmit = async () => {
-    if (!selectedPlanForCheckout) return;
-    if (!utrInput.trim() || utrInput.trim().length < 6) {
-      setPaymentError('Please enter a valid 12-digit UPI UTR or Transaction Reference number');
+  const handleStartRealCheckout = async () => {
+    if (!selectedPlanForCheckout || !selectedPlanEntry) return;
+    if (!isFirebaseSignedIn || !getAuthHeaders) {
+      setPaymentError('Please sign in with Google first so your subscription and credits are securely tied to your account.');
       return;
     }
-    setIsProcessingCheckout(true);
-    setPaymentStatus('verifying');
-    setPaymentError(null);
-    try {
-      const res = await fetch('/api/payment/upi-submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          utrNumber: utrInput.trim(),
-          plan: selectedPlanForCheckout,
-          interval,
-          userId: 'user_sachin',
-          email: 'kumarsachin870970@gmail.com',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'UPI verification failed on server');
-      }
-      setPaymentStatus('succeeded');
-      onUpdateSubscription(selectedPlanForCheckout, interval);
-      const newTx: PaymentTransaction = {
-        id: data.receipt || `tx_upi_${Date.now()}`,
-        date: new Date().toISOString().split('T')[0],
-        amount: interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPrice : PLAN_DETAILS[selectedPlanForCheckout].monthlyPrice,
-        plan: selectedPlanForCheckout,
-        interval,
-        invoiceNumber: `INV-UPI-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`,
-        status: 'succeeded',
-      };
-      setTransactions((prev) => [newTx, ...prev]);
 
-      setTimeout(() => {
-        setSelectedPlanForCheckout(null);
-        setIsProcessingCheckout(false);
-        setPaymentStatus('idle');
-        setUtrInput('');
-      }, 1500);
-    } catch (err: any) {
-      setPaymentStatus('failed');
-      setPaymentError(err.message || 'Failed to submit UPI verification');
-      setIsProcessingCheckout(false);
+    const authHeaders = await getAuthHeaders();
+    if (!authHeaders.Authorization) {
+      setPaymentError('Google authentication token unavailable. Please re-sign in.');
+      return;
     }
-  };
 
-  const handleConfirmCheckout = async (forceTestMode: boolean = false) => {
-    if (!selectedPlanForCheckout) return;
     setIsProcessingCheckout(true);
     setPaymentStatus('creating_order');
     setPaymentError(null);
+    setPaymentSuccessNote(null);
 
     try {
-      // 1. Create Verified Order on Backend
+      const idempotencyKey = `ck_${selectedPlanForCheckout}_${interval}_${selectedGateway}_${Date.now()}`;
       const orderRes = await fetch('/api/payment/create-order', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
         body: JSON.stringify({
           plan: selectedPlanForCheckout,
           interval,
-          userId: 'user_sachin',
-          email: 'kumarsachin870970@gmail.com',
+          gateway: selectedGateway,
+          currency: selectedGateway === 'stripe' ? currencyMode : 'INR',
+          idempotencyKey,
         }),
       });
 
-      if (!orderRes.ok) {
-        const err = await orderRes.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to create payment order on server');
+      const orderData = await orderRes.json();
+      if (!orderRes.ok || !orderData.success) {
+        throw new Error(orderData.error || `Order creation failed (${orderRes.status})`);
       }
 
-      const orderData = await orderRes.json();
+      if (selectedGateway === 'razorpay') {
+        const RazorpaySDK = (window as any).Razorpay;
+        if (!RazorpaySDK || !orderData.checkoutPayload?.razorpayKeyId) {
+          throw new Error(
+            'Razorpay Checkout SDK could not initialize. Please ensure checkout.js loaded and server RAZORPAY_KEY_ID is configured.'
+          );
+        }
 
-      // 2. Open Official Razorpay Checkout if window.Razorpay is available and live credentials exist
-      if ((window as any).Razorpay && !forceTestMode && !orderData.isTestMode) {
-        const options = {
-          key: orderData.keyId,
-          amount: orderData.amount,
+        setPaymentStatus('awaiting_gateway');
+        const rzp = new RazorpaySDK({
+          key: orderData.checkoutPayload.razorpayKeyId,
+          amount: orderData.amountMinor,
           currency: orderData.currency || 'INR',
           name: 'KYRON AI',
-          description: `${selectedPlanForCheckout.toUpperCase()} Subscription (${interval})`,
-          order_id: orderData.orderId,
+          description: `${selectedPlanEntry.name} (${interval})`,
+          order_id: orderData.checkoutPayload.razorpayOrderId || orderData.orderId,
           prefill: {
-            name: 'Sachin',
-            email: 'kumarsachin870970@gmail.com',
+            name: userName || 'KYRON User',
+            email: userEmail || '',
           },
-          theme: { color: '#6366f1' },
-          handler: async function (response: any) {
-            await verifyPaymentOnServer(
-              response.razorpay_order_id,
-              response.razorpay_payment_id,
-              response.razorpay_signature
+          theme: { color: '#4f46e5' },
+          handler: async (resp: {
+            razorpay_payment_id: string;
+            razorpay_order_id: string;
+            razorpay_signature: string;
+          }) => {
+            await verifyRazorpayCheckout(
+              resp.razorpay_order_id || orderData.orderId,
+              resp.razorpay_payment_id,
+              resp.razorpay_signature
             );
           },
           modal: {
-            ondismiss: function () {
+            ondismiss: async () => {
+              try {
+                await fetch('/api/payment/cancel', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...authHeaders },
+                  body: JSON.stringify({ orderId: orderData.orderId }),
+                });
+              } catch {}
               setIsProcessingCheckout(false);
               setPaymentStatus('idle');
+              setPaymentError('Checkout was closed before completing payment.');
             },
           },
-        };
-        const rzp = new (window as any).Razorpay(options);
+        });
         rzp.open();
-      } else {
-        // Cryptographically Verified Test / Sandbox Flow
-        setPaymentStatus('verifying');
-        const testPaymentId = `pay_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
-        await verifyPaymentOnServer(orderData.orderId, testPaymentId, `sandbox_sig_${Date.now()}`);
+        return;
       }
+
+      // Cashfree: Use official hosted payment session or SDK
+      if (selectedGateway === 'cashfree' && orderData.checkoutPayload?.cashfreePaymentSessionId) {
+        setPaymentStatus('awaiting_gateway');
+        const envMode =
+          orderData.checkoutPayload.cashfreeEnvironment === 'production' ? 'production' : 'sandbox';
+        // Load Cashfree v3 SDK dynamically if not present
+        await new Promise<void>((resolve, reject) => {
+          if ((window as any).Cashfree) return resolve();
+          const s = document.createElement('script');
+          s.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
+          s.async = true;
+          s.onload = () => resolve();
+          s.onerror = () => reject(new Error('Failed to load Cashfree Checkout SDK'));
+          document.body.appendChild(s);
+        });
+        const cf = (window as any).Cashfree({ mode: envMode });
+        const result = await cf.checkout({
+          paymentSessionId: orderData.checkoutPayload.cashfreePaymentSessionId,
+          redirectTarget: '_self',
+        });
+        if (result?.error) {
+          throw new Error(result.error.message || 'Cashfree checkout error');
+        }
+        return;
+      }
+
+      // PhonePe or Stripe: redirect directly in same tab to gateway-hosted page (redirect back verifies via /api/payment/status/:orderId)
+      if (orderData.checkoutPayload?.redirectUrl) {
+        setPaymentStatus('awaiting_gateway');
+        window.location.assign(orderData.checkoutPayload.redirectUrl);
+        return;
+      }
+
+      throw new Error('Gateway did not return a valid checkout session URL.');
     } catch (err: any) {
-      console.error('Checkout error:', err);
       setPaymentStatus('failed');
-      setPaymentError(err.message || 'Payment processing failed');
+      setPaymentError(err?.message || 'Payment initiation failed.');
       setIsProcessingCheckout(false);
     }
   };
 
+  const handleConfirmCancelSubscription = async () => {
+    if (!isFirebaseSignedIn || !getAuthHeaders) {
+      onOpenAuthModal?.();
+      return;
+    }
+    setIsCancelling(true);
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(await getAuthHeaders()),
+      };
+      const res = await fetch('/api/payment/cancel', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to cancel auto-renewal');
+      }
+      onUpdateSubscription(
+        data.subscription?.plan || subscription.plan,
+        data.subscription?.interval || subscription.interval,
+        'cancelled'
+      );
+      setConfirmCancelRenewal(false);
+      setPaymentSuccessNote(
+        'Subscription auto-renewal cancelled. Existing credits and tier remain active until period end.'
+      );
+    } catch (err: any) {
+      setPaymentError(err?.message || 'Failed to cancel subscription renewal.');
+    } finally {
+      setIsCancelling(false);
+    }
+  };
+
+  const handleDownloadPdfInvoice = (tx: PaymentTransaction) => {
+    const doc = new jsPDF();
+    const sym = tx.currency === 'USD' ? '$' : 'INR ';
+
+    doc.setFillColor(15, 23, 42);
+    doc.rect(0, 0, 210, 40, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(20);
+    doc.text('KYRON AI', 18, 22);
+    doc.setFontSize(10);
+    doc.setTextColor(148, 163, 184);
+    doc.text('VERIFIED TAX INVOICE & PAYMENT RECEIPT', 18, 30);
+
+    doc.setTextColor(30, 41, 59);
+    doc.setFontSize(11);
+    doc.text(`Invoice Number: ${tx.invoiceNumber}`, 18, 56);
+    doc.text(`Issue Date: ${tx.date}`, 18, 64);
+    doc.text(`Payment Status: ${tx.status.toUpperCase()}`, 18, 72);
+    doc.text(`Order ID: ${tx.orderId || tx.id}`, 18, 80);
+    doc.text(`Gateway Reference: ${tx.gatewayPaymentId || tx.id}`, 18, 88);
+    doc.text(`Gateway / Method: ${(tx.gateway || 'Gateway').toUpperCase()} (${tx.method || 'Verified'})`, 18, 96);
+
+    doc.line(18, 106, 192, 106);
+
+    doc.setFontSize(12);
+    doc.text('Billed To:', 18, 118);
+    doc.setFontSize(10);
+    doc.text(`${userName || 'KYRON Subscriber'}`, 18, 126);
+    doc.text(`${userEmail || 'Verified Account'}`, 18, 133);
+
+    doc.setFillColor(241, 245, 249);
+    doc.rect(18, 146, 174, 12, 'F');
+    doc.setFontSize(10);
+    doc.text('Description', 22, 154);
+    doc.text('Billing Cycle', 110, 154);
+    doc.text('Amount', 160, 154);
+
+    doc.text(`KYRON AI ${tx.plan.toUpperCase()} Membership`, 22, 168);
+    doc.text(`${tx.interval}`, 110, 168);
+    doc.text(`${sym}${tx.amount}`, 160, 168);
+
+    doc.line(18, 178, 192, 178);
+    doc.setFontSize(12);
+    doc.text(`Total Verified Paid: ${sym}${tx.amount}`, 130, 190);
+
+    doc.setFontSize(9);
+    doc.setTextColor(100, 116, 139);
+    doc.text('Generated by KYRON AI Cryptographic Billing Ledger.', 18, 275);
+
+    doc.save(`${tx.invoiceNumber}.pdf`);
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-5xl w-full max-h-[90vh] overflow-y-auto shadow-2xl flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-6xl w-full max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col">
         {/* Header */}
-        <div className="p-6 border-b border-slate-800 flex items-center justify-between sticky top-0 bg-slate-900/90 backdrop-blur z-20">
+        <div className="p-5 sm:p-6 border-b border-slate-800 flex flex-wrap items-center justify-between gap-4 sticky top-0 bg-slate-900/95 backdrop-blur z-20">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-amber-500 to-rose-500 flex items-center justify-center text-white shadow-lg shadow-amber-500/20">
-              <Crown className="w-5 h-5 fill-white" />
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-600/30">
+              <Crown className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-white tracking-tight">Premium Membership & Billing</h2>
-              <p className="text-xs text-slate-400">Manage your subscription, quotas, billing invoices, and model access</p>
+              <h2 className="text-lg font-bold text-white tracking-tight">KYRON AI Plans, Credits & Verified Billing</h2>
+              <p className="text-xs text-slate-400">
+                Real payment gateway verification • Atomic credit activation • Cryptographic receipts
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* View Switch */}
-            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1">
+          <div className="flex items-center gap-2 sm:gap-3">
+            {localCredits && (
+              <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+                <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="text-slate-400">Credits:</span>
+                <span className="font-mono font-bold text-white">
+                  {localCredits.balance.toLocaleString()}
+                </span>
+              </div>
+            )}
+
+            <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
               <button
+                type="button"
                 onClick={() => setActiveTab('plans')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'plans' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Plan Tiers
+                Plans & Pricing
               </button>
               <button
+                type="button"
                 onClick={() => setActiveTab('billing')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'billing' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Billing & Invoices
+                Wallet & Invoices
               </button>
             </div>
 
             <button
+              type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition-colors"
+              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {activeTab === 'plans' ? (
-          <div className="p-6 flex flex-col gap-6">
-            {/* Monthly / Yearly Toggle */}
-            <div className="flex items-center justify-center gap-3">
-              <span className={`text-xs font-medium ${interval === 'monthly' ? 'text-white' : 'text-slate-400'}`}>
-                Monthly Billing
-              </span>
-              <button
-                type="button"
-                onClick={() => setInterval(interval === 'monthly' ? 'yearly' : 'monthly')}
-                className="relative inline-flex h-6 w-12 items-center rounded-full bg-slate-800 border border-slate-700 transition-colors"
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-indigo-500 transition-transform ${
-                    interval === 'yearly' ? 'translate-x-7' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-              <span className={`text-xs font-medium flex items-center gap-1.5 ${interval === 'yearly' ? 'text-white' : 'text-slate-400'}`}>
-                <span>Yearly Billing</span>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">
-                  Save 20%
-                </span>
+        {/* Auth Notice Banner if user is not signed in with Firebase */}
+        {!isFirebaseSignedIn && (
+          <div className="mx-6 mt-4 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs text-amber-200">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                You are currently exploring as Guest (Free tier, 100 credits). Sign in with Google to upgrade, verify payments, and sync credits across devices.
               </span>
             </div>
+            {onOpenAuthModal && (
+              <button
+                type="button"
+                onClick={onOpenAuthModal}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer shrink-0"
+              >
+                Sign in with Google
+              </button>
+            )}
+          </div>
+        )}
 
-            {/* Plan Cards Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
-              {(['free', 'basic', 'pro', 'ultra', 'ultra-max'] as const).map((tierKey) => {
-                const plan = PLAN_DETAILS[tierKey];
-                const isCurrent = subscription.plan === tierKey;
-                const priceINR = interval === 'yearly' ? plan.yearlyPriceINR : plan.monthlyPriceINR;
-                const priceUSD = interval === 'yearly' ? plan.yearlyPrice : plan.monthlyPrice;
-                const formattedPrice = tierKey === 'free' ? '₹0' : interval === 'yearly' ? `₹${priceINR.toLocaleString('en-IN')}/yr` : `₹${priceINR.toLocaleString('en-IN')}/mo`;
+        {paymentSuccessNote && (
+          <div className="mx-6 mt-4 p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs text-emerald-300">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{paymentSuccessNote}</span>
+            </div>
+            <button type="button" onClick={() => setPaymentSuccessNote(null)} className="text-emerald-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {paymentError && !selectedPlanForCheckout && (
+          <div className="mx-6 mt-4 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-between gap-2 text-xs text-rose-300">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{paymentError}</span>
+            </div>
+            <button type="button" onClick={() => setPaymentError(null)} className="text-rose-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'plans' ? (
+          <div className="p-6 flex flex-col gap-6">
+            {/* Controls Bar: Billing Cycle & Currency */}
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="inline-flex items-center p-1 bg-slate-950 border border-slate-800 rounded-2xl">
+                  <button
+                    type="button"
+                    onClick={() => setInterval('monthly')}
+                    className={`px-4 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                      interval === 'monthly' ? 'bg-slate-800 text-white shadow' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Monthly
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInterval('yearly')}
+                    className={`px-4 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                      interval === 'yearly' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <span>Yearly</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold">
+                      SAVE 17%
+                    </span>
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center p-1 bg-slate-950 border border-slate-800 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setCurrencyMode('INR')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      currencyMode === 'INR' ? 'bg-slate-800 text-emerald-300' : 'text-slate-400'
+                    }`}
+                  >
+                    ₹ INR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCurrencyMode('USD')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                      currencyMode === 'USD' ? 'bg-slate-800 text-sky-300' : 'text-slate-400'
+                    }`}
+                  >
+                    $ USD
+                  </button>
+                </div>
+              </div>
+
+              <div className="text-xs text-slate-400 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>
+                  Supported Gateways:{' '}
+                  {gateways.filter((g) => g.configured).length > 0
+                    ? gateways
+                        .filter((g) => g.configured)
+                        .map((g) => g.name)
+                        .join(', ')
+                    : 'Server payment credentials pending setup'}
+                </span>
+              </div>
+            </div>
+
+            {/* 4 Primary Tier Cards: Free, Basic, Pro, Premium */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {displayedMainPlans.map((plan) => {
+                const isCurrent = subscription.plan === plan.id;
+                const priceVal =
+                  currencyMode === 'USD'
+                    ? interval === 'yearly'
+                      ? plan.yearlyPriceUSD
+                      : plan.monthlyPriceUSD
+                    : interval === 'yearly'
+                    ? plan.yearlyPriceINR
+                    : plan.monthlyPriceINR;
+                const currSymbol = currencyMode === 'USD' ? '$' : '₹';
 
                 return (
                   <div
-                    key={tierKey}
-                    className={`relative rounded-3xl p-5 border flex flex-col justify-between transition-all ${
-                      tierKey === 'pro'
-                        ? 'bg-gradient-to-b from-indigo-950/50 via-slate-900 to-slate-900 border-indigo-500 shadow-xl shadow-indigo-500/10'
-                        : tierKey === 'ultra'
-                        ? 'bg-gradient-to-b from-purple-950/50 via-slate-900 to-slate-900 border-purple-500/60 shadow-xl'
-                        : tierKey === 'ultra-max'
-                        ? 'bg-gradient-to-b from-amber-950/50 via-slate-900 to-slate-900 border-amber-500/60 shadow-xl'
-                        : tierKey === 'basic'
-                        ? 'bg-gradient-to-b from-cyan-950/40 via-slate-900 to-slate-900 border-cyan-700/60'
-                        : 'bg-slate-950/50 border-slate-800'
+                    key={plan.id}
+                    className={`relative rounded-2xl p-5 flex flex-col justify-between transition-all border ${
+                      plan.id === 'pro'
+                        ? 'bg-gradient-to-b from-indigo-950/60 to-slate-950 border-indigo-500/60 shadow-xl shadow-indigo-950/30'
+                        : plan.id === 'premium'
+                        ? 'bg-gradient-to-b from-purple-950/40 to-slate-950 border-purple-500/50'
+                        : 'bg-slate-950/80 border-slate-800'
                     }`}
                   >
-                    {/* Plan Top */}
-                    <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    {plan.badge && (
+                      <div className="absolute -top-3 left-5">
+                        <span
+                          className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider shadow ${
+                            plan.id === 'pro'
+                              ? 'bg-indigo-600 text-white'
+                              : plan.id === 'premium'
+                              ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white'
+                              : 'bg-slate-800 text-slate-300 border border-slate-700'
+                          }`}
+                        >
                           {plan.badge}
                         </span>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="flex items-center justify-between pt-2">
+                        <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                          {plan.id === 'premium' && <Sparkles className="w-4 h-4 text-purple-400" />}
+                          {plan.id === 'pro' && <Zap className="w-4 h-4 text-indigo-400" />}
+                          <span>{plan.name}</span>
+                        </h3>
                         {isCurrent && (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[9px] font-semibold border border-emerald-500/30">
-                            Active
+                          <span className="text-[10px] font-bold text-emerald-400 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30">
+                            ACTIVE
                           </span>
                         )}
                       </div>
 
-                      <h3 className="text-base font-extrabold text-white">{plan.name}</h3>
-                      <p className="text-[11px] text-slate-400 mt-1 min-h-[32px]">{plan.desc}</p>
+                      <p className="text-xs text-slate-400 mt-2 min-h-[34px]">{plan.description}</p>
 
-                      <div className="mt-3 mb-4">
-                        <span className="text-2xl font-black text-white">{formattedPrice}</span>
-                        {tierKey !== 'free' && (
-                          <span className="text-[10px] text-slate-400 block mt-0.5">
-                            (${priceUSD}{interval === 'yearly' ? '/yr' : '/mo'})
-                          </span>
-                        )}
+                      <div className="my-4 flex items-baseline gap-1">
+                        <span className="text-3xl font-black text-white">
+                          {currSymbol}
+                          {priceVal.toLocaleString()}
+                        </span>
+                        <span className="text-xs text-slate-400">
+                          /{interval === 'yearly' ? 'year' : 'month'}
+                        </span>
                       </div>
 
-                      {/* Features */}
+                      {/* Credit & Voice Allowance Pill */}
+                      <div className="mb-4 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center justify-between text-[11px]">
+                        <span className="flex items-center gap-1.5 text-slate-300">
+                          <Mic className="w-3.5 h-3.5 text-cyan-400" />
+                          <span>{plan.monthlyCredits.toLocaleString()} Credits/mo</span>
+                        </span>
+                        <span className="text-[10px] text-indigo-300 font-semibold">{plan.voiceQuality}</span>
+                      </div>
+
                       <ul className="space-y-2 border-t border-slate-800/80 pt-3">
                         {plan.features.map((feat, idx) => (
                           <li key={idx} className="flex items-start gap-2 text-[11px] text-slate-300">
@@ -507,27 +819,29 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                       </ul>
                     </div>
 
-                    {/* Action Button */}
-                    <div className="mt-8 pt-4 border-t border-slate-800/80">
+                    <div className="mt-6 pt-4 border-t border-slate-800/80">
                       {isCurrent ? (
                         <button
+                          type="button"
                           disabled
                           className="w-full py-2.5 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold cursor-default"
                         >
-                          Current Membership
+                          Current Plan
                         </button>
                       ) : (
                         <button
-                          onClick={() => handleSelectPlan(tierKey)}
-                          className={`w-full py-2.5 rounded-xl text-xs font-semibold shadow-md transition-all ${
-                            tierKey === 'ultra'
+                          type="button"
+                          onClick={() => handleSelectPlan(plan.id)}
+                          className={`w-full py-2.5 rounded-xl text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                            plan.id === 'premium'
                               ? 'bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white'
-                              : tierKey === 'pro'
+                              : plan.id === 'pro'
                               ? 'bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white'
-                              : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                              : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
                           }`}
                         >
-                          {tierKey === 'free' ? 'Downgrade to Free' : `Upgrade to ${plan.name}`}
+                          <span>{plan.id === 'free' ? 'Manage / Cancel Paid Plan' : `Select ${plan.name}`}</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
@@ -535,155 +849,268 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 );
               })}
             </div>
+
+            {/* Optional Ultra / Enterprise High-Capacity Tiers */}
+            {displayedStudioPlans.length > 0 && (
+              <div className="pt-2 border-t border-slate-800/80">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-3">
+                  Studio & Sovereign Enterprise Tiers
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {displayedStudioPlans.map((plan) => {
+                    const isCurrent = subscription.plan === plan.id;
+                    const priceVal =
+                      currencyMode === 'USD'
+                        ? interval === 'yearly'
+                          ? plan.yearlyPriceUSD
+                          : plan.monthlyPriceUSD
+                        : interval === 'yearly'
+                        ? plan.yearlyPriceINR
+                        : plan.monthlyPriceINR;
+                    const currSymbol = currencyMode === 'USD' ? '$' : '₹';
+
+                    return (
+                      <div
+                        key={plan.id}
+                        className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-white">{plan.name}</span>
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                              {plan.monthlyCredits.toLocaleString()} credits
+                            </span>
+                          </div>
+                          <div className="text-sm font-black text-emerald-400 mt-1">
+                            {currSymbol}
+                            {priceVal.toLocaleString()}{' '}
+                            <span className="text-[10px] font-normal text-slate-500">
+                              /{interval === 'yearly' ? 'yr' : 'mo'}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isCurrent}
+                          onClick={() => handleSelectPlan(plan.id)}
+                          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                            isCurrent
+                              ? 'bg-slate-800 text-slate-500 cursor-default'
+                              : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30'
+                          }`}
+                        >
+                          {isCurrent ? 'Active' : 'Upgrade'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
-          /* Billing & Invoices Tab */
+          /* Wallet, Credits & Verified Transactions Tab */
           <div className="p-6 flex flex-col gap-6">
-            {/* Active Membership Overview */}
-            <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-xl bg-indigo-950/80 border border-indigo-800/60 flex items-center justify-center text-indigo-400">
-                  <CreditCard className="w-6 h-6" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-bold text-white capitalize">{subscription.plan} Tier Membership</h3>
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-semibold">
-                      {subscription.status}
-                    </span>
+            {/* Active Membership & Wallet Overview */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div className="lg:col-span-2 p-5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-indigo-950/80 border border-indigo-800/60 flex items-center justify-center text-indigo-400">
+                    <CreditCard className="w-6 h-6" />
                   </div>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Renews on {subscription.renewalDate} via {subscription.interval} billing
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-white capitalize">
+                        {subscription.plan} Tier Membership
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-semibold uppercase">
+                        {subscription.status}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {subscription.plan === 'free'
+                        ? 'Starter tier — upgrade anytime for higher limits & voice credits'
+                        : `Valid through ${subscription.renewalDate} • ${subscription.interval} billing`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {subscription.plan !== 'free' && subscription.status === 'active' && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCancelRenewal(true)}
+                      className="px-3.5 py-2 rounded-xl border border-slate-800 text-xs text-slate-300 hover:text-rose-300 hover:border-rose-700/50 transition-colors cursor-pointer"
+                    >
+                      Cancel Renewal
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('plans')}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    Change Plan
+                  </button>
+                </div>
+              </div>
+
+              {/* Credit Wallet Summary Card */}
+              <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col justify-between">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-400 flex items-center gap-1.5">
+                    <Wallet className="w-4 h-4 text-emerald-400" />
+                    Credit Wallet Balance
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-500">
+                    Spent: {(localCredits?.totalSpent ?? 0).toLocaleString()}
+                  </span>
+                </div>
+                <div className="mt-2 flex items-baseline gap-2">
+                  <span className="text-2xl font-black text-white font-mono">
+                    {(localCredits?.balance ?? 100).toLocaleString()}
+                  </span>
+                  <span className="text-xs text-slate-400">
+                    / {(localCredits?.monthlyAllowance ?? 100).toLocaleString()} monthly
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden mt-3">
+                  <div
+                    className="h-full bg-gradient-to-r from-emerald-500 to-cyan-500"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        ((localCredits?.balance ?? 100) / Math.max(1, localCredits?.monthlyAllowance ?? 100)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Inline Cancellation Confirmation Bar (No window.confirm!) */}
+            {confirmCancelRenewal && (
+              <div className="p-4 rounded-2xl bg-rose-950/30 border border-rose-500/40 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-rose-200">
+                  <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>
+                    Confirm cancelling auto-renewal? You keep current benefits and remaining credits until {subscription.renewalDate}.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCancelRenewal(false)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs cursor-pointer"
+                  >
+                    Keep Active
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isCancelling}
+                    onClick={handleConfirmCancelSubscription}
+                    className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {isCancelling ? 'Cancelling...' : 'Confirm Cancel'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Verified Transactions Ledger */}
+            <div>
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                  Verified Payment Ledger & Tax Invoices
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void loadSubscriptionAndGateways()}
+                  disabled={isLoadingData}
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingData ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              {transactions.length === 0 ? (
+                <div className="border border-slate-800 rounded-2xl p-8 bg-slate-950 text-center">
+                  <FileText className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+                  <p className="text-xs text-slate-400 font-medium">
+                    {isFirebaseSignedIn
+                      ? 'No verified payment transactions recorded for this account yet.'
+                      : 'Sign in with Google to view your verified billing history and downloadable PDF invoices.'}
                   </p>
                 </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => alert('Subscription auto-renewal canceled. You will retain access until the end of your billing cycle.')}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-800 text-xs text-slate-400 hover:text-red-400 hover:border-red-800/50 transition-colors"
-                >
-                  Cancel Renewal
-                </button>
-                <button
-                  onClick={() => setActiveTab('plans')}
-                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors"
-                >
-                  Change Plan
-                </button>
-              </div>
-            </div>
-
-            {/* Quota Usage Gauge */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
-                <div className="flex justify-between text-xs text-slate-400 mb-1">
-                  <span>Daily AI Messages</span>
-                  <span className="font-mono text-white">
-                    {subscription.dailyMessagesUsed} / {subscription.plan === 'free' ? 20 : subscription.plan === 'pro' ? 500 : '∞'}
-                  </span>
-                </div>
-                <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-                  <div
-                    className="bg-indigo-500 h-full rounded-full"
-                    style={{
-                      width: `${Math.min(100, (subscription.dailyMessagesUsed / (subscription.plan === 'free' ? 20 : 500)) * 100)}%`,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
-                <div className="flex justify-between text-xs text-slate-400 mb-1">
-                  <span>Image Generations</span>
-                  <span className="font-mono text-white">
-                    {subscription.imageGenerationsUsed} / {subscription.plan === 'free' ? 5 : subscription.plan === 'pro' ? 100 : 500}
-                  </span>
-                </div>
-                <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-                  <div
-                    className="bg-rose-500 h-full rounded-full"
-                    style={{
-                      width: `${Math.min(100, (subscription.imageGenerationsUsed / (subscription.plan === 'free' ? 5 : 100)) * 100)}%`,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
-                <div className="flex justify-between text-xs text-slate-400 mb-1">
-                  <span>Video Studio Clips</span>
-                  <span className="font-mono text-white">
-                    {subscription.videoGenerationsUsed} / {subscription.plan === 'free' ? 1 : 25}
-                  </span>
-                </div>
-                <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
-                  <div
-                    className="bg-purple-500 h-full rounded-full"
-                    style={{
-                      width: `${Math.min(100, (subscription.videoGenerationsUsed / (subscription.plan === 'free' ? 1 : 25)) * 100)}%`,
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Invoices List */}
-            <div>
-              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">
-                Billing Invoices & Receipts
-              </h3>
-
-              <div className="border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800 bg-slate-950">
-                {transactions.map((tx) => (
-                  <div key={tx.id} className="p-4 flex items-center justify-between gap-4 hover:bg-slate-900/60 transition-colors">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400">
-                        <FileText className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <div className="text-xs font-semibold text-white uppercase">{tx.invoiceNumber}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {tx.date} • {tx.plan.toUpperCase()} ({tx.interval})
+              ) : (
+                <div className="border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800 bg-slate-950">
+                  {transactions.map((tx) => (
+                    <div
+                      key={tx.id}
+                      className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-900/60 transition-colors"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="w-9 h-9 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400">
+                          <FileText className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <div className="text-xs font-semibold text-white uppercase">{tx.invoiceNumber}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {tx.date} • {tx.plan.toUpperCase()} ({tx.interval}) •{' '}
+                            {(tx.gateway || 'gateway').toUpperCase()}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-4">
-                      <span className="text-xs font-mono font-bold text-white">${tx.amount}.00</span>
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-semibold">
-                        Paid
-                      </span>
-                      <button
-                        onClick={() => setSelectedInvoice(tx)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-                        title="View & Download Invoice"
-                      >
-                        <Download className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <span className="text-xs font-mono font-bold text-white">
+                          {tx.currency === 'USD' ? `$${tx.amount}` : `₹${tx.amount}`}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase ${
+                            STATUS_BADGE[tx.status] || STATUS_BADGE.pending
+                          }`}
+                        >
+                          {tx.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedInvoice(tx)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                          title="Inspect & Download PDF Invoice"
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
 
-        {/* Checkout Modal Sub-Overlay */}
-        {selectedPlanForCheckout && (
+        {/* Real Gateway Checkout Sub-Overlay */}
+        {selectedPlanForCheckout && selectedPlanEntry && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl flex flex-col gap-4 max-h-[92vh] overflow-y-auto">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl flex flex-col gap-4 max-h-[92vh] overflow-y-auto">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-                    <CreditCard className="w-4 h-4" />
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+                    <ShieldCheck className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold text-white">Upgrade to {PLAN_DETAILS[selectedPlanForCheckout].name}</h3>
-                    <p className="text-[11px] text-slate-400">Secured with Server-Side Verification</p>
+                    <h3 className="text-base font-bold text-white">
+                      Subscribe to {selectedPlanEntry.name}
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Cryptographic server signature & status verification required
+                    </p>
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={() => {
                     if (!isProcessingCheckout) {
                       setSelectedPlanForCheckout(null);
@@ -691,7 +1118,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                       setPaymentStatus('idle');
                     }
                   }}
-                  className="text-slate-400 hover:text-white"
+                  className="text-slate-400 hover:text-white cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -700,71 +1127,123 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               {/* Order Summary */}
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
                 <div className="flex justify-between text-xs text-slate-300">
-                  <span>Selected Tier:</span>
-                  <span className="font-semibold text-white capitalize">{selectedPlanForCheckout} Performance</span>
+                  <span>Plan & Monthly Credits:</span>
+                  <span className="font-semibold text-white">
+                    {selectedPlanEntry.name} (+{selectedPlanEntry.monthlyCredits.toLocaleString()} credits)
+                  </span>
                 </div>
                 <div className="flex justify-between text-xs text-slate-300">
                   <span>Billing Interval:</span>
                   <span className="capitalize text-slate-200">{interval}</span>
                 </div>
                 <div className="flex justify-between text-sm font-bold text-white pt-2 border-t border-slate-800">
-                  <span>Total Payable:</span>
+                  <span>Server-Verified Total:</span>
                   <span className="text-emerald-400 font-mono text-base">
-                    ₹{interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPriceINR : PLAN_DETAILS[selectedPlanForCheckout].monthlyPriceINR}
-                    <span className="text-xs text-slate-400 font-normal ml-1.5">
-                      (${interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPrice : PLAN_DETAILS[selectedPlanForCheckout].monthlyPrice} USD)
-                    </span>
+                    {selectedGateway === 'stripe' && currencyMode === 'USD'
+                      ? `$${interval === 'yearly' ? selectedPlanEntry.yearlyPriceUSD : selectedPlanEntry.monthlyPriceUSD} USD`
+                      : `₹${interval === 'yearly' ? selectedPlanEntry.yearlyPriceINR : selectedPlanEntry.monthlyPriceINR} INR`}
                   </span>
                 </div>
               </div>
 
-              {/* Payment Mode Selector Tabs */}
-              <div className="grid grid-cols-2 p-1 bg-slate-950 border border-slate-800 rounded-xl gap-1">
-                <button
-                  type="button"
-                  onClick={() => setCheckoutMode('gateway')}
-                  className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                    checkoutMode === 'gateway'
-                      ? 'bg-indigo-600 text-white shadow'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <CreditCard className="w-3.5 h-3.5" />
-                  <span>Razorpay / Cards</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCheckoutMode('upi_qr')}
-                  className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                    checkoutMode === 'upi_qr'
-                      ? 'bg-emerald-600 text-white shadow'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <QrCode className="w-3.5 h-3.5" />
-                  <span>Direct UPI QR</span>
-                </button>
+              {/* Payment Gateway Selector Cards (Only Genuine Gateways) */}
+              <div>
+                <span className="text-[11px] uppercase tracking-wider font-bold text-slate-400 block mb-2">
+                  Select Verified Payment Gateway
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {gateways.map((gw) => {
+                    const isSelected = selectedGateway === gw.id;
+                    return (
+                      <button
+                        key={gw.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedGateway(gw.id);
+                          setPaymentError(null);
+                        }}
+                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-indigo-600/20 border-indigo-500 text-white'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold">{gw.name}</span>
+                          <span
+                            className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${
+                              gw.configured
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {gw.configured ? (gw.isLiveMode ? 'Live' : 'Test Ready') : 'Not Configured'}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-400 mt-1 truncate">
+                          {gw.methods.join(' • ')}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              {/* Status & Error Feed */}
+              {activeGatewayStatus && !activeGatewayStatus.configured && (
+                <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">{activeGatewayStatus.name} credentials are missing on server.</p>
+                    <p className="text-[11px] text-amber-300/80 mt-0.5">
+                      Required environment variables: {activeGatewayStatus.missingEnvVars.join(', ')}. Configure them in Vercel / Secrets to process real checkouts.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!isFirebaseSignedIn && (
+                <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-500/40 text-xs text-indigo-200 flex items-center justify-between gap-2">
+                  <span>Sign in with Google first to create a verified order.</span>
+                  {onOpenAuthModal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPlanForCheckout(null);
+                        onOpenAuthModal();
+                      }}
+                      className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
+                    >
+                      Sign In
+                    </button>
+                  )}
+                </div>
+              )}
+
               {paymentStatus === 'creating_order' && (
                 <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-800/60 text-xs text-indigo-300 flex items-center gap-2">
                   <RefreshCw className="w-4 h-4 animate-spin text-indigo-400" />
-                  <span>Creating verified order on backend...</span>
+                  <span>Creating server-signed order via {activeGatewayStatus?.name || selectedGateway}...</span>
+                </div>
+              )}
+
+              {paymentStatus === 'awaiting_gateway' && (
+                <div className="p-3 rounded-xl bg-sky-950/40 border border-sky-800/60 text-xs text-sky-300 flex items-center gap-2">
+                  <ExternalLink className="w-4 h-4 text-sky-400" />
+                  <span>Complete payment inside the secure gateway window...</span>
                 </div>
               )}
 
               {paymentStatus === 'verifying' && (
                 <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-800/60 text-xs text-amber-300 flex items-center gap-2">
                   <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
-                  <span>Verifying payment with secure backend server...</span>
+                  <span>Verifying cryptographic signature & gateway status on server...</span>
                 </div>
               )}
 
               {paymentStatus === 'succeeded' && (
                 <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-800/60 text-xs text-emerald-300 flex items-center gap-2">
                   <Check className="w-4 h-4 text-emerald-400" />
-                  <span>Payment verified! Premium activated successfully.</span>
+                  <span>Payment verified! Plan & credits activated atomically.</span>
                 </div>
               )}
 
@@ -772,136 +1251,33 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/60 text-xs text-rose-300 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                   <div className="flex-1">
-                    <p className="font-semibold text-rose-200">Payment Verification Failed</p>
+                    <p className="font-semibold text-rose-200">Checkout Error</p>
                     <p className="text-rose-300/90 text-[11px] mt-0.5">{paymentError}</p>
                   </div>
                 </div>
               )}
 
-              {/* Tab 1: Razorpay Gateway Flow */}
-              {checkoutMode === 'gateway' ? (
-                <div className="flex flex-col gap-3">
-                  <div className="text-xs text-slate-400">
-                    <span className="text-[11px] uppercase tracking-wider font-semibold block mb-1 text-slate-400">
-                      Accepted Payment Channels
-                    </span>
-                    <div className="flex flex-wrap gap-1.5 text-[11px]">
-                      <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">Credit / Debit Cards</span>
-                      <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">NetBanking</span>
-                      <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">UPI Gateway</span>
-                    </div>
-                  </div>
+              <button
+                type="button"
+                onClick={handleStartRealCheckout}
+                disabled={
+                  isProcessingCheckout ||
+                  !isFirebaseSignedIn ||
+                  !activeGatewayStatus?.configured
+                }
+                className="w-full py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>
+                  {activeGatewayStatus?.configured
+                    ? `Proceed to Pay securely via ${activeGatewayStatus.name}`
+                    : `${activeGatewayStatus?.name || selectedGateway} Unavailable (Missing Env Vars)`}
+                </span>
+              </button>
 
-                  <div className="flex flex-col gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => handleConfirmCheckout(false)}
-                      disabled={isProcessingCheckout}
-                      className="w-full py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
-                    >
-                      <Lock className="w-3.5 h-3.5" />
-                      <span>
-                        Pay ₹{interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPriceINR : PLAN_DETAILS[selectedPlanForCheckout].monthlyPriceINR} via Razorpay
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleConfirmCheckout(true)}
-                      disabled={isProcessingCheckout}
-                      className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-medium text-xs border border-slate-700 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Sandbox Test: Complete & Verify with Server</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                /* Tab 2: Direct UPI QR & VPA Payment Flow */
-                <div className="flex flex-col gap-3">
-                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center gap-3">
-                    <div className="text-center">
-                      <p className="text-[11px] text-slate-400">Scan & Pay using any UPI App</p>
-                      <p className="text-xs font-bold text-white mt-0.5">Google Pay • PhonePe • Paytm • BHIM • SBI</p>
-                    </div>
-
-                    {/* QR Code Card */}
-                    <div className="p-3 bg-white rounded-2xl shadow-lg border border-slate-200 flex flex-col items-center">
-                      <div className="w-36 h-36 flex items-center justify-center bg-slate-100 rounded-xl relative overflow-hidden">
-                        <QrCode className="w-28 h-28 text-slate-900" />
-                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                          <div className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-black tracking-wider uppercase shadow">
-                            UPI
-                          </div>
-                        </div>
-                      </div>
-                      <span className="text-[10px] text-slate-600 font-mono mt-1.5 font-bold">
-                        Pay ₹{interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPriceINR : PLAN_DETAILS[selectedPlanForCheckout].monthlyPriceINR}
-                      </span>
-                    </div>
-
-                    {/* Merchant UPI Details with Copy & Direct Intent Link */}
-                    <div className="w-full bg-slate-900 border border-slate-800 rounded-xl p-2.5 flex flex-col gap-2">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <span className="text-[10px] text-slate-400 block">Designated UPI Receiver ID:</span>
-                          <span className="text-xs font-mono font-bold text-emerald-400">nitish26350-1@oksbi</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText('nitish26350-1@oksbi');
-                            setCopiedUpi(true);
-                            setTimeout(() => setCopiedUpi(false), 2000);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium flex items-center gap-1 transition-colors"
-                        >
-                          {copiedUpi ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedUpi ? 'Copied' : 'Copy ID'}</span>
-                        </button>
-                      </div>
-
-                      <a
-                        href={`upi://pay?pa=nitish26350-1@oksbi&pn=KYRON%20AI&am=${interval === 'yearly' ? PLAN_DETAILS[selectedPlanForCheckout].yearlyPriceINR : PLAN_DETAILS[selectedPlanForCheckout].monthlyPriceINR}&cu=INR`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="w-full py-1.5 px-3 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/60 text-emerald-300 text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        <span>Tap to Pay directly in GPay / PhonePe / Paytm</span>
-                      </a>
-                    </div>
-                  </div>
-
-                  {/* UTR Input Section */}
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] font-semibold text-slate-300 block">
-                      Enter 12-Digit UPI UTR / Transaction Reference:
-                    </label>
-                    <input
-                      type="text"
-                      value={utrInput}
-                      onChange={(e) => setUtrInput(e.target.value)}
-                      placeholder="e.g. 431092819023"
-                      maxLength={20}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500"
-                    />
-                    <p className="text-[10px] text-slate-500">
-                      Found in your UPI app receipt (GPay, PhonePe, Paytm) after completing payment.
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleUpiSubmit}
-                    disabled={isProcessingCheckout || !utrInput.trim()}
-                    className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs shadow-lg shadow-emerald-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
-                  >
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>Verify UPI & Activate Premium</span>
-                  </button>
-                </div>
-              )}
+              <p className="text-[10px] text-slate-500 text-center">
+                No card numbers, CVV, or UPI PINs are ever collected or stored on KYRON servers.
+              </p>
             </div>
           </div>
         )}
@@ -915,7 +1291,11 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   <ShieldCheck className="w-5 h-5 text-emerald-400" />
                   <span className="text-sm font-bold text-white">Receipt: {selectedInvoice.invoiceNumber}</span>
                 </div>
-                <button onClick={() => setSelectedInvoice(null)} className="text-slate-400 hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => setSelectedInvoice(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -923,35 +1303,47 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               <div className="bg-slate-950 rounded-xl p-4 border border-slate-800 text-xs space-y-2">
                 <div className="flex justify-between text-slate-400">
                   <span>Billed To:</span>
-                  <span className="text-white font-medium">Customer (kumarsachin870970@gmail.com)</span>
+                  <span className="text-white font-medium">{userEmail || userName}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
                   <span>Issued Date:</span>
                   <span className="text-white">{selectedInvoice.date}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
-                  <span>Product:</span>
-                  <span className="text-white capitalize">KYRON AI {selectedInvoice.plan} Membership</span>
+                  <span>Order ID:</span>
+                  <span className="text-slate-200 font-mono">{selectedInvoice.orderId || selectedInvoice.id}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
-                  <span>Billing Period:</span>
-                  <span className="text-white capitalize">{selectedInvoice.interval}</span>
+                  <span>Gateway Reference:</span>
+                  <span className="text-slate-200 font-mono">
+                    {selectedInvoice.gatewayPaymentId || 'Verified'}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Product:</span>
+                  <span className="text-white capitalize">
+                    KYRON AI {selectedInvoice.plan} ({selectedInvoice.interval})
+                  </span>
                 </div>
                 <div className="flex justify-between text-slate-400 pt-2 border-t border-slate-800 font-bold text-sm">
                   <span className="text-white">Amount Paid:</span>
-                  <span className="text-emerald-400 font-mono">${selectedInvoice.amount}.00 USD</span>
+                  <span className="text-emerald-400 font-mono">
+                    {selectedInvoice.currency === 'USD' ? `$${selectedInvoice.amount} USD` : `₹${selectedInvoice.amount} INR`}
+                  </span>
                 </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
+                  type="button"
                   onClick={() => {
-                    alert('Receipt downloaded as PDF.');
+                    handleDownloadPdfInvoice(selectedInvoice);
                     setSelectedInvoice(null);
                   }}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
-                  Download Receipt (PDF)
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Verified PDF</span>
                 </button>
               </div>
             </div>

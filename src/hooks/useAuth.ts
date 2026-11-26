@@ -1,16 +1,24 @@
 import { useState, useEffect, useCallback } from 'react';
 import { UserAccount, AuthSession } from '../types';
+import {
+  subscribeFirebaseAuth,
+  signInWithGooglePopup,
+  signOutFirebase,
+  getFreshIdToken,
+  syncFirebaseUserProfileToFirestore,
+} from '../lib/firebase';
 
-const STORAGE_KEY_AUTH_USER = 'ultimate_ai_auth_user_v2';
+const STORAGE_KEY_AUTH_USER = 'ultimate_ai_auth_user_v3';
 const STORAGE_KEY_AUTH_SESSIONS = 'ultimate_ai_auth_sessions_v2';
+const ADMIN_EMAIL = 'kumarsachin870970@gmail.com';
 
 export const DEFAULT_USER: UserAccount = {
-  id: 'usr-sachin-master',
-  name: 'Sachin Kumar',
-  email: 'kumarsachin870970@gmail.com',
-  avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=256&q=80',
-  role: 'admin',
-  plan: 'pro',
+  id: 'guest',
+  name: 'Guest Explorer',
+  email: '',
+  avatar: '',
+  role: 'user',
+  plan: 'free',
   isAuthenticated: false,
   twoFactorEnabled: false,
   autoLockMinutes: 0,
@@ -19,7 +27,7 @@ export const DEFAULT_USER: UserAccount = {
   piiMasking: true,
   noTrainingPolicy: true,
   dataRetentionDays: 0,
-  createdAt: 1735689600000,
+  createdAt: Date.now(),
   lastLoginAt: Date.now(),
   sessionToken: undefined,
 };
@@ -27,23 +35,13 @@ export const DEFAULT_USER: UserAccount = {
 const INITIAL_SESSIONS: AuthSession[] = [
   {
     id: 'sess-curr-1',
-    device: 'Desktop Workstation',
-    browser: 'Chrome 122 (Current)',
-    os: 'Linux x86_64',
-    ip: '103.212.144.18 (Current)',
-    location: 'Patna, Bihar, India',
+    device: 'Current Browser Session',
+    browser: 'Web Client',
+    os: 'Active Device',
+    ip: 'Local Session',
+    location: 'Verified Browser',
     lastActiveAt: Date.now(),
     isCurrent: true,
-  },
-  {
-    id: 'sess-mob-2',
-    device: 'Pixel 9 Pro Mobile',
-    browser: 'Chrome Mobile 122',
-    os: 'Android 15',
-    ip: '103.212.144.22',
-    location: 'Delhi, India',
-    lastActiveAt: Date.now() - 3600000 * 4,
-    isCurrent: false,
   },
 ];
 
@@ -52,31 +50,68 @@ export function useAuth() {
     try {
       const stored = localStorage.getItem(STORAGE_KEY_AUTH_USER);
       if (stored) {
-        return { ...DEFAULT_USER, ...JSON.parse(stored) };
+        const parsed = JSON.parse(stored);
+        const cleanAvatar =
+          typeof parsed.avatar === 'string' && parsed.avatar.includes('unsplash.com')
+            ? ''
+            : parsed.avatar || '';
+        // Never restore stale unverified admin/pro privileges from local storage
+        return {
+          ...DEFAULT_USER,
+          ...parsed,
+          role: 'user',
+          plan: parsed.plan === 'free' ? 'free' : 'free',
+          avatar: cleanAvatar,
+        };
       }
-    } catch (e) {
-      console.warn('Failed to parse auth user:', e);
-    }
+    } catch {}
     return DEFAULT_USER;
   });
+
+  const [isFirebaseSignedIn, setIsFirebaseSignedIn] = useState(false);
 
   const [activeSessions, setActiveSessions] = useState<AuthSession[]>(() => {
     try {
       const stored = localStorage.getItem(STORAGE_KEY_AUTH_SESSIONS);
-      if (stored) {
-        return JSON.parse(stored);
-      }
+      if (stored) return JSON.parse(stored);
     } catch {}
     return INITIAL_SESSIONS;
   });
 
-  // Sync to storage
+  // Subscribe to real Firebase Auth state
+  useEffect(() => {
+    const unsubscribe = subscribeFirebaseAuth(async (fbUser) => {
+      if (fbUser) {
+        setIsFirebaseSignedIn(true);
+        const email = fbUser.email || '';
+        const isOwner = Boolean(fbUser.emailVerified && email.toLowerCase() === ADMIN_EMAIL);
+        const token = await getFreshIdToken(false).catch(() => null);
+
+        setUser((prev) => ({
+          ...prev,
+          id: fbUser.uid,
+          name: fbUser.displayName || email.split('@')[0] || 'KYRON User',
+          email,
+          avatar: fbUser.photoURL || '',
+          role: isOwner ? 'admin' : 'user',
+          isAuthenticated: true,
+          lastLoginAt: Date.now(),
+          sessionToken: token || undefined,
+        }));
+
+        // Persist user profile + private email doc in Firestore (non-blocking)
+        void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
+      } else {
+        setIsFirebaseSignedIn(false);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_AUTH_USER, JSON.stringify(user));
-    } catch (e) {
-      console.error('Error saving auth user:', e);
-    }
+    } catch {}
   }, [user]);
 
   useEffect(() => {
@@ -85,105 +120,121 @@ export function useAuth() {
     } catch {}
   }, [activeSessions]);
 
-  // Login handler
-  const login = useCallback(async (email: string, pass: string, _rememberMe: boolean = true) => {
-    const trimmed = email.trim();
-    if (!trimmed || !pass) {
-      throw new Error('Please enter both email and password.');
+  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const token = await getFreshIdToken(false).catch(() => null);
+    if (token) {
+      return { Authorization: `Bearer ${token}` };
     }
+    return {};
+  }, []);
 
-    // Authentic credentials verification
-    const isOwner = trimmed.toLowerCase() === 'kumarsachin870970@gmail.com';
-    const displayName = isOwner ? 'Sachin Kumar' : trimmed.split('@')[0];
+  const loginWithGoogle = useCallback(async () => {
+    const fbUser = await signInWithGooglePopup();
+    const email = fbUser.email || '';
+    const isOwner = Boolean(fbUser.emailVerified && email.toLowerCase() === ADMIN_EMAIL);
+    const token = await fbUser.getIdToken();
+    setIsFirebaseSignedIn(true);
 
     const updatedUser: UserAccount = {
       ...user,
-      id: `usr-${Date.now()}`,
-      name: displayName,
-      email: trimmed,
+      id: fbUser.uid,
+      name: fbUser.displayName || email.split('@')[0] || 'KYRON User',
+      email,
+      avatar: fbUser.photoURL || '',
       isAuthenticated: true,
       role: isOwner ? 'admin' : 'user',
-      plan: isOwner ? 'pro' : 'free',
+      plan: 'free',
       lastLoginAt: Date.now(),
-      sessionToken: `tok_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
+      sessionToken: token,
     };
-
     setUser(updatedUser);
-
-    // Update current session
-    setActiveSessions((prev) => [
-      {
-        id: `sess-${Date.now()}`,
-        device: navigator.userAgent.includes('Mobile') ? 'Mobile Device' : 'Desktop Browser',
-        browser: 'Modern Browser',
-        os: navigator.platform || 'Client OS',
-        ip: '103.212.144.18',
-        location: 'Verified Node',
-        lastActiveAt: Date.now(),
-        isCurrent: true,
-      },
-      ...prev.map((s) => ({ ...s, isCurrent: false })),
-    ]);
-
+    void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
     return updatedUser;
   }, [user]);
 
-  // Sign up handler
-  const signup = useCallback(async (name: string, email: string, pass: string) => {
-    const trimmedName = name.trim();
-    const trimmedEmail = email.trim();
+  const login = useCallback(
+    async (email: string, pass: string, _rememberMe: boolean = true) => {
+      const trimmed = email.trim();
+      if (!trimmed || !pass) {
+        throw new Error('Please enter both email and password, or use Google Sign-In.');
+      }
+      // Local workspace login NEVER grants verified admin/paid gateway privileges
+      const displayName = trimmed.split('@')[0] || 'Workspace User';
+      const updatedUser: UserAccount = {
+        ...user,
+        id: `local-${Date.now()}`,
+        name: displayName,
+        email: trimmed,
+        avatar: '',
+        isAuthenticated: true,
+        role: 'user',
+        plan: 'free',
+        lastLoginAt: Date.now(),
+        sessionToken: undefined,
+      };
+      setUser(updatedUser);
+      return updatedUser;
+    },
+    [user]
+  );
 
-    if (!trimmedName || !trimmedEmail || !pass) {
-      throw new Error('Please fill all required registration fields.');
-    }
-    if (pass.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
-    }
+  const signup = useCallback(
+    async (name: string, email: string, pass: string) => {
+      const trimmedName = name.trim();
+      const trimmedEmail = email.trim();
+      if (!trimmedName || !trimmedEmail || !pass) {
+        throw new Error('Please fill all required fields.');
+      }
+      if (pass.length < 6) {
+        throw new Error('Password must be at least 6 characters long.');
+      }
+      const newUser: UserAccount = {
+        ...user,
+        id: `local-${Date.now()}`,
+        name: trimmedName,
+        email: trimmedEmail,
+        avatar: '',
+        isAuthenticated: true,
+        role: 'user',
+        plan: 'free',
+        createdAt: Date.now(),
+        lastLoginAt: Date.now(),
+        sessionToken: undefined,
+      };
+      setUser(newUser);
+      return newUser;
+    },
+    [user]
+  );
 
-    const newUser: UserAccount = {
-      ...user,
-      id: `usr-${Date.now()}`,
-      name: trimmedName,
-      email: trimmedEmail,
-      isAuthenticated: true,
-      role: trimmedEmail.toLowerCase().includes('sachin') ? 'admin' : 'user',
-      plan: 'pro',
-      createdAt: Date.now(),
-      lastLoginAt: Date.now(),
-      sessionToken: `tok_${Date.now()}_reg`,
-    };
-
-    setUser(newUser);
-    return newUser;
-  }, [user]);
-
-  // Guest login handler
   const guestLogin = useCallback(() => {
     const guestUser: UserAccount = {
-      ...user,
-      id: `usr-guest-${Date.now()}`,
+      ...DEFAULT_USER,
+      id: `guest-${Date.now()}`,
       name: 'Guest Explorer',
-      email: 'guest@nexus.ai',
+      email: 'guest@kyron.ai',
+      avatar: '',
       isAuthenticated: true,
       role: 'user',
       plan: 'free',
       lastLoginAt: Date.now(),
-      sessionToken: `tok_guest_${Date.now()}`,
     };
     setUser(guestUser);
     return guestUser;
-  }, [user]);
-
-  // Logout handler
-  const logout = useCallback(() => {
-    setUser((prev) => ({
-      ...prev,
-      isAuthenticated: false,
-      sessionToken: undefined,
-    }));
   }, []);
 
-  // Update profile handler
+  const logout = useCallback(async () => {
+    try {
+      await signOutFirebase();
+    } catch {}
+    setIsFirebaseSignedIn(false);
+    setUser({
+      ...DEFAULT_USER,
+      isAuthenticated: false,
+      sessionToken: undefined,
+    });
+  }, []);
+
   const updateProfile = useCallback((updates: Partial<UserAccount>) => {
     setUser((prev) => ({
       ...prev,
@@ -191,7 +242,6 @@ export function useAuth() {
     }));
   }, []);
 
-  // Privacy toggles handler
   const updatePrivacySettings = useCallback((updates: Partial<UserAccount>) => {
     setUser((prev) => ({
       ...prev,
@@ -199,14 +249,16 @@ export function useAuth() {
     }));
   }, []);
 
-  // Revoke other active sessions
   const revokeOtherSessions = useCallback(() => {
     setActiveSessions((prev) => prev.filter((s) => s.isCurrent));
   }, []);
 
   return {
     user,
+    isFirebaseSignedIn,
     activeSessions,
+    getAuthHeaders,
+    loginWithGoogle,
     login,
     signup,
     guestLogin,

@@ -3,24 +3,21 @@ import {
   ArrowUp,
   Square,
   Paperclip,
-  Mic,
-  MicOff,
-  Image as ImageIcon,
   Sparkles,
   Cpu,
   Globe,
   Code,
-  PenTool,
   X,
-  Volume2,
   AlertCircle,
-  Radio,
   Zap,
+  BookOpen,
+  Palette,
 } from 'lucide-react';
 import { AIMode, Attachment } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
 import { useWebSpeech } from '../hooks/useWebSpeech';
 import { AdvancedMicButton, MicButtonState } from './AdvancedMicButton';
+import { validateAttachmentFile, MAX_ATTACHMENTS_PER_MESSAGE } from '../utils/ai-helpers';
 
 interface ChatInputProps {
   onSendMessage: (content: string, attachments: Attachment[], mode: AIMode, aspectRatio?: string) => void;
@@ -31,14 +28,19 @@ interface ChatInputProps {
   onOpenVoiceModal?: () => void;
 }
 
-const DICTATION_LANGUAGES = [
-  { code: 'en-US', label: 'English (US)' },
-  { code: 'hi-IN', label: 'हिन्दी' },
-  { code: 'en-GB', label: 'English (UK)' },
-  { code: 'es-ES', label: 'Español' },
-  { code: 'fr-FR', label: 'Français' },
-  { code: 'de-DE', label: 'Deutsch' },
-  { code: 'ja-JP', label: '日本語' },
+const SUPPORTED_MODES: {
+  id: AIMode;
+  label: string;
+  title: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'immediate', label: 'Instant', title: 'Instant Mode: Lowest latency direct response', icon: Zap },
+  { id: 'standard', label: 'Fast', title: 'Fast Mode: Balanced everyday intelligence', icon: Sparkles },
+  { id: 'deep-reasoning', label: 'Reasoning', title: 'Reasoning Mode: Step-by-step analysis & proofs', icon: Cpu },
+  { id: 'research', label: 'Research', title: 'Research Mode: Live web search grounding & citations', icon: Globe },
+  { id: 'code', label: 'Coding', title: 'Coding Mode: Architecture, debugging & runnable code', icon: Code },
+  { id: 'creative', label: 'Creative', title: 'Creative Mode: Expressive storytelling & ideation', icon: Palette },
+  { id: 'study', label: 'Study', title: 'Study Mode: Step-by-step tutoring & quizzes', icon: BookOpen },
 ];
 
 export const ChatInput: React.FC<ChatInputProps> = ({
@@ -51,17 +53,14 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 }) => {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [aspectRatio, setAspectRatio] = useState('1:1');
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedLang, setSelectedLang] = useState('en-US');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Speech Synthesis hook to know if AI is actively speaking
   const { isSpeaking, stop: stopSpeaking } = useWebSpeech();
 
-  // Hook for Web Speech API SpeechRecognition
   const {
-    isSupported: isSpeechSupported,
     status: speechStatus,
     isListening,
     interimTranscript,
@@ -79,7 +78,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     },
   });
 
-  // Determine state for the 7-state Advanced Microphone Button
   const micButtonState: MicButtonState = speechError || errorDetails
     ? 'error'
     : isSpeaking
@@ -94,15 +92,13 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     ? 'listening'
     : 'idle';
 
-  // Auto resize textarea
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 220)}px`;
+      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`;
     }
   }, [input]);
 
-  // Global shortcut: Ctrl+M or Cmd+M to toggle voice dictation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'm') {
@@ -110,7 +106,6 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         toggleListening(input);
       }
     };
-
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [input, toggleListening]);
@@ -119,7 +114,26 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    Array.from(files).forEach((file) => {
+    setUploadError(null);
+    const incoming = Array.from(files);
+
+    if (attachments.length + incoming.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      setUploadError(`You can attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    incoming.forEach((file) => {
+      const check = validateAttachmentFile({
+        name: file.name,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+      });
+      if (!check.valid) {
+        setUploadError(check.reason || 'Unsupported file.');
+        return;
+      }
+
       const reader = new FileReader();
       reader.onload = () => {
         const result = reader.result as string;
@@ -151,12 +165,12 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     if (isLoading) return;
     if (!input.trim() && attachments.length === 0) return;
 
-    // Stop dictation when submitting
     if (isListening) {
       stopListening();
     }
 
-    onSendMessage(input, attachments, currentMode, aspectRatio);
+    setUploadError(null);
+    onSendMessage(input, attachments, currentMode, '1:1');
     setInput('');
     setAttachments([]);
     if (textareaRef.current) {
@@ -172,58 +186,50 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   };
 
   return (
-    <div className="w-full max-w-4xl mx-auto px-4 pb-4">
-      {/* Speech Error Banner */}
-      {speechError && (
-        <div className="mb-2 p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between shadow-lg">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
-            <span>{speechError}</span>
+    <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 pb-3 pb-safe">
+      {/* Error Banners (Speech or Upload Validation) */}
+      {(speechError || uploadError) && (
+        <div className="mb-2 p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between shadow-sm">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+            <span className="truncate">{uploadError || speechError}</span>
           </div>
           <button
-            onClick={() => stopListening()}
-            className="text-xs text-rose-400 hover:text-white underline ml-3"
+            type="button"
+            onClick={() => {
+              setUploadError(null);
+              if (speechError) stopListening();
+            }}
+            className="text-xs text-rose-600 dark:text-rose-300 hover:underline ml-3 whitespace-nowrap cursor-pointer"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      <div className="rounded-2xl border border-slate-700/80 bg-slate-900/90 backdrop-blur-md shadow-2xl transition-all focus-within:border-indigo-500/80 focus-within:ring-2 focus-within:ring-indigo-500/20 relative">
-        {/* Active Voice Dictation Audio Wave Banner */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/95 shadow-lg dark:shadow-2xl transition-all focus-within:border-violet-500 focus-within:ring-2 focus-within:ring-violet-500/20 relative">
+        {/* Active Voice Dictation Banner */}
         {isListening && (
-          <div className="flex items-center justify-between px-4 py-2 bg-gradient-to-r from-rose-950/40 via-purple-950/40 to-slate-900 border-b border-rose-500/30 rounded-t-2xl animate-fadeIn">
+          <div className="flex items-center justify-between px-4 py-2 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-500/30 rounded-t-2xl">
             <div className="flex items-center gap-2.5">
-              <span className="relative flex h-2.5 w-2.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500"></span>
-              </span>
-
-              {/* Animated Soundwave bars */}
-              <div className="flex items-center gap-0.5 h-3">
-                <span className="w-0.5 h-full bg-rose-400 rounded-full animate-bounce [animation-delay:-0.3s]"></span>
-                <span className="w-0.5 h-3/4 bg-rose-400 rounded-full animate-bounce [animation-delay:-0.15s]"></span>
-                <span className="w-0.5 h-full bg-rose-400 rounded-full animate-bounce [animation-delay:-0.4s]"></span>
-                <span className="w-0.5 h-1/2 bg-rose-400 rounded-full animate-bounce"></span>
-              </div>
-
-              <span className="text-xs font-medium text-rose-300">
-                Listening... Speak your message (Web Speech API)
+              <span className="w-2 h-2 rounded-full bg-rose-500" />
+              <span className="text-xs font-medium text-rose-700 dark:text-rose-300">
+                Listening... Speak your message
               </span>
             </div>
 
             <div className="flex items-center gap-2">
               {interimTranscript && (
-                <span className="text-[11px] text-rose-300/80 italic max-w-xs truncate hidden sm:inline">
+                <span className="text-[11px] text-rose-600/80 dark:text-rose-300/80 italic max-w-xs truncate hidden sm:inline">
                   "{interimTranscript}"
                 </span>
               )}
               <button
                 type="button"
                 onClick={() => stopListening()}
-                className="px-2 py-0.5 rounded-lg text-xs font-medium bg-rose-600/30 hover:bg-rose-600 text-rose-200 hover:text-white transition-colors"
+                className="px-2.5 py-1 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-500 transition-colors cursor-pointer"
               >
-                Stop Dictation
+                Stop
               </button>
             </div>
           </div>
@@ -231,27 +237,27 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
         {/* Attachment Previews */}
         {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 p-3 border-b border-slate-800">
+          <div className="flex flex-wrap gap-2 p-3 border-b border-slate-200 dark:border-slate-800">
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="relative flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200"
+                className="relative flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200"
               >
                 {att.mimeType.startsWith('image/') ? (
                   <img
                     src={att.data}
                     alt={att.name}
-                    className="w-7 h-7 rounded object-cover border border-slate-600"
+                    className="w-7 h-7 rounded object-cover border border-slate-300 dark:border-slate-600"
                   />
                 ) : (
-                  <Paperclip className="w-4 h-4 text-indigo-400" />
+                  <Paperclip className="w-4 h-4 text-violet-600 dark:text-cyan-400" />
                 )}
                 <span className="max-w-[140px] truncate text-xs">{att.name}</span>
                 <button
                   type="button"
                   onClick={() => removeAttachment(att.id)}
                   aria-label={`Remove ${att.name}`}
-                  className="p-0.5 rounded-full hover:bg-slate-700 text-slate-400 hover:text-white"
+                  className="p-0.5 rounded-full hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -268,31 +274,32 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           onKeyDown={handleKeyDown}
           placeholder={
             isListening
-              ? 'Transcribing speech in real-time...'
-              : currentMode === 'image'
-              ? 'Describe the image you want to create (e.g. "Futuristic neon solarpunk city with waterfalls, 8k cinematic lighting")...'
+              ? 'Transcribing speech in real time...'
               : currentMode === 'research'
-              ? 'Ask anything requiring live search, sources, or citations (e.g. "Latest discoveries in fusion energy 2026")...'
+              ? 'Ask anything requiring live web search & verified citations...'
               : currentMode === 'deep-reasoning'
-              ? 'Pose a complex logic, math, architectural, or puzzle problem...'
+              ? 'Pose a complex logic, math, architecture, or proof problem...'
               : currentMode === 'code'
-              ? 'Ask for code, algorithms, full components, or debug instructions...'
-              : 'Message KYRON AI... (Ask a question, analyze data, upload files)'
+              ? 'Ask for code, debugging, refactoring, or architecture...'
+              : currentMode === 'creative'
+              ? 'Brainstorm stories, scripts, concepts, or persuasive writing...'
+              : currentMode === 'study'
+              ? 'Ask to learn a topic step-by-step or request a practice quiz...'
+              : 'Message KYRON AI... (English, Hindi, Hinglish, images, PDFs, or code files)'
           }
           rows={1}
           aria-label="Prompt input"
-          className="w-full bg-transparent px-4 pt-3.5 pb-2 text-sm text-slate-100 placeholder-slate-400 outline-none resize-none min-h-[52px] max-h-[220px]"
+          className="w-full bg-transparent px-4 pt-3 pb-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 outline-none resize-none min-h-[48px] max-h-[200px]"
         />
 
         {/* Controls Bar */}
-        <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
-          {/* Mode switch pills, Upload button, and Voice dictation button */}
-          <div className="flex items-center gap-1.5 flex-wrap">
+        <div className="flex items-center justify-between gap-2 px-2.5 sm:px-3 pb-2.5 pt-1">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <input
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,.pdf,.txt,.js,.ts,.tsx,.json,.csv,.py,.md"
+              accept="image/*,.pdf,.txt,.js,.jsx,.ts,.tsx,.json,.csv,.py,.md,.html,.css,.sql,.xml,.yaml,.yml"
               onChange={handleFileUpload}
               className="hidden"
               id="file-upload-input"
@@ -300,14 +307,13 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              title="Attach image or file for multimodal analysis"
+              title="Attach image, PDF, or code/text document (max 15MB)"
               aria-label="Attach file"
-              className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
             >
               <Paperclip className="w-4 h-4" />
             </button>
 
-            {/* Advanced Multi-State Microphone Button with Live Waveform & Permission Recovery */}
             <AdvancedMicButton
               state={micButtonState}
               audioLevel={audioLevel}
@@ -323,118 +329,40 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               onStopSpeaking={() => stopSpeaking()}
             />
 
-            {/* Mode Indicator & Quick Switch */}
-            <div className="flex items-center gap-1 bg-slate-800/80 p-0.5 rounded-xl border border-slate-700/60 text-xs">
-              <button
-                type="button"
-                onClick={() => onModeChange('immediate')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'immediate'
-                    ? 'bg-emerald-500 text-slate-950 font-bold shadow-sm shadow-emerald-500/30'
-                    : 'text-slate-400 hover:text-emerald-400'
-                }`}
-                title="Immediate Response Mode: < 300ms latency, zero reasoning overhead"
-              >
-                <Zap className={`w-3 h-3 ${currentMode === 'immediate' ? 'fill-slate-950' : 'fill-emerald-400 text-emerald-400'}`} />
-                <span className="hidden sm:inline">Instant</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onModeChange('standard')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'standard'
-                    ? 'bg-indigo-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" />
-                <span className="hidden sm:inline">Fast</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onModeChange('deep-reasoning')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'deep-reasoning'
-                    ? 'bg-violet-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Cpu className="w-3 h-3" />
-                <span className="hidden sm:inline">Reason</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onModeChange('research')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'research'
-                    ? 'bg-emerald-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Globe className="w-3 h-3" />
-                <span className="hidden sm:inline">Search</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onModeChange('code')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'code'
-                    ? 'bg-amber-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Code className="w-3 h-3" />
-                <span className="hidden sm:inline">Code</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onModeChange('image')}
-                className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                  currentMode === 'image'
-                    ? 'bg-rose-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <ImageIcon className="w-3 h-3" />
-                <span className="hidden sm:inline">Image</span>
-              </button>
-            </div>
-
-            {/* Aspect ratio selector for Image Mode */}
-            {currentMode === 'image' && (
-              <div className="flex items-center gap-1 ml-1 bg-slate-800 p-0.5 rounded-lg border border-slate-700 text-xs">
-                {['1:1', '16:9', '9:16', '4:3', '3:4'].map((ratio) => (
+            {/* Supported 7 AI Modes (scroll-safe on narrow screens, single-line labels) */}
+            <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800/90 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700/70 text-xs overflow-x-auto scrollbar-none min-w-0">
+              {SUPPORTED_MODES.map((m) => {
+                const Icon = m.icon;
+                const active = currentMode === m.id;
+                return (
                   <button
-                    key={ratio}
+                    key={m.id}
                     type="button"
-                    onClick={() => setAspectRatio(ratio)}
-                    className={`px-1.5 py-0.5 rounded text-[11px] font-mono ${
-                      aspectRatio === ratio
-                        ? 'bg-rose-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
+                    onClick={() => onModeChange(m.id)}
+                    title={m.title}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-violet-600 text-white font-semibold shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
-                    {ratio}
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">{m.label}</span>
                   </button>
-                ))}
-              </div>
-            )}
+                );
+              })}
+            </div>
           </div>
 
           {/* Send / Stop button */}
-          <div>
+          <div className="shrink-0">
             {isLoading ? (
               <button
                 type="button"
                 onClick={onStop}
                 title="Stop generation"
                 aria-label="Stop generating response"
-                className="p-2.5 rounded-xl bg-rose-600/90 text-white hover:bg-rose-500 transition-colors shadow-md shadow-rose-600/20"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-500 transition-colors shadow-sm cursor-pointer"
               >
                 <Square className="w-4 h-4 fill-white" />
               </button>
@@ -445,10 +373,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 disabled={!input.trim() && attachments.length === 0}
                 title="Send message (Enter)"
                 aria-label="Send message"
-                className={`p-2.5 rounded-xl transition-all ${
+                className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-all ${
                   input.trim() || attachments.length > 0
-                    ? 'bg-indigo-600 text-white hover:bg-indigo-500 shadow-md shadow-indigo-600/20 hover:scale-105 active:scale-95'
-                    : 'bg-slate-800 text-slate-400 cursor-not-allowed'
+                    ? 'bg-violet-600 text-white hover:bg-violet-500 shadow-sm cursor-pointer active:scale-95'
+                    : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
                 }`}
               >
                 <ArrowUp className="w-4 h-4" />
@@ -457,10 +385,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           </div>
         </div>
       </div>
-      <p className="text-center text-[11px] text-slate-400 mt-2 font-sans flex items-center justify-center gap-2">
-        <span>KYRON AI can make mistakes. Verify critical facts and citations.</span>
-        <span>•</span>
-        <span className="text-slate-500 font-mono">Dictate with Mic or Ctrl+M</span>
+
+      <p className="hidden sm:block text-center text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-sans">
+        Verify critical facts and citations. Press Enter to send or Ctrl+M for voice dictation.
       </p>
     </div>
   );

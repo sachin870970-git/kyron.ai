@@ -109,6 +109,7 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
   // Export State
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -358,10 +359,11 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
       a.click();
       document.body.removeChild(a);
 
+      setExportError(null);
       setExportProgress(100);
     } catch (err: any) {
       console.error('Export error:', err);
-      alert(`Export error: ${err.message}`);
+      setExportError(err?.message || 'Unable to export video. Please verify browser MediaRecorder support.');
     } finally {
       setIsExporting(false);
     }
@@ -433,6 +435,22 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
           </button>
         </div>
       </div>
+
+      {exportError && (
+        <div className="mx-6 mt-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>Export failed: {exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="text-rose-300 hover:text-white underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 p-6 max-w-7xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Video Player & Timeline (lg: 8 cols) */}
