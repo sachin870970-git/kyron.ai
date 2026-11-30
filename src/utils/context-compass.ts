@@ -6,6 +6,7 @@ const TASK_LABELS: Record<AIMode, string> = {
   'deep-reasoning': 'Deep Analytical Reasoning',
   research: 'Web Research & Verification',
   code: 'Software Engineering & Debugging',
+  agent: 'Autonomous Multi-Step Agent',
   creative: 'Creative Writing & Ideation',
   study: 'Guided Learning & Study',
   writing: 'Editorial Writing & Drafting',

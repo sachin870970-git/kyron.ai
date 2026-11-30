@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
-import {
+import type {
   VoiceEmotionTone,
   VoiceModelInfo,
   VoiceProviderId,

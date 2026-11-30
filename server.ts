@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import app from './src/server/app.ts';
@@ -11,7 +12,20 @@ export { app };
 export default app;
 
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const hasBuiltDist = fs.existsSync(distIndexPath);
+  const isDevCli =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.argv.includes('--port') ||
+    process.execArgv.some((arg) => arg.includes('tsx'));
+  const isProductionEnv =
+    process.env.NODE_ENV === 'production' ||
+    Boolean(process.env.K_SERVICE) ||
+    process.env.npm_lifecycle_event === 'start';
+  const serveStaticDist = hasBuiltDist && isProductionEnv && !isDevCli;
+
+  if (!serveStaticDist) {
     let viteMiddleware: any = null;
     let viteInitError: any = null;
 
@@ -40,10 +54,13 @@ async function startServer() {
       return next();
     });
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) return next();
+      if (!fs.existsSync(distIndexPath)) {
+        return res.status(503).send('Application bundle not found. Run npm run build first.');
+      }
+      res.sendFile(distIndexPath);
     });
   }
 

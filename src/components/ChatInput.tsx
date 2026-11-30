@@ -12,6 +12,7 @@ import {
   Zap,
   BookOpen,
   Palette,
+  Bot,
 } from 'lucide-react';
 import { AIMode, Attachment } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
@@ -39,6 +40,7 @@ const SUPPORTED_MODES: {
   { id: 'deep-reasoning', label: 'Reasoning', title: 'Reasoning Mode: Step-by-step analysis & proofs', icon: Cpu },
   { id: 'research', label: 'Research', title: 'Research Mode: Live web search grounding & citations', icon: Globe },
   { id: 'code', label: 'Coding', title: 'Coding Mode: Architecture, debugging & runnable code', icon: Code },
+  { id: 'agent', label: 'Agent', title: 'Agent Mode: Autonomous multi-step planning, execution & verification', icon: Bot },
   { id: 'creative', label: 'Creative', title: 'Creative Mode: Expressive storytelling & ideation', icon: Palette },
   { id: 'study', label: 'Study', title: 'Study Mode: Step-by-step tutoring & quizzes', icon: BookOpen },
 ];
@@ -281,6 +283,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               ? 'Pose a complex logic, math, architecture, or proof problem...'
               : currentMode === 'code'
               ? 'Ask for code, debugging, refactoring, or architecture...'
+              : currentMode === 'agent'
+              ? 'Describe a multi-step goal for KYRON Autonomous Agent to plan, execute & verify...'
               : currentMode === 'creative'
               ? 'Brainstorm stories, scripts, concepts, or persuasive writing...'
               : currentMode === 'study'

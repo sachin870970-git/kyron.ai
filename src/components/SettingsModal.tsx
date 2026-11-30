@@ -16,6 +16,7 @@ import {
   Crown,
   RefreshCw,
   Sparkles,
+  Brain,
 } from 'lucide-react';
 import { UserSettings, AIMode, SubscriptionState } from '../types';
 
@@ -29,6 +30,7 @@ interface SettingsModalProps {
   onImportData: (e: React.ChangeEvent<HTMLInputElement>) => void;
   subscription?: SubscriptionState;
   onOpenSubscription?: () => void;
+  onOpenMemoryCenter?: () => void;
 }
 
 type SettingsTab = 'general' | 'appearance' | 'voice' | 'models' | 'quota' | 'privacy' | 'account';
@@ -53,6 +55,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onImportData,
   subscription,
   onOpenSubscription,
+  onOpenMemoryCenter,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [current, setCurrent] = useState<UserSettings>(settings);
@@ -173,6 +176,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="deep-reasoning">Reasoning (Step-by-step analysis &amp; proofs)</option>
                   <option value="research">Research (Live Google Search grounding)</option>
                   <option value="code">Coding (Architecture, code &amp; debugging)</option>
+                  <option value="agent">Agent (Autonomous multi-step planning &amp; execution)</option>
                   <option value="creative">Creative (Storytelling, scripts &amp; ideation)</option>
                   <option value="study">Study (Socratic explanations &amp; tutoring)</option>
                 </select>
@@ -462,6 +466,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* TAB 6: Privacy & Storage */}
           {activeTab === 'privacy' && (
             <div className="space-y-4">
+              {onOpenMemoryCenter && (
+                <div className="p-3.5 rounded-xl bg-violet-500/10 border border-violet-500/30 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                      <Brain className="w-4 h-4 text-violet-500" />
+                      <span>Persistent Personal Memory</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      Inspect, edit, pin, export, or disable what KYRON remembers across sessions.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenMemoryCenter}
+                    className="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-xs shrink-0 cursor-pointer"
+                  >
+                    Open Memory Center
+                  </button>
+                </div>
+              )}
+
               <div>
                 <h3 className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
                   Data &amp; Session Backup

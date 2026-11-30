@@ -12,6 +12,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { Multiverse } from './components/Multiverse';
 import { ScientificEngine } from './components/ScientificEngine';
 import { PrivacyCenter } from './components/PrivacyCenter';
+import { MemoryCenter } from './components/MemoryCenter';
 import { VoiceChatModal } from './components/VoiceChatModal';
 import { AuthModal } from './components/AuthModal';
 import { AuthGate } from './components/AuthGate';
@@ -33,6 +34,9 @@ import {
   AdminConfig,
   ContextCompassState,
   CreditWallet,
+  AgentRunState,
+  AgentStreamEvent,
+  PendingMemoryCandidate,
 } from './types';
 import { parseArtifacts, extractCitations, isImageGenerationRequest, extractImagePrompt } from './utils/ai-helpers';
 import { createDefaultCompassState, deriveContextCompass } from './utils/context-compass';
@@ -54,6 +58,7 @@ import {
   Activity,
   Check,
   X,
+  Brain,
 } from 'lucide-react';
 
 const STORAGE_KEY_SESSIONS = 'ultimate_ai_sessions_v2';
@@ -180,6 +185,15 @@ const STUDIO_MODULES: StudioModuleOption[] = [
     dotColor: 'bg-emerald-400',
   },
   {
+    id: 'memory-center',
+    name: 'Memory Center',
+    badge: 'PERSONAL',
+    desc: 'Persistent cross-session memory, preferences, search & privacy controls',
+    icon: Brain,
+    color: 'text-indigo-400 bg-indigo-500/10 border-indigo-500/30',
+    dotColor: 'bg-indigo-400',
+  },
+  {
     id: 'privacy-center',
     name: 'Privacy & Security Center',
     badge: 'AES-256',
@@ -231,6 +245,8 @@ export default function App() {
   const [videoStudioInitialImage, setVideoStudioInitialImage] = useState<{ url: string; prompt: string } | null>(null);
   const [videoEditorInitialUrl, setVideoEditorInitialUrl] = useState<string | null>(null);
   const [videoEditorInitialTitle, setVideoEditorInitialTitle] = useState<string>('');
+  const [pendingMemoryConsent, setPendingMemoryConsent] = useState<PendingMemoryCandidate | null>(null);
+  const [memoryConsentBusy, setMemoryConsentBusy] = useState(false);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
@@ -264,6 +280,10 @@ export default function App() {
   // Unified Studio Hub dropdown open/close state
   const [isStudioDropdownOpen, setIsStudioDropdownOpen] = useState(false);
   const [toastBanner, setToastBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [activeAgentRun, setActiveAgentRun] = useState<AgentRunState | null>(null);
+  const [isAgentActionBusy, setIsAgentActionBusy] = useState(false);
+  const agentStreamAbortRef = useRef<AbortController | null>(null);
+  const agentMsgTargetRef = useRef<{ runId: string; sessionId: string; messageId: string } | null>(null);
 
   const showToast = (text: string, type: 'success' | 'error' = 'success') => {
     setToastBanner({ type, text });
@@ -626,10 +646,289 @@ export default function App() {
     );
   };
 
+  const getAgentHeaders = async (): Promise<Record<string, string>> => {
+    const authHeaders = await getAuthHeaders();
+    let sessionId = 'kyron_ws_default_session';
+    try {
+      const existing = localStorage.getItem('kyron_workspace_session_id');
+      if (existing && /^[a-zA-Z0-9_-]{12,64}$/.test(existing)) {
+        sessionId = existing;
+      } else {
+        sessionId = `kws_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        localStorage.setItem('kyron_workspace_session_id', sessionId);
+      }
+    } catch {}
+    return {
+      ...authHeaders,
+      'X-Kyron-Session-Id': sessionId,
+    };
+  };
+
+  const applyFinalAgentReportToMessage = (run: AgentRunState) => {
+    const target = agentMsgTargetRef.current;
+    if (!target || target.runId !== run.runId) return;
+    const reportMarkdown =
+      run.finalReport?.summaryMarkdown ||
+      `Agent execution finished with status \`${run.status}\`.`;
+    const isTerminal =
+      run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled';
+
+    setSessions((prev) =>
+      prev.map((s) => {
+        if (s.id !== target.sessionId) return s;
+        const updatedMessages = s.messages.map((m) =>
+          m.id === target.messageId
+            ? {
+                ...m,
+                content: reportMarkdown,
+                isStreaming: !isTerminal,
+                modelUsed: 'KYRON Agent Orchestrator 3.0',
+                error: run.error,
+                transparency: isTerminal
+                  ? buildAnswerTransparency({
+                      content: reportMarkdown,
+                      userPrompt: run.objective,
+                      mode: 'agent',
+                      modelUsed: 'KYRON Agent Orchestrator 3.0',
+                    })
+                  : undefined,
+              }
+            : m
+        );
+        return {
+          ...s,
+          updatedAt: Date.now(),
+          messages: updatedMessages,
+          compass: isTerminal ? deriveContextCompass(updatedMessages, 'agent', s.compass) : s.compass,
+        };
+      })
+    );
+    if (isTerminal) {
+      setIsLoading(false);
+    }
+  };
+
+  const watchAgentRunStream = async (runId: string) => {
+    if (agentStreamAbortRef.current) {
+      agentStreamAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    agentStreamAbortRef.current = controller;
+
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/stream`, {
+        headers: { ...headers, Accept: 'text/event-stream' },
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        throw new Error(`Unable to stream agent execution (${res.status})`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let reachedTerminal = false;
+
+      const handleEvent = (evt: AgentStreamEvent) => {
+        if (evt.type === 'snapshot' || evt.type === 'done') {
+          const runData = evt.data as AgentRunState;
+          setActiveAgentRun(runData);
+          if (
+            runData.status === 'completed' ||
+            runData.status === 'failed' ||
+            runData.status === 'cancelled'
+          ) {
+            reachedTerminal = true;
+            applyFinalAgentReportToMessage(runData);
+          } else if (runData.status === 'waiting_approval' || runData.status === 'paused') {
+            setIsLoading(false);
+          }
+          return;
+        }
+
+        // For incremental events, fetch full synchronized snapshot cleanly or update state
+        setActiveAgentRun((prev) => {
+          if (!prev || prev.runId !== evt.runId) return prev;
+          if (evt.type === 'phase') {
+            const d = evt.data as any;
+            return {
+              ...prev,
+              currentPhase: d.phase,
+              progressPct: typeof d.progressPct === 'number' ? d.progressPct : prev.progressPct,
+              iteration: typeof d.iteration === 'number' ? d.iteration : prev.iteration,
+            };
+          }
+          if (evt.type === 'plan') {
+            return { ...prev, plan: evt.data as any };
+          }
+          if (evt.type === 'step_update') {
+            const updatedStep = evt.data as any;
+            return {
+              ...prev,
+              plan: {
+                ...prev.plan,
+                steps: prev.plan.steps.map((s) => (s.id === updatedStep.id ? updatedStep : s)),
+              },
+            };
+          }
+          if (evt.type === 'log') {
+            const logEntry = evt.data as any;
+            if (prev.logs.some((l) => l.id === logEntry.id)) return prev;
+            return { ...prev, logs: [...prev.logs, logEntry].slice(-120) };
+          }
+          if (evt.type === 'approval_required') {
+            return {
+              ...prev,
+              status: 'waiting_approval',
+              pendingApproval: evt.data as any,
+            };
+          }
+          if (evt.type === 'status') {
+            const d = evt.data as any;
+            return {
+              ...prev,
+              status: d.status || prev.status,
+              progressPct: typeof d.progressPct === 'number' ? d.progressPct : prev.progressPct,
+            };
+          }
+          if (evt.type === 'report') {
+            return { ...prev, finalReport: evt.data as any };
+          }
+          return prev;
+        });
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data: ')) continue;
+          try {
+            const evt = JSON.parse(trimmed.slice(6)) as AgentStreamEvent;
+            handleEvent(evt);
+          } catch {}
+        }
+      }
+
+      if (!reachedTerminal) {
+        const syncRes = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}`, { headers });
+        if (syncRes.ok) {
+          const payload = await syncRes.json();
+          if (payload.run) {
+            setActiveAgentRun(payload.run);
+            applyFinalAgentReportToMessage(payload.run);
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.warn('Agent stream warning:', err?.message || err);
+      }
+    }
+  };
+
+  const handlePauseAgentRun = async (runId: string) => {
+    setIsAgentActionBusy(true);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/pause`, {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to pause run');
+      setActiveAgentRun(data.run);
+      setIsLoading(false);
+    } catch (err: any) {
+      showToast(err.message || 'Could not pause agent run', 'error');
+    } finally {
+      setIsAgentActionBusy(false);
+    }
+  };
+
+  const handleResumeAgentRun = async (runId: string) => {
+    setIsAgentActionBusy(true);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/resume`, {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to resume run');
+      setActiveAgentRun(data.run);
+      setIsLoading(true);
+      void watchAgentRunStream(runId);
+    } catch (err: any) {
+      showToast(err.message || 'Could not resume agent run', 'error');
+    } finally {
+      setIsAgentActionBusy(false);
+    }
+  };
+
+  const handleCancelAgentRun = async (runId: string) => {
+    setIsAgentActionBusy(true);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to cancel run');
+      setActiveAgentRun(data.run);
+      applyFinalAgentReportToMessage(data.run);
+      setIsLoading(false);
+    } catch (err: any) {
+      showToast(err.message || 'Could not cancel agent run', 'error');
+    } finally {
+      setIsAgentActionBusy(false);
+    }
+  };
+
+  const handleResolveAgentApproval = async (
+    runId: string,
+    approvalId: string,
+    approved: boolean
+  ) => {
+    setIsAgentActionBusy(true);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch(`/api/agent/runs/${encodeURIComponent(runId)}/approve`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approvalId, approved }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to submit approval decision');
+      setActiveAgentRun(data.run);
+      setIsLoading(true);
+      void watchAgentRunStream(runId);
+    } catch (err: any) {
+      showToast(err.message || 'Authorization action failed', 'error');
+    } finally {
+      setIsAgentActionBusy(false);
+    }
+  };
+
   const handleStop = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
+    }
+    if (
+      activeAgentRun &&
+      activeAgentRun.status !== 'completed' &&
+      activeAgentRun.status !== 'failed' &&
+      activeAgentRun.status !== 'cancelled'
+    ) {
+      void handleCancelAgentRun(activeAgentRun.runId);
     }
     setIsLoading(false);
   };
@@ -643,6 +942,78 @@ export default function App() {
     assistantPlaceholderId: string
   ) => {
     setIsLoading(true);
+
+    if (mode === 'agent') {
+      try {
+        const headers = await getAgentHeaders();
+        const response = await fetch('/api/agent/runs', {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            objective: userPromptContent,
+            conversationContext: conversationUpToUser.slice(-6).map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+            preferredModel: settings.preferredModel || 'gemini-3.5-flash-lite',
+          }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || !payload.run) {
+          throw new Error(payload.error || `Agent start failed (${response.status})`);
+        }
+
+        const run: AgentRunState = payload.run;
+        agentMsgTargetRef.current = {
+          runId: run.runId,
+          sessionId: targetSessionId,
+          messageId: assistantPlaceholderId,
+        };
+        setActiveAgentRun(run);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.id === assistantPlaceholderId
+                      ? {
+                          ...m,
+                          content: `Running autonomous execution plan (${run.plan.steps.length} steps)... Use Pause, Resume, or Cancel controls above anytime.`,
+                          isStreaming: true,
+                          modelUsed: 'KYRON Agent Orchestrator 3.0',
+                        }
+                      : m
+                  ),
+                }
+              : s
+          )
+        );
+        await watchAgentRunStream(run.runId);
+      } catch (err: any) {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.id === assistantPlaceholderId
+                      ? {
+                          ...m,
+                          content: `**Agent failed:** ${err.message || 'Unable to execute objective.'}`,
+                          error: err.message || 'Agent failed',
+                          isStreaming: false,
+                        }
+                      : m
+                  ),
+                }
+              : s
+          )
+        );
+        setIsLoading(false);
+      }
+      return;
+    }
 
     if (mode === 'image' || isImageGenerationRequest(userPromptContent)) {
       setSubscription((prev) => ({
@@ -745,9 +1116,11 @@ export default function App() {
         attachments: idx === lastTurnIdx ? m.attachments : undefined,
       }));
 
+      const memoryHeaders = await getAgentHeaders();
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: {
+          ...memoryHeaders,
           'Content-Type': 'application/json',
           Accept: 'text/event-stream',
         },
@@ -759,6 +1132,8 @@ export default function App() {
           preferredModel: settings.preferredModel || 'gemini-3.5-flash-lite',
           contextTurnLimit: settings.contextTurnLimit || 8,
           aspectRatio,
+          sessionId: targetSessionId,
+          skipMemory: Boolean(authUser.incognitoMode),
         }),
         signal: controller.signal,
       });
@@ -838,6 +1213,10 @@ export default function App() {
           }
         } else if (parsed.type === 'grounding' && parsed.groundingMetadata) {
           accumulatedGrounding = parsed.groundingMetadata;
+        } else if (parsed.type === 'memory_event') {
+          if (Array.isArray(parsed.pendingConsent) && parsed.pendingConsent.length > 0) {
+            setPendingMemoryConsent(parsed.pendingConsent[0]);
+          }
         } else if (parsed.type === 'done' && parsed.model) {
           activeModel = parsed.model;
         } else if (parsed.type === 'error') {
@@ -1545,6 +1924,71 @@ export default function App() {
           </div>
         </header>
 
+        {/* Sensitive Personal Memory Explicit Permission Banner */}
+        {pendingMemoryConsent && (
+          <div className="px-4 py-2.5 bg-amber-500/10 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 z-20">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <Brain className="w-4 h-4 text-amber-500 shrink-0" />
+              <span className="truncate">
+                <strong>Permission to remember ({pendingMemoryConsent.sensitiveLabel}):</strong>{' '}
+                {pendingMemoryConsent.content}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={memoryConsentBusy}
+                onClick={async () => {
+                  setMemoryConsentBusy(true);
+                  try {
+                    const hdrs = await getAgentHeaders();
+                    await fetch('/api/memory', {
+                      method: 'POST',
+                      headers: { ...hdrs, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        candidateId: pendingMemoryConsent.candidateId,
+                        content: pendingMemoryConsent.content,
+                        confirmSensitive: true,
+                      }),
+                    });
+                    setPendingMemoryConsent(null);
+                  } finally {
+                    setMemoryConsentBusy(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+              >
+                Save Memory
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceTab('memory-center')}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-200/50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Review
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = pendingMemoryConsent.candidateId;
+                  setPendingMemoryConsent(null);
+                  try {
+                    const hdrs = await getAgentHeaders();
+                    await fetch(`/api/memory/pending/${encodeURIComponent(id)}/dismiss`, {
+                      method: 'POST',
+                      headers: hdrs,
+                    });
+                  } catch {}
+                }}
+                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                title="Dismiss"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Dynamic Workspace Views */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative">
           {workspaceTab === 'chat' && (
@@ -1581,6 +2025,14 @@ export default function App() {
                 onToggleConversationMode={(m) => setConversationMode(m)}
                 onUpdateCompass={handleUpdateCompass}
                 onClearCompass={handleClearCompass}
+                activeAgentRun={activeAgentRun}
+                isAgentActionBusy={isAgentActionBusy}
+                onPauseAgent={handlePauseAgentRun}
+                onResumeAgent={handleResumeAgentRun}
+                onCancelAgent={handleCancelAgentRun}
+                onResolveAgentApproval={handleResolveAgentApproval}
+                onDismissAgentPanel={() => setActiveAgentRun(null)}
+                getAgentHeaders={getAgentHeaders}
               />
 
               <ChatInput
@@ -1633,6 +2085,13 @@ export default function App() {
           )}
 
           {workspaceTab === 'scientific-engine' && <ScientificEngine />}
+
+          {workspaceTab === 'memory-center' && (
+            <MemoryCenter
+              getAgentHeaders={getAgentHeaders}
+              isFirebaseSignedIn={isFirebaseSignedIn}
+            />
+          )}
 
           {workspaceTab === 'privacy-center' && (
             <PrivacyCenter
@@ -1732,6 +2191,10 @@ export default function App() {
         onOpenSubscription={() => {
           setIsSettingsOpen(false);
           setIsSubscriptionOpen(true);
+        }}
+        onOpenMemoryCenter={() => {
+          setIsSettingsOpen(false);
+          setWorkspaceTab('memory-center');
         }}
       />
 

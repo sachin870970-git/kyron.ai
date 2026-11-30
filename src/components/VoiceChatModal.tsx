@@ -974,14 +974,29 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         }));
         outboundMessages.push({ role: 'user' as const, content: query });
 
+        const authHdrs = getAuthHeaders ? await getAuthHeaders().catch(() => ({})) : {};
+        let voiceSessionHdr = 'kyron_ws_default_session';
+        try {
+          const stored = localStorage.getItem('kyron_workspace_session_id');
+          if (stored && /^[a-zA-Z0-9_-]{12,64}$/.test(stored)) {
+            voiceSessionHdr = stored;
+          }
+        } catch {}
+
         const response = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+          headers: {
+            ...authHdrs,
+            'X-Kyron-Session-Id': voiceSessionHdr,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
           body: JSON.stringify({
             messages: outboundMessages,
             mode: currentMode,
             isVoice: true,
             captionLanguage: capModeUsed,
+            sessionId: `voice-${voiceSessionHdr}`,
           }),
           signal: chatController.signal,
         });

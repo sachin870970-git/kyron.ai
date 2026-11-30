@@ -17,7 +17,7 @@
 import {
   classifyUserIntent,
   extractPriorTopic,
-  UserIntent,
+  type UserIntent,
 } from './intent-classifier.ts';
 
 export interface GeneratedKnowledgeResponse {

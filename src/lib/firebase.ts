@@ -250,3 +250,34 @@ export async function loadVoicePreferencesFromFirestore(): Promise<Partial<Voice
     return null;
   }
 }
+
+export async function saveMemorySettingsToFirestore(settings: {
+  memoryEnabled: boolean;
+  autoExtract: boolean;
+  askBeforeSensitive: boolean;
+  allowVoiceMemory: boolean;
+  allowAgentMemory: boolean;
+  defaultRetentionDays: number;
+}): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.emailVerified) return;
+  const targetPath = `memory_settings/${fbUser.uid}`;
+  try {
+    const ref = doc(db, 'memory_settings', fbUser.uid);
+    await setDoc(ref, {
+      userId: fbUser.uid,
+      memoryEnabled: Boolean(settings.memoryEnabled),
+      autoExtract: Boolean(settings.autoExtract),
+      askBeforeSensitive: Boolean(settings.askBeforeSensitive),
+      allowVoiceMemory: Boolean(settings.allowVoiceMemory),
+      allowAgentMemory: Boolean(settings.allowAgentMemory),
+      defaultRetentionDays: Math.max(0, Math.min(3650, Number(settings.defaultRetentionDays) || 0)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+      handleFirestoreError(err, OperationType.WRITE, targetPath);
+    }
+  }
+}

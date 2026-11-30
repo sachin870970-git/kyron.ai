@@ -571,6 +571,136 @@
         }
       },
       "required": ["logId", "userId", "feature", "creditsDeducted", "units", "status", "createdAt"]
+    },
+    "MemoryRecord": {
+      "title": "MemoryRecord",
+      "description": "User-owned persistent AI personal memory record with classification, importance, and expiration metadata",
+      "type": "object",
+      "properties": {
+        "memoryId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "memoryType": {
+          "type": "string",
+          "enum": ["long_term", "short_term", "preference", "personal_context", "project_task", "decision"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["profile", "preferences", "projects", "decisions", "skills_stack", "schedule_goals", "conversation_summary"]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "normalizedKey": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "keywords": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "importance": {
+          "type": "number"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "sourceMode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reinforcementCount": {
+          "type": "number"
+        },
+        "expiresAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastAccessedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "memoryId",
+        "userId",
+        "memoryType",
+        "category",
+        "content",
+        "normalizedKey",
+        "keywords",
+        "importance",
+        "pinned",
+        "sourceMode",
+        "reinforcementCount",
+        "createdAt",
+        "updatedAt",
+        "lastAccessedAt"
+      ]
+    },
+    "MemorySettings": {
+      "title": "MemorySettings",
+      "description": "Per-user persistent memory privacy and retention configuration",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "memoryEnabled": {
+          "type": "boolean"
+        },
+        "autoExtract": {
+          "type": "boolean"
+        },
+        "askBeforeSensitive": {
+          "type": "boolean"
+        },
+        "allowVoiceMemory": {
+          "type": "boolean"
+        },
+        "allowAgentMemory": {
+          "type": "boolean"
+        },
+        "defaultRetentionDays": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "memoryEnabled",
+        "autoExtract",
+        "askBeforeSensitive",
+        "allowVoiceMemory",
+        "allowAgentMemory",
+        "defaultRetentionDays",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -625,6 +755,14 @@
     "/usage_logs/{logId}": {
       "schema": { "$ref": "#/entities/UsageLog" },
       "description": "Per-operation credit deduction ledger"
+    },
+    "/memory_records/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryRecord" },
+      "description": "Per-user isolated persistent personal memory records"
+    },
+    "/memory_settings/{userId}": {
+      "schema": { "$ref": "#/entities/MemorySettings" },
+      "description": "Per-user persistent memory privacy and retention settings"
     }
   }
 }

@@ -13,8 +13,8 @@ import {
 import { quotaManager } from '../utils/server-quota-manager.ts';
 import { generateAutonomousResponse, getDigestiveSystemSvg, evaluateMathQuery } from '../utils/autonomous-ai-engine.ts';
 import { classifyUserIntent } from '../utils/intent-classifier.ts';
-import { detectPromptLanguage, PromptLanguage, SubtitleLanguage } from '../utils/language-detector.ts';
-import { verifyBearerFirebaseUser, VerifiedAuthUser } from '../lib/firebase-admin.ts';
+import { detectPromptLanguage, type PromptLanguage, type SubtitleLanguage } from '../utils/language-detector.ts';
+import { verifyBearerFirebaseUser, type VerifiedAuthUser } from '../lib/firebase-admin.ts';
 import {
   DEFAULT_PLAN_CATALOG,
   getPersistenceDiagnostics,
@@ -57,7 +57,51 @@ import {
   verifyPhonePeWebhookSignature,
   issueGatewayRefund,
 } from './payment-gateways.ts';
-import { BillingInterval, PaymentGatewayId, PlanTier, VoiceProviderId } from '../types/index.ts';
+import type { BillingInterval, PaymentGatewayId, PlanTier, VoiceProviderId } from '../types/index.ts';
+import { createExecutionPlan } from './task-planner.ts';
+import {
+  cancelAgentRun,
+  createGeminiLlmCaller,
+  getAgentRun,
+  listAgentRuns,
+  pauseAgentRun,
+  resolveStepApproval,
+  resumeAgentRun,
+  startAgentRun,
+  subscribeToAgentRun,
+} from './agent-orchestrator.ts';
+import type { AgentToolId } from './agent-types.ts';
+import { checkConnectorHealth, listConnectors } from './external-connectors.ts';
+import { listToolAudits } from './permission-guard.ts';
+import {
+  clearUserMemories,
+  deleteMemoryRecord,
+  detectForbiddenSecret,
+  dismissPendingCandidate,
+  exportUserMemoryBackup,
+  extractDeterministicCandidates,
+  getPendingCandidateById,
+  getUserMemorySettings,
+  importUserMemoryBackup,
+  isPersonalRecallQuery,
+  listMemoryActivity,
+  listPendingConsentCandidates,
+  listUserMemoriesPaginated,
+  processConversationMemoryTurn,
+  recordMemoryActivity,
+  retrieveRelevantMemories,
+  saveOrResolveMemory,
+  saveUserMemorySettings,
+  summarizeUserMemories,
+  updateMemoryRecord,
+} from './memory-engine.ts';
+import type { MemoryCategory, MemoryType } from './memory-types.ts';
+import {
+  executeRegisteredTool,
+  getToolDescriptor,
+  listToolDescriptors,
+  ToolApprovalRequiredError,
+} from './tool-registry.ts';
 
 export const app = express();
 app.set('trust proxy', 1);
@@ -97,7 +141,7 @@ app.use((req, res, next) => {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Kyron-Session-Id');
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
   }
@@ -1655,6 +1699,22 @@ app.post('/api/chat', async (req, res) => {
       (res as any).flushHeaders();
     }
 
+    // Optional Persistent Personal Memory caller resolution (never leaks across users)
+    let memoryCallerUid: string | null = null;
+    if (req.headers.authorization) {
+      const verified = await verifyBearerFirebaseUser(req.headers.authorization).catch(() => null);
+      if (verified?.uid) memoryCallerUid = verified.uid;
+    }
+    if (!memoryCallerUid) {
+      const rawSess = req.headers['x-kyron-session-id'];
+      const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
+      if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
+        memoryCallerUid = `session:${sess}`;
+      }
+    }
+    const skipMemory = req.body?.skipMemory === true;
+    const chatSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.slice(0, 80) : undefined;
+
     // In-memory cache check for identical questions (context-aware to prevent multi-turn collisions)
     const lastUserMsg = messages.slice().reverse().find((m: any) => m.role === 'user');
     const userPromptRaw = (lastUserMsg?.content || '').trim();
@@ -1668,8 +1728,31 @@ app.post('/api/chat', async (req, res) => {
     const resolvedCaptionLang: SubtitleLanguage =
       explicitCaptionOverride || promptLangDetection.targetSubtitleLanguage;
 
+    const memoryRecallRequested = isPersonalRecallQuery(userPromptRaw);
+    const hasMemoryFactsInPrompt = extractDeterministicCandidates(userPromptRaw).length > 0;
+
+    // Retrieve relevant persistent memories when enabled
+    const memoryLookup =
+      memoryCallerUid && !skipMemory
+        ? await retrieveRelevantMemories({
+            userId: memoryCallerUid,
+            query: userPromptRaw,
+            mode: isVoice ? 'voice' : mode,
+            isVoice: Boolean(isVoice),
+            sessionId: chatSessionId,
+            limit: 6,
+          }).catch(() => ({ items: [], promptBlock: '', totalConsidered: 0, memoryEnabled: false }))
+        : { items: [], promptBlock: '', totalConsidered: 0, memoryEnabled: false };
+
     // Sub-5ms Fast-Path for simple conversational intents, creator queries, and simple arithmetic
-    if (!hasAttachments && userPromptRaw && mode !== 'deep-reasoning' && mode !== 'research') {
+    if (
+      !hasAttachments &&
+      userPromptRaw &&
+      mode !== 'deep-reasoning' &&
+      mode !== 'research' &&
+      !memoryRecallRequested &&
+      !hasMemoryFactsInPrompt
+    ) {
       const fastMath = evaluateMathQuery(userPromptRaw);
       const isSimpleDirect =
         intentResult.isSimpleConversational ||
@@ -1710,8 +1793,9 @@ app.post('/api/chat', async (req, res) => {
     const contextPrefix = messages.length > 2
       ? messages.slice(-4, -1).map((m: any) => (m.content || '').slice(0, 30)).join('|')
       : '';
-    const cacheKey = lastUserMsg && !hasAttachments
-      ? `${isVoice ? 'voice' : mode}:${contextPrefix}:${userPromptRaw}`
+    const memoryCacheTag = memoryLookup.items.length > 0 ? `mem${memoryLookup.items.length}` : 'nomem';
+    const cacheKey = lastUserMsg && !hasAttachments && !memoryRecallRequested && !hasMemoryFactsInPrompt
+      ? `${isVoice ? 'voice' : mode}:${memoryCallerUid || 'anon'}:${memoryCacheTag}:${contextPrefix}:${userPromptRaw}`
       : '';
     if (cacheKey) {
       const cached = quotaManager.getCachedResponse(cacheKey);
@@ -1751,8 +1835,11 @@ app.post('/api/chat', async (req, res) => {
       }
     });
 
-    // Build system instructions based on mode
+    // Build system instructions based on mode + recalled personal memory context
     let effectiveSystemPrompt = customSystemPrompt || DEFAULT_MASTER_SYSTEM_PROMPT;
+    if (memoryLookup.promptBlock) {
+      effectiveSystemPrompt = `${memoryLookup.promptBlock}\n\n${effectiveSystemPrompt}`;
+    }
 
     // Strict relevance: Only reference Hard Work or Smart Work when explicitly requested by the user
     const lastUserPrompt = (lastUserMsg?.content || '').toLowerCase();
@@ -2192,6 +2279,51 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
         );
       } catch (capErr) {
         console.warn('Voice caption generation failed:', capErr);
+      }
+    }
+
+    // Extract & store durable memories (respecting secret filters & sensitive consent rules)
+    if (memoryCallerUid && !skipMemory && userPromptRaw && isClientConnected) {
+      try {
+        const memTurnResult = await processConversationMemoryTurn({
+          userId: memoryCallerUid,
+          userMessage: userPromptRaw,
+          assistantMessage: accumulatedFullText,
+          mode: isVoice ? 'voice' : mode,
+          isVoice: Boolean(isVoice),
+          sessionId: chatSessionId,
+          recentTurns: messages.slice(-6).map((m: any) => ({
+            role: String(m.role || 'user'),
+            content: String(m.content || ''),
+          })),
+          aiClient: ai,
+        });
+
+        const totalApplied =
+          memTurnResult.savedMemories.length +
+          memTurnResult.mergedMemories.length +
+          memTurnResult.resolvedConflicts.length;
+
+        if (
+          totalApplied > 0 ||
+          memTurnResult.pendingConsent.length > 0 ||
+          memTurnResult.blockedSecrets.length > 0 ||
+          memoryLookup.items.length > 0
+        ) {
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'memory_event',
+              recalledCount: memoryLookup.items.length,
+              savedCount: memTurnResult.savedMemories.length,
+              mergedCount: memTurnResult.mergedMemories.length,
+              conflictsResolved: memTurnResult.resolvedConflicts.length,
+              pendingConsent: memTurnResult.pendingConsent,
+              blockedSecrets: memTurnResult.blockedSecrets,
+            })}\n\n`
+          );
+        }
+      } catch (memErr) {
+        console.warn('Chat memory extraction warning:', memErr);
       }
     }
 
@@ -3639,6 +3771,578 @@ app.post('/api/tts/stream', async (req, res) => {
     sendEvent({ type: 'error', error: err.message || 'Voice stream failed' });
     res.end();
   }
+});
+
+// ============================================================================
+// KYRON AI 3.0 – AUTONOMOUS AGENT ORCHESTRATOR & DYNAMIC PLANNER API
+// ============================================================================
+
+async function resolveAgentCaller(
+  req: express.Request,
+  res: express.Response
+): Promise<{ uid: string; isAuthenticatedUser: boolean } | null> {
+  if (req.headers.authorization) {
+    const verified = await verifyBearerFirebaseUser(req.headers.authorization);
+    if (!verified) {
+      res.status(401).json({
+        error: 'Invalid or expired authentication token. Please sign in again.',
+        code: 'AUTH_REQUIRED',
+      });
+      return null;
+    }
+    return { uid: verified.uid, isAuthenticatedUser: true };
+  }
+
+  const rawSessionHeader = req.headers['x-kyron-session-id'];
+  const sessionId = typeof rawSessionHeader === 'string' ? rawSessionHeader.trim() : '';
+  if (/^[a-zA-Z0-9_-]{12,64}$/.test(sessionId)) {
+    return { uid: `session:${sessionId}`, isAuthenticatedUser: false };
+  }
+
+  res.status(401).json({
+    error: 'Authentication required. Please sign in or initialize a valid KYRON workspace session.',
+    code: 'AUTH_REQUIRED',
+  });
+  return null;
+}
+
+app.post('/api/agent/plan', apiChatLimiter, async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const { objective, conversationContext = [], preferredModel } = req.body || {};
+    if (!objective || typeof objective !== 'string' || !objective.trim()) {
+      return res.status(400).json({ error: 'Objective is required.', code: 'INVALID_REQUEST' });
+    }
+
+    const plan = await createExecutionPlan({
+      objective: objective.trim(),
+      conversationContext: Array.isArray(conversationContext) ? conversationContext : [],
+      llmCaller: createGeminiLlmCaller(ai, typeof preferredModel === 'string' ? preferredModel : undefined),
+    });
+
+    res.json({ success: true, plan });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to generate agent execution plan' });
+  }
+});
+
+app.post('/api/agent/runs', apiChatLimiter, async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const {
+      objective,
+      conversationContext = [],
+      preferredModel,
+      maxIterations,
+      runTimeoutMs,
+    } = req.body || {};
+
+    if (!objective || typeof objective !== 'string' || !objective.trim()) {
+      return res.status(400).json({ error: 'Objective is required to start an agent run.', code: 'INVALID_REQUEST' });
+    }
+
+    const run = await startAgentRun({
+      userId: caller.uid,
+      isAuthenticatedUser: caller.isAuthenticatedUser,
+      objective: objective.trim(),
+      conversationContext: Array.isArray(conversationContext) ? conversationContext : [],
+      preferredModel: typeof preferredModel === 'string' ? preferredModel : undefined,
+      maxIterations: typeof maxIterations === 'number' ? maxIterations : undefined,
+      runTimeoutMs: typeof runTimeoutMs === 'number' ? runTimeoutMs : undefined,
+      aiClient: ai,
+      autoExecute: true,
+    });
+
+    res.status(201).json({ success: true, run });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to start autonomous agent run' });
+  }
+});
+
+app.get('/api/agent/runs', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const runs = await listAgentRuns(caller.uid, 25);
+    res.json({ success: true, runs });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to list agent runs' });
+  }
+});
+
+app.get('/api/agent/runs/:runId', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  const run = await getAgentRun(req.params.runId, caller.uid);
+  if (!run) {
+    return res.status(404).json({ error: 'Agent run not found or access denied.', code: 'NOT_FOUND' });
+  }
+  res.json({ success: true, run });
+});
+
+app.get('/api/agent/runs/:runId/stream', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  const run = await getAgentRun(req.params.runId, caller.uid);
+  if (!run) {
+    return res.status(404).json({ error: 'Agent run not found or access denied.', code: 'NOT_FOUND' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const unsubscribe = subscribeToAgentRun(req.params.runId, caller.uid, (event) => {
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+    if (typeof (res as any).flush === 'function') {
+      (res as any).flush();
+    }
+    if (event.type === 'done') {
+      res.end();
+    }
+  });
+
+  if (!unsubscribe) {
+    res.write(`data: ${JSON.stringify({ type: 'snapshot', runId: run.runId, timestamp: Date.now(), data: run })}\n\n`);
+    res.end();
+    return;
+  }
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
+app.post('/api/agent/runs/:runId/pause', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const run = await pauseAgentRun(req.params.runId, caller.uid);
+    res.json({ success: true, run });
+  } catch (err: any) {
+    res.status(404).json({ error: err.message || 'Unable to pause agent run' });
+  }
+});
+
+app.post('/api/agent/runs/:runId/resume', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const run = await resumeAgentRun(req.params.runId, caller.uid);
+    res.json({ success: true, run });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Unable to resume agent run' });
+  }
+});
+
+app.post('/api/agent/runs/:runId/cancel', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const run = await cancelAgentRun(req.params.runId, caller.uid);
+    res.json({ success: true, run });
+  } catch (err: any) {
+    res.status(404).json({ error: err.message || 'Unable to cancel agent run' });
+  }
+});
+
+app.post('/api/agent/runs/:runId/approve', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const { approvalId, approved } = req.body || {};
+    if (!approvalId || typeof approvalId !== 'string' || typeof approved !== 'boolean') {
+      return res.status(400).json({
+        error: 'approvalId (string) and approved (boolean) are required.',
+        code: 'INVALID_REQUEST',
+      });
+    }
+    const run = await resolveStepApproval({
+      runId: req.params.runId,
+      userId: caller.uid,
+      approvalId,
+      approved,
+    });
+    res.json({ success: true, run });
+  } catch (err: any) {
+    const msg = err.message || 'Failed to resolve step approval';
+    res.status(/Authentication required/i.test(msg) ? 401 : 400).json({ error: msg });
+  }
+});
+
+// Phase 3: Modular Tool Registry, External Connectors & Audit Endpoints
+app.get('/api/agent/tools', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  res.json({ success: true, tools: listToolDescriptors() });
+});
+
+app.post('/api/agent/tools/:toolId/execute', apiChatLimiter, async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  const toolId = String(req.params.toolId || '') as AgentToolId;
+  const descriptor = getToolDescriptor(toolId);
+  if (!descriptor) {
+    return res.status(404).json({
+      error: `Tool "${toolId}" is not registered.`,
+      code: 'TOOL_NOT_FOUND',
+    });
+  }
+
+  try {
+    const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const input = rawBody.input && typeof rawBody.input === 'object' ? rawBody.input : rawBody;
+    const approvedByUser = rawBody.approvedByUser === true;
+
+    const result = await executeRegisteredTool({
+      toolId,
+      input: input as Record<string, unknown>,
+      context: {
+        userId: caller.uid,
+        isAuthenticatedUser: caller.isAuthenticatedUser,
+        approvedByUser,
+        stepTitle: descriptor.name,
+        stepDescription: descriptor.description,
+        preferredModel: typeof rawBody.preferredModel === 'string' ? rawBody.preferredModel : undefined,
+        aiClient: ai,
+      },
+      maxRetries: 1,
+    });
+
+    res.json({ success: true, result });
+  } catch (err: any) {
+    if (err instanceof ToolApprovalRequiredError) {
+      const needsAuthFirst = !caller.isAuthenticatedUser && err.toolId !== 'external_action';
+      return res.status(needsAuthFirst ? 401 : 403).json({
+        error: err.message,
+        code: needsAuthFirst ? 'AUTH_REQUIRED' : 'APPROVAL_REQUIRED',
+        toolId: err.toolId,
+        actionPreview: err.actionPreview,
+      });
+    }
+    const msg = err?.message || 'Tool execution failed.';
+    res.status(400).json({ error: msg, code: 'TOOL_EXECUTION_ERROR' });
+  }
+});
+
+app.get('/api/agent/connectors', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  res.json({ success: true, connectors: listConnectors() });
+});
+
+app.post('/api/agent/connectors/:connectorId/health', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const connector = await checkConnectorHealth(String(req.params.connectorId || ''));
+    res.json({ success: true, connector });
+  } catch (err: any) {
+    res.status(404).json({ error: err?.message || 'Connector not found.' });
+  }
+});
+
+app.get('/api/agent/audits', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  res.json({ success: true, audits: listToolAudits(caller.uid, 50) });
+});
+
+// ============================================================================
+// KYRON AI 3.0 – PHASE 4: PERSISTENT PERSONAL MEMORY API
+// ============================================================================
+
+app.get('/api/memory', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const category = typeof req.query.category === 'string' ? (req.query.category as MemoryCategory | 'all') : 'all';
+    const memoryType = typeof req.query.memoryType === 'string' ? (req.query.memoryType as MemoryType | 'all') : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const pinnedOnly = req.query.pinnedOnly === 'true';
+    const page = Number(req.query.page) || 1;
+    const limit = Number(req.query.limit) || 15;
+
+    const [paginated, settings, activity] = await Promise.all([
+      listUserMemoriesPaginated({
+        userId: caller.uid,
+        category,
+        memoryType,
+        search,
+        pinnedOnly,
+        page,
+        limit,
+      }),
+      getUserMemorySettings(caller.uid),
+      listMemoryActivity(caller.uid, 20),
+    ]);
+
+    res.json({
+      success: true,
+      ...paginated,
+      settings,
+      activity,
+      pendingConsent: listPendingConsentCandidates(caller.uid),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load memories.' });
+  }
+});
+
+app.post('/api/memory', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    let content = typeof body.content === 'string' ? body.content.trim() : '';
+    let category = body.category as MemoryCategory | undefined;
+    let memoryType = body.memoryType as MemoryType | undefined;
+    let importance = typeof body.importance === 'number' ? body.importance : undefined;
+    const candidateId = typeof body.candidateId === 'string' ? body.candidateId : undefined;
+
+    if (candidateId && !content) {
+      const pending = getPendingCandidateById(caller.uid, candidateId);
+      if (!pending) {
+        return res.status(404).json({ error: 'Pending memory confirmation not found or expired.' });
+      }
+      content = pending.content;
+      category = category || pending.category;
+      memoryType = memoryType || pending.memoryType;
+      importance = importance ?? pending.importance;
+    }
+
+    if (!content) {
+      return res.status(400).json({ error: 'Memory content is required.', code: 'INVALID_REQUEST' });
+    }
+
+    const outcome = await saveOrResolveMemory({
+      userId: caller.uid,
+      content,
+      category,
+      memoryType,
+      importance,
+      pinned: Boolean(body.pinned),
+      sourceMode: typeof body.sourceMode === 'string' ? body.sourceMode : 'manual',
+      expiresAtMs: typeof body.expiresAtMs === 'number' ? body.expiresAtMs : null,
+      confirmSensitive: Boolean(body.confirmSensitive),
+      candidateId,
+    });
+
+    if (outcome.status === 'blocked_secret') {
+      return res.status(422).json({
+        success: false,
+        status: outcome.status,
+        code: 'SECRET_CREDENTIAL_BLOCKED',
+        error: outcome.error,
+        reason: outcome.reason,
+      });
+    }
+
+    if (outcome.status === 'disabled') {
+      return res.status(403).json({
+        success: false,
+        status: outcome.status,
+        code: 'MEMORY_DISABLED',
+        error: outcome.reason,
+      });
+    }
+
+    if (outcome.status === 'requires_consent') {
+      return res.status(202).json({
+        success: false,
+        requiresConsent: true,
+        status: outcome.status,
+        pendingCandidate: outcome.pendingCandidate,
+        reason: outcome.reason,
+      });
+    }
+
+    res.status(outcome.status === 'saved' ? 201 : 200).json({
+      success: true,
+      status: outcome.status,
+      record: outcome.record,
+      replacedMemoryId: outcome.replacedMemoryId,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to save memory.' });
+  }
+});
+
+app.put('/api/memory/:memoryId', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (typeof body.content === 'string') {
+      const secretCheck = detectForbiddenSecret(body.content);
+      if (secretCheck.blocked) {
+        await recordMemoryActivity(
+          caller.uid,
+          'blocked_secret',
+          `Blocked secret update (${secretCheck.label}).`,
+          req.params.memoryId
+        );
+        return res.status(422).json({
+          success: false,
+          code: 'SECRET_CREDENTIAL_BLOCKED',
+          error: secretCheck.reason,
+        });
+      }
+    }
+
+    const updated = await updateMemoryRecord(caller.uid, req.params.memoryId, {
+      content: typeof body.content === 'string' ? body.content : undefined,
+      category: body.category,
+      memoryType: body.memoryType,
+      importance: typeof body.importance === 'number' ? body.importance : undefined,
+      pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
+      expiresAtMs: body.expiresAtMs === null ? null : typeof body.expiresAtMs === 'number' ? body.expiresAtMs : undefined,
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Memory record not found or access denied.', code: 'NOT_FOUND' });
+    }
+
+    await recordMemoryActivity(
+      caller.uid,
+      'updated',
+      `Updated memory: "${updated.content.slice(0, 70)}"`,
+      updated.memoryId
+    );
+    res.json({ success: true, record: updated });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to update memory.' });
+  }
+});
+
+app.delete('/api/memory/:memoryId', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  const deleted = await deleteMemoryRecord(caller.uid, req.params.memoryId);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Memory record not found or access denied.', code: 'NOT_FOUND' });
+  }
+  await recordMemoryActivity(caller.uid, 'deleted', 'Deleted memory record.', req.params.memoryId);
+  res.json({ success: true, deletedId: req.params.memoryId });
+});
+
+app.delete('/api/memory', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+
+  const deletedCount = await clearUserMemories(caller.uid);
+  await recordMemoryActivity(caller.uid, 'cleared', `Cleared ${deletedCount} stored memories.`);
+  res.json({ success: true, deletedCount });
+});
+
+app.get('/api/memory/settings', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const settings = await getUserMemorySettings(caller.uid);
+  res.json({ success: true, settings });
+});
+
+app.put('/api/memory/settings', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const settings = await saveUserMemorySettings(caller.uid, body);
+  res.json({ success: true, settings });
+});
+
+app.get('/api/memory/summary', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const summary = await summarizeUserMemories(caller.uid, ai);
+  res.json({ success: true, ...summary });
+});
+
+app.get('/api/memory/export', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const backup = await exportUserMemoryBackup(caller.uid);
+  res.json({ success: true, backup });
+});
+
+app.post('/api/memory/import', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  try {
+    const payload = req.body?.backup || req.body;
+    const summary = await importUserMemoryBackup(caller.uid, payload);
+    res.json({ success: true, ...summary });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to import memory backup.' });
+  }
+});
+
+app.post('/api/memory/search', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const query = typeof req.body?.query === 'string' ? req.body.query : '';
+  const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'standard';
+  const limit = Number(req.body?.limit) || 6;
+  const result = await retrieveRelevantMemories({
+    userId: caller.uid,
+    query,
+    mode,
+    limit,
+  });
+  res.json({ success: true, ...result });
+});
+
+app.post('/api/memory/extract', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  if (!text.trim()) {
+    return res.status(400).json({ error: 'text is required.' });
+  }
+  const result = await processConversationMemoryTurn({
+    userId: caller.uid,
+    userMessage: text,
+    assistantMessage: typeof req.body?.assistantReply === 'string' ? req.body.assistantReply : '',
+    mode: typeof req.body?.mode === 'string' ? req.body.mode : 'chat',
+    sessionId: typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined,
+    aiClient: ai,
+  });
+  res.json({ success: true, ...result });
+});
+
+app.post('/api/memory/pending/:candidateId/dismiss', async (req, res) => {
+  const caller = await resolveAgentCaller(req, res);
+  if (!caller) return;
+  const dismissed = dismissPendingCandidate(caller.uid, req.params.candidateId);
+  res.json({ success: true, dismissed });
 });
 
 // Return explicit JSON 404 for any unmatched /api/* route instead of HTML fallback

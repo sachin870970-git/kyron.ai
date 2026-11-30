@@ -24,6 +24,7 @@ import {
   FileText,
   GraduationCap,
   ChevronDown,
+  Bot,
 } from 'lucide-react';
 import {
   ChatSession,
@@ -32,6 +33,7 @@ import {
   AIMode,
   LatencyMetrics,
   ContextCompassState,
+  AgentRunState,
 } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { formatTimestamp, estimateReadingTime } from '../utils/ai-helpers';
@@ -40,6 +42,7 @@ import { LiveStreamMetrics } from './PerformanceMonitor';
 import { KyronLogo, KyronLoader } from './KyronLogo';
 import { ContextCompass } from './ContextCompass';
 import { AnswerTransparency } from './AnswerTransparency';
+import { AgentExecutionPanel } from './AgentExecutionPanel';
 import {
   exportSessionAsMarkdown,
   exportSessionAsTxt,
@@ -77,6 +80,14 @@ interface ChatAreaProps {
   onToggleConversationMode?: (mode: 'chat' | 'voice') => void;
   onUpdateCompass: (next: ContextCompassState) => void;
   onClearCompass: () => void;
+  activeAgentRun?: AgentRunState | null;
+  isAgentActionBusy?: boolean;
+  onPauseAgent?: (runId: string) => void;
+  onResumeAgent?: (runId: string) => void;
+  onCancelAgent?: (runId: string) => void;
+  onResolveAgentApproval?: (runId: string, approvalId: string, approved: boolean) => void;
+  onDismissAgentPanel?: () => void;
+  getAgentHeaders?: () => Promise<Record<string, string>>;
 }
 
 interface ChatMessageItemProps {
@@ -160,8 +171,8 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
 
     return (
       <div
-        className={`max-w-4xl mx-auto flex gap-2.5 sm:gap-4 ${
-          isUser ? 'justify-end' : 'justify-start'
+        className={`max-w-4xl mx-auto w-full flex gap-3 sm:gap-4 ${
+          isUser ? 'justify-end' : 'justify-start items-start'
         }`}
       >
         {!isUser && (
@@ -171,25 +182,18 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         )}
 
         <div
-          className={`flex flex-col max-w-[90%] sm:max-w-[82%] ${
-            isUser ? 'items-end' : 'items-start'
+          className={`flex flex-col ${
+            isUser ? 'items-end max-w-[85%] sm:max-w-[75%]' : 'items-start flex-1 min-w-0'
           }`}
         >
-          {/* Message Bubble Container */}
-          <div
-            className={`rounded-2xl px-4 py-3.5 shadow-sm transition-colors ${
-              isUser
-                ? 'bg-violet-600 text-white rounded-tr-xs'
-                : 'bg-white dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 rounded-tl-xs w-full'
-            }`}
-          >
+          <div className={isUser ? 'w-full text-right text-slate-900 dark:text-slate-100' : 'w-full text-slate-800 dark:text-slate-100'}>
             {/* User Attached Files Preview */}
             {message.attachments && message.attachments.length > 0 && (
-              <div className="flex flex-wrap gap-2 mb-3">
+              <div className={`flex flex-wrap gap-2 mb-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
                 {message.attachments.map((att) => (
                   <div
                     key={att.id}
-                    className="rounded-xl overflow-hidden border border-white/20 dark:border-slate-700 bg-black/15"
+                    className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-900"
                   >
                     {att.mimeType.startsWith('image/') && att.data ? (
                       <img
@@ -198,7 +202,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                         className="max-h-48 max-w-xs object-cover rounded-lg"
                       />
                     ) : (
-                      <div className="p-2 text-xs flex items-center gap-1.5 text-white/95">
+                      <div className="p-2 text-xs flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
                         <FileCode className="w-4 h-4 shrink-0" />
                         <span className="truncate max-w-[200px]">{att.name}</span>
                       </div>
@@ -300,12 +304,12 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             {/* Message Content or User Inline Edit */}
             {isUser ? (
               isEditing ? (
-                <div className="space-y-2 min-w-[240px] sm:min-w-[360px]">
+                <div className="space-y-2 min-w-[240px] sm:min-w-[360px] text-left">
                   <textarea
                     value={editDraft}
                     onChange={(e) => setEditDraft(e.target.value)}
                     rows={3}
-                    className="w-full bg-violet-700/80 border border-violet-300/40 rounded-xl p-2.5 text-sm text-white placeholder-violet-200 outline-none focus:ring-2 focus:ring-cyan-300 resize-y"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl p-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-500/20 resize-y"
                   />
                   <div className="flex items-center justify-end gap-2">
                     <button
@@ -314,7 +318,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                         setIsEditing(false);
                         setEditDraft(message.content);
                       }}
-                      className="px-2.5 py-1 rounded-lg text-xs bg-violet-800/70 hover:bg-violet-800 text-violet-100 cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -322,14 +326,16 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                       type="button"
                       onClick={saveEdit}
                       disabled={!editDraft.trim() || isLoading}
-                      className="px-3 py-1 rounded-lg text-xs font-semibold bg-white text-violet-700 hover:bg-cyan-50 disabled:opacity-50 cursor-pointer"
+                      className="px-3 py-1 rounded-lg text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50 cursor-pointer"
                     >
                       Save &amp; Re-run
                     </button>
                   </div>
                 </div>
               ) : (
-                <div className="whitespace-pre-wrap text-sm leading-relaxed">{message.content}</div>
+                <div className="whitespace-pre-wrap text-[15px] leading-relaxed text-slate-900 dark:text-slate-100">
+                  {message.content}
+                </div>
               )
             ) : !message.content && message.isStreaming ? (
               <div className="py-1">
@@ -347,7 +353,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
 
             {/* Voice Mode Captions */}
             {message.caption && (
-              <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-start sm:items-center gap-2 bg-slate-50 dark:bg-slate-950/60 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800/80 text-xs">
+              <div className="mt-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-col sm:flex-row items-start sm:items-center gap-2 text-xs">
                 <div className="flex items-center gap-1.5 shrink-0 px-2 py-0.5 rounded-md bg-violet-500/12 text-violet-700 dark:text-cyan-300 border border-violet-500/30 text-[10px] font-mono font-semibold">
                   <span>CC • {subtitleLabel}</span>
                 </div>
@@ -430,7 +436,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
 
           {/* User Edit Trigger */}
           {isUser && !isEditing && !isLoading && (
-            <div className="flex items-center gap-2 mt-1 px-1 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 dark:text-slate-400">
               <span>{formatTimestamp(message.timestamp)}</span>
               <button
                 type="button"
@@ -577,12 +583,6 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             </div>
           )}
         </div>
-
-        {isUser && (
-          <div className="w-8 h-8 rounded-xl bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-300 shrink-0 text-xs font-semibold mt-0.5">
-            U
-          </div>
-        )}
       </div>
     );
   }
@@ -608,6 +608,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onToggleConversationMode,
   onUpdateCompass,
   onClearCompass,
+  activeAgentRun,
+  isAgentActionBusy,
+  onPauseAgent,
+  onResumeAgent,
+  onCancelAgent,
+  onResolveAgentApproval,
+  onDismissAgentPanel,
+  getAgentHeaders,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -816,6 +824,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         />
       )}
 
+      {/* KYRON 3.0 AUTONOMOUS AGENT MONITOR */}
+      {activeAgentRun && onPauseAgent && onResumeAgent && onCancelAgent && onResolveAgentApproval && (
+        <AgentExecutionPanel
+          run={activeAgentRun}
+          isBusy={isAgentActionBusy}
+          onPause={onPauseAgent}
+          onResume={onResumeAgent}
+          onCancel={onCancelAgent}
+          onResolveApproval={onResolveAgentApproval}
+          onDismiss={onDismissAgentPanel}
+          getAgentHeaders={getAgentHeaders}
+        />
+      )}
+
       {/* Messages Scroll Area */}
       <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-3 sm:px-4 py-6 space-y-6">
         {sessionMessages.length === 0 ? (
@@ -893,6 +915,36 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   </p>
                 </button>
               ))}
+
+              <button
+                type="button"
+                onClick={() =>
+                  onSendMessage(
+                    'Analyze the trade-offs of microservices vs modular monolith for a growing SaaS backend, plan a migration checklist, and summarize key recommendations.',
+                    [],
+                    'agent'
+                  )
+                }
+                className="sm:col-span-2 group p-3.5 rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/20 hover:border-indigo-400 dark:hover:border-indigo-400/60 transition-all text-left flex items-center justify-between gap-3 shadow-sm cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 mb-1">
+                    <div className="p-1.5 rounded-lg bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                      <Bot className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Autonomous Agent Mode
+                    </span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                      KYRON 3.0
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-1">
+                    Decompose multi-step goals, execute tools safely with pause/resume/approval controls, and verify completion.
+                  </p>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-indigo-500 shrink-0 transition-colors" />
+              </button>
             </div>
           </div>
         ) : (
@@ -922,9 +974,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         )}
 
         {isLoading && !sessionMessages.some((m) => m.role === 'model' && m.isStreaming) && (
-          <div className="max-w-4xl mx-auto flex gap-3 sm:gap-4 items-start">
-            <KyronLogo size={30} variant="icon" animated={false} />
-            <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <div className="max-w-4xl mx-auto w-full flex gap-3 sm:gap-4 items-start">
+            <div className="shrink-0 mt-0.5">
+              <KyronLogo size={30} variant="icon" animated={false} />
+            </div>
+            <div className="py-1.5">
               <KyronLoader label="Synthesizing response..." />
             </div>
           </div>

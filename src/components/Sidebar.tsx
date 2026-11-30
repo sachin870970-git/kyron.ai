@@ -27,6 +27,8 @@ import {
   Layers,
   Activity,
   Sparkles,
+  Bot,
+  Brain,
 } from 'lucide-react';
 import { KyronLogo } from './KyronLogo';
 import { AIMode, ChatSession, WorkspaceTab } from '../types';
@@ -91,6 +93,12 @@ const AI_STUDIO_TOOLS: {
     icon: <Calculator className="w-4 h-4 text-emerald-500" />,
   },
   {
+    id: 'memory-center',
+    label: 'Memory Center',
+    description: 'Persistent Context & Preferences',
+    icon: <Brain className="w-4 h-4 text-indigo-500" />,
+  },
+  {
     id: 'privacy-center',
     label: 'Privacy Vault',
     description: 'Local-First Session Controls',
@@ -104,6 +112,7 @@ const COGNITIVE_MODES: { id: AIMode; label: string; icon: React.ReactNode }[] = 
   { id: 'deep-reasoning', label: 'Reasoning', icon: <Cpu className="w-3.5 h-3.5 text-violet-500" /> },
   { id: 'research', label: 'Research', icon: <Globe className="w-3.5 h-3.5 text-emerald-500" /> },
   { id: 'code', label: 'Coding', icon: <Code className="w-3.5 h-3.5 text-amber-500" /> },
+  { id: 'agent', label: 'Agent', icon: <Bot className="w-3.5 h-3.5 text-indigo-500" /> },
   { id: 'creative', label: 'Creative', icon: <Palette className="w-3.5 h-3.5 text-fuchsia-500" /> },
   { id: 'study', label: 'Study', icon: <BookOpen className="w-3.5 h-3.5 text-sky-500" /> },
 ];
@@ -324,6 +333,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             title="Video Studio"
           >
             <Film className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleToolClick('memory-center')}
+            className={`p-2.5 rounded-xl transition-colors cursor-pointer ${
+              activeWorkspaceTab === 'memory-center'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+            title="Personal Memory Center"
+          >
+            <Brain className="w-4 h-4" />
           </button>
         </div>
 

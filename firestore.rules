@@ -183,6 +183,74 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMemoryRecord(data, memoryId) {
+      return data.keys().hasAll([
+          'memoryId', 'userId', 'memoryType', 'category', 'content',
+          'normalizedKey', 'keywords', 'importance', 'pinned',
+          'sourceMode', 'reinforcementCount', 'createdAt', 'updatedAt', 'lastAccessedAt'
+        ])
+        && data.keys().hasOnly([
+          'memoryId', 'userId', 'memoryType', 'category', 'content',
+          'normalizedKey', 'keywords', 'importance', 'pinned',
+          'sourceMode', 'reinforcementCount', 'expiresAtMs',
+          'createdAt', 'updatedAt', 'lastAccessedAt'
+        ])
+        && data.memoryId is string
+        && data.memoryId == memoryId
+        && isValidId(data.memoryId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.memoryType is string
+        && data.memoryType in ['long_term', 'short_term', 'preference', 'personal_context', 'project_task', 'decision']
+        && data.category is string
+        && data.category in ['profile', 'preferences', 'projects', 'decisions', 'skills_stack', 'schedule_goals', 'conversation_summary']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 2000
+        && data.normalizedKey is string
+        && data.normalizedKey.size() >= 1
+        && data.normalizedKey.size() <= 160
+        && data.keywords is list
+        && data.keywords.size() <= 10
+        && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 64))
+        && data.importance is number
+        && data.importance >= 1
+        && data.importance <= 10
+        && data.pinned is bool
+        && data.sourceMode is string
+        && data.sourceMode.size() >= 1
+        && data.sourceMode.size() <= 40
+        && data.reinforcementCount is number
+        && data.reinforcementCount >= 1
+        && (!('expiresAtMs' in data) || (data.expiresAtMs is number && data.expiresAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.lastAccessedAt is timestamp;
+    }
+
+    function isValidMemorySettings(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'memoryEnabled', 'autoExtract', 'askBeforeSensitive',
+          'allowVoiceMemory', 'allowAgentMemory', 'defaultRetentionDays', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'memoryEnabled', 'autoExtract', 'askBeforeSensitive',
+          'allowVoiceMemory', 'allowAgentMemory', 'defaultRetentionDays', 'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.memoryEnabled is bool
+        && data.autoExtract is bool
+        && data.askBeforeSensitive is bool
+        && data.allowVoiceMemory is bool
+        && data.allowAgentMemory is bool
+        && data.defaultRetentionDays is number
+        && data.defaultRetentionDays >= 0
+        && data.defaultRetentionDays <= 3650
+        && data.updatedAt is timestamp;
+    }
+
     // Boot connectivity check doc (contains zero sensitive data)
     match /test/{docId} {
       allow get: if docId == 'connection';
@@ -348,6 +416,70 @@ service cloud.firestore {
       allow get: if isValidId(logId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
       allow write: if false; // Server-authoritative only
+    }
+
+    // 13. Persistent Personal Memory Records (Strict owner isolation)
+    match /memory_records/{memoryId} {
+      allow get: if isValidId(memoryId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+
+      allow create: if isValidId(memoryId)
+        && isVerifiedUser()
+        && isValidMemoryRecord(incoming(), memoryId)
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastAccessedAt == request.time;
+
+      allow update: if isValidId(memoryId)
+        && isVerifiedUser()
+        && isValidMemoryRecord(incoming(), memoryId)
+        && (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid
+            && incoming().memoryId == existing().memoryId
+            && incoming().userId == existing().userId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memoryType', 'category', 'content', 'normalizedKey', 'keywords',
+              'importance', 'pinned', 'reinforcementCount', 'expiresAtMs',
+              'updatedAt', 'lastAccessedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(memoryId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    // 14. Persistent Personal Memory Settings (Strict owner isolation)
+    match /memory_settings/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidMemorySettings(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidMemorySettings(incoming(), userId)
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().userId == existing().userId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memoryEnabled', 'autoExtract', 'askBeforeSensitive',
+              'allowVoiceMemory', 'allowAgentMemory', 'defaultRetentionDays', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
   }
 }

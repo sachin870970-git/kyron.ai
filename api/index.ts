@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import app from '../src/server/app.ts';
+import app from './_app.mjs';
 
 export const config = {
   maxDuration: 60,

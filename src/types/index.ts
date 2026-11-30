@@ -4,6 +4,7 @@ export type AIMode =
   | 'deep-reasoning'
   | 'research'
   | 'code'
+  | 'agent'
   | 'image'
   | 'video'
   | 'video-editor'
@@ -12,6 +13,42 @@ export type AIMode =
   | 'business'
   | 'data'
   | 'creative';
+
+export type {
+  AgentRunStatus,
+  AgentStepStatus,
+  AgentPhase,
+  TaskComplexity,
+  TaskPriority,
+  ToolSafetyLevel,
+  AgentToolId,
+  AgentTaskStep,
+  AgentExecutionPlan,
+  AgentExecutionLogEntry,
+  AgentPendingApproval,
+  AgentVerificationResult,
+  AgentFinalReport,
+  AgentRunState,
+  AgentStreamEvent,
+  AgentActionPreview,
+  ToolDescriptorSummary,
+  ExternalConnectorSummary,
+  ToolAuditLogEntry,
+} from '../server/agent-types.ts';
+
+export type {
+  MemoryType,
+  MemoryCategory,
+  MemoryRecord,
+  MemorySettings,
+  PendingMemoryCandidate,
+  MemoryRetrievalItem,
+  MemoryRetrievalResult,
+  MemoryActivityAction,
+  MemoryActivityEntry,
+  MemoryStats,
+  MemoryBackupPayload,
+} from '../server/memory-types.ts';
 
 export type WorkspaceTab =
   | 'chat'
@@ -22,6 +59,7 @@ export type WorkspaceTab =
   | 'scientific-engine'
   | 'ai-agents'
   | 'my-projects'
+  | 'memory-center'
   | 'privacy-center';
 
 export interface Attachment {

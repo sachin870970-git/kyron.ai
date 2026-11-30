@@ -7,7 +7,7 @@
     "api/index.ts": {
       "maxDuration": 60,
       "memory": 1024,
-      "includeFiles": "firebase-applet-config.json"
+      "includeFiles": "{api/_app.mjs,firebase-applet-config.json}"
     }
   },
   "rewrites": [

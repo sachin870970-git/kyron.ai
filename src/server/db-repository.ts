@@ -5,7 +5,7 @@ import {
   isFirestoreMarkedUnavailable,
   markFirestoreAvailability,
 } from '../lib/firebase-admin.ts';
-import {
+import type {
   BillingInterval,
   CreditWallet,
   PaymentGatewayId,
