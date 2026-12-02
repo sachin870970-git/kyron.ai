@@ -19,6 +19,7 @@ export type MicButtonState =
   | 'idle'
   | 'requesting_permission'
   | 'listening'
+  | 'paused'
   | 'processing'
   | 'thinking'
   | 'speaking'
@@ -34,6 +35,7 @@ interface AdvancedMicButtonProps {
   selectedLang?: string;
   onSelectLang?: (lang: string) => void;
   onStopSpeaking?: () => void;
+  compactMobile?: boolean;
 }
 
 const SUPPORTED_LANGUAGES = [
@@ -54,6 +56,7 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
   selectedLang = 'en-US',
   onSelectLang,
   onStopSpeaking,
+  compactMobile = false,
 }) => {
   const [showErrorPopover, setShowErrorPopover] = useState(false);
   const [showLangDropdown, setShowLangDropdown] = useState(false);
@@ -110,23 +113,27 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
             : state === 'requesting_permission'
             ? 'Requesting microphone permission...'
             : state === 'listening'
-            ? 'Listening... Click to stop recording'
+            ? 'Listening... Tap to stop recording'
+            : state === 'paused'
+            ? 'Microphone paused — tap to resume'
             : state === 'processing'
             ? 'Transcribing your speech to text...'
             : state === 'thinking'
             ? 'AI is thinking and reasoning...'
             : state === 'speaking'
-            ? 'AI is speaking response... Click to mute'
-            : 'Microphone permission blocked. Click for help'
+            ? 'AI is speaking response... Tap to stop'
+            : 'Microphone permission blocked. Tap for help'
         }
         aria-label={`Microphone status: ${state}`}
-        className={`relative px-2.5 py-1.5 rounded-xl transition-all duration-200 flex items-center gap-1.5 font-medium text-xs cursor-pointer shadow-sm ${
+        className={`relative min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-[34px] px-2.5 py-1.5 rounded-xl transition-all duration-200 flex items-center justify-center gap-1.5 font-medium text-xs cursor-pointer shadow-sm ${
           state === 'idle'
             ? 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 hover:text-white border border-slate-700/60'
             : state === 'requesting_permission'
             ? 'bg-amber-500/20 border border-amber-500/50 text-amber-300 ring-2 ring-amber-500/30 animate-pulse'
             : state === 'listening'
             ? 'bg-gradient-to-r from-rose-500/25 via-pink-500/25 to-purple-500/25 border border-rose-500/60 text-rose-300 ring-2 ring-rose-500/40 shadow-lg shadow-rose-500/20'
+            : state === 'paused'
+            ? 'bg-amber-500/20 border border-amber-500/50 text-amber-300'
             : state === 'processing'
             ? 'bg-violet-500/20 border border-violet-500/50 text-violet-300 ring-2 ring-violet-500/30'
             : state === 'thinking'
@@ -178,6 +185,14 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
           </>
         )}
 
+        {/* State 4b: Paused */}
+        {state === 'paused' && (
+          <>
+            <Mic className="w-3.5 h-3.5 text-amber-300" />
+            <span className="text-amber-300 font-semibold hidden sm:inline">Paused</span>
+          </>
+        )}
+
         {/* State 5: AI Thinking */}
         {state === 'thinking' && (
           <>
@@ -191,7 +206,7 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
           <>
             <Volume2 className="w-3.5 h-3.5 text-pink-400 animate-bounce" />
             <span className="text-pink-300 font-semibold hidden sm:inline">Speaking</span>
-            <span className="text-[10px] text-pink-400 font-mono">(Tap to stop)</span>
+            <span className="text-[10px] text-pink-400 font-mono hidden sm:inline">(Tap to stop)</span>
           </>
         )}
 
@@ -199,13 +214,13 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
         {state === 'error' && (
           <>
             <AlertCircle className="w-3.5 h-3.5 text-rose-400 animate-bounce" />
-            <span className="text-rose-300 font-bold">Mic Blocked</span>
+            <span className="text-rose-300 font-bold hidden sm:inline">Mic Blocked</span>
           </>
         )}
       </button>
 
       {/* Language Quick-Selector Chip */}
-      {onSelectLang && (
+      {onSelectLang && !compactMobile && (
         <div className="relative">
           <button
             type="button"
@@ -246,7 +261,7 @@ export const AdvancedMicButton: React.FC<AdvancedMicButtonProps> = ({
       )}
 
       {/* Two-Way Voice Conversation Hub Trigger */}
-      {onOpenVoiceHub && (
+      {onOpenVoiceHub && !compactMobile && (
         <button
           type="button"
           onClick={onOpenVoiceHub}

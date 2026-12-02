@@ -14,7 +14,12 @@ import { quotaManager, sanitizeErrorForMonitoring } from '../utils/server-quota-
 import { generateAutonomousResponse, getDigestiveSystemSvg, evaluateMathQuery } from '../utils/autonomous-ai-engine.ts';
 import { classifyUserIntent } from '../utils/intent-classifier.ts';
 import { detectPromptLanguage, type PromptLanguage, type SubtitleLanguage } from '../utils/language-detector.ts';
-import { verifyBearerFirebaseUser, type VerifiedAuthUser } from '../lib/firebase-admin.ts';
+import {
+  AUTH_SESSION_COOKIE_NAME,
+  verifyRequestAuthUser,
+  type VerifiedAuthUser,
+} from '../lib/firebase-admin.ts';
+import { getEmailProviderStatus, requestEmailOtp, verifyEmailOtp } from './otp-auth.ts';
 import {
   DEFAULT_PLAN_CATALOG,
   getPersistenceDiagnostics,
@@ -424,6 +429,7 @@ app.post('/api/transcribe-audio', async (req, res) => {
       return res.status(400).json({ error: 'No audio data provided' });
     }
     const base64Data = audioData.includes('base64,') ? audioData.split('base64,')[1] : audioData;
+    const normalizedMimeType = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase() || 'audio/webm';
 
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
@@ -450,7 +456,7 @@ app.post('/api/transcribe-audio', async (req, res) => {
                 parts: [
                   {
                     inlineData: {
-                      mimeType,
+                      mimeType: normalizedMimeType,
                       data: base64Data,
                     },
                   },
@@ -616,14 +622,157 @@ app.post('/api/voice-subtitle', async (req, res) => {
 });
 
 // ============================================================================
+// REAL SERVER-SIDE EMAIL OTP AUTHENTICATION & SESSION ENDPOINTS
+// ============================================================================
+
+function getClientIpAddress(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function isSecureRequest(req: express.Request): boolean {
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || '';
+  return proto.toLowerCase().includes('https') || req.secure === true;
+}
+
+app.get('/api/auth/otp/status', (_req, res) => {
+  const status = getEmailProviderStatus();
+  res.json({
+    success: true,
+    configured: status.configured,
+    provider: status.provider,
+    missingEnvVars: status.missingEnvVars,
+  });
+});
+
+app.post('/api/auth/otp/send', async (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    const result = await requestEmailOtp({
+      email,
+      ip: getClientIpAddress(req),
+    });
+
+    if (!result.ok) {
+      const errResult = (result as { ok: false; error: import('./otp-auth.ts').OtpServiceError }).error;
+      return res.status(errResult.status).json({
+        success: false,
+        code: errResult.code,
+        error: errResult.message,
+        retryAfterSeconds: errResult.retryAfterSeconds,
+        missingEnvVars: errResult.missingEnvVars,
+      });
+    }
+
+    return res.json({
+      success: true,
+      email: result.email,
+      expiresInSeconds: result.expiresInSeconds,
+      resendCooldownSeconds: result.resendCooldownSeconds,
+      provider: result.provider,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: 'OTP_SEND_ERROR',
+      error: err?.message || 'Unable to process verification request.',
+    });
+  }
+});
+
+app.post('/api/auth/otp/verify', async (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+
+    const result = await verifyEmailOtp({ email, code, name });
+    if (!result.ok) {
+      const errResult = (result as { ok: false; error: import('./otp-auth.ts').OtpServiceError }).error;
+      return res.status(errResult.status).json({
+        success: false,
+        code: errResult.code,
+        error: errResult.message,
+        retryAfterSeconds: errResult.retryAfterSeconds,
+        attemptsRemaining: errResult.attemptsRemaining,
+      });
+    }
+
+    const secureAttr = isSecureRequest(req) ? '; Secure' : '';
+    res.setHeader(
+      'Set-Cookie',
+      `${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secureAttr}`
+    );
+
+    return res.json({
+      success: true,
+      sessionToken: result.sessionToken,
+      user: {
+        uid: result.payload.sub,
+        email: result.payload.email,
+        name: result.payload.name,
+        emailVerified: true,
+        isAdmin: false,
+        authMethod: 'email_otp',
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: 'OTP_VERIFY_ERROR',
+      error: err?.message || 'Unable to verify verification code.',
+    });
+  }
+});
+
+app.get('/api/auth/session', async (req, res) => {
+  try {
+    const authUser = await verifyRequestAuthUser(req.headers);
+    if (!authUser) {
+      return res.json({
+        success: true,
+        authenticated: false,
+        user: null,
+      });
+    }
+    return res.json({
+      success: true,
+      authenticated: true,
+      user: {
+        uid: authUser.uid,
+        email: authUser.email,
+        name: authUser.name,
+        emailVerified: authUser.emailVerified,
+        isAdmin: Boolean(authUser.isAdmin),
+        authMethod: authUser.authMethod,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to inspect auth session' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const secureAttr = isSecureRequest(req) ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `${AUTH_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`
+  );
+  return res.json({ success: true });
+});
+
+// ============================================================================
 // GENUINE MULTI-GATEWAY PAYMENT, CREDITS & VERIFIED SUBSCRIPTION ENGINE
 // ============================================================================
 
 async function requireAuthUser(req: express.Request, res: express.Response): Promise<VerifiedAuthUser | null> {
-  const user = await verifyBearerFirebaseUser(req.headers.authorization);
+  const user = await verifyRequestAuthUser(req.headers);
   if (!user) {
     res.status(401).json({
-      error: 'Authentication required. Please sign in with your verified Google account to perform billing actions.',
+      error: 'Authentication required. Please sign in with your verified account to perform billing actions.',
       code: 'AUTH_REQUIRED',
     });
     return null;
@@ -632,17 +781,17 @@ async function requireAuthUser(req: express.Request, res: express.Response): Pro
 }
 
 async function requireAdminUser(req: express.Request, res: express.Response): Promise<VerifiedAuthUser | null> {
-  const user = await verifyBearerFirebaseUser(req.headers.authorization);
+  const user = await verifyRequestAuthUser(req.headers);
   if (!user) {
     res.status(401).json({
-      error: 'Administrator authentication required. Please sign in with Google.',
+      error: 'Administrator authentication required. Please sign in with your verified owner account.',
       code: 'AUTH_REQUIRED',
     });
     return null;
   }
   if (!user.isAdmin) {
     res.status(403).json({
-      error: 'Access denied. Administrator privileges required.',
+      error: 'Access denied. Owner administrator privileges required.',
       code: 'ADMIN_FORBIDDEN',
     });
     return null;
@@ -706,7 +855,7 @@ app.get('/api/subscription/status', async (req, res) => {
     const [plansList, gateways] = await Promise.all([getPlanCatalog(), Promise.resolve(getPaymentGatewaysStatus())]);
     const plansMap = Object.fromEntries(plansList.map((p) => [p.id, p]));
 
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     if (!authUser) {
       const now = Date.now();
@@ -714,6 +863,8 @@ app.get('/api/subscription/status', async (req, res) => {
       return res.json({
         success: true,
         authenticated: false,
+        isAdmin: false,
+        user: null,
         subscription: {
           userId: 'guest',
           plan: 'free',
@@ -748,6 +899,15 @@ app.get('/api/subscription/status', async (req, res) => {
     res.json({
       success: true,
       authenticated: true,
+      isAdmin: Boolean(authUser.isAdmin),
+      user: {
+        uid: authUser.uid,
+        email: authUser.email,
+        name: authUser.name,
+        emailVerified: authUser.emailVerified,
+        isAdmin: Boolean(authUser.isAdmin),
+        authMethod: authUser.authMethod,
+      },
       subscription: {
         ...subscription,
         renewalDate: new Date(subscription.expiryDateMs).toISOString().split('T')[0],
@@ -764,7 +924,7 @@ app.get('/api/subscription/status', async (req, res) => {
 
 app.get('/api/usage/daily', async (req, res) => {
   try {
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     let planId: PlanTier = 'free';
     if (authUser) {
@@ -788,7 +948,7 @@ app.get('/api/usage/daily', async (req, res) => {
 });
 
 app.get('/api/credits', async (req, res) => {
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   if (!authUser) {
     return res.json({
       success: true,
@@ -1792,10 +1952,8 @@ app.post('/api/chat', async (req, res) => {
     // Optional Persistent Personal Memory caller resolution & server-authoritative usage tracking
     let memoryCallerUid: string | null = null;
     let verifiedAuthUser: VerifiedAuthUser | null = null;
-    if (req.headers.authorization) {
-      verifiedAuthUser = await verifyBearerFirebaseUser(req.headers.authorization).catch(() => null);
-      if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
-    }
+    verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+    if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
     if (!memoryCallerUid) {
       const rawSess = req.headers['x-kyron-session-id'];
       const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
@@ -3540,7 +3698,7 @@ app.get('/api/voice/models', async (_req, res) => {
 
 app.get('/api/voice/preferences', async (req, res) => {
   try {
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const { preferences, isStored } = await getUserVoicePreferencesWithMeta(authUser?.uid || 'guest');
     res.json({ success: true, authenticated: Boolean(authUser), isStored, preferences });
   } catch (err: any) {
@@ -3687,7 +3845,7 @@ app.post('/api/voice/preview', async (req, res) => {
 // Multi-provider unary Text-to-Speech API with speech text normalization, failover & credit deduction
 app.post('/api/tts', async (req, res) => {
   const startedAt = Date.now();
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   const uid = authUser?.uid || 'guest';
 
   try {
@@ -3854,7 +4012,7 @@ app.post('/api/tts', async (req, res) => {
 // Low-latency SSE Streaming TTS Endpoint (Streams cached or live 24kHz PCM chunks from Gemini OR secondary configured providers)
 app.post('/api/tts/stream', async (req, res) => {
   const startedAt = Date.now();
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   const uid = authUser?.uid || 'guest';
 
   const {
@@ -4160,16 +4318,16 @@ async function resolveAgentCaller(
   req: express.Request,
   res: express.Response
 ): Promise<{ uid: string; isAuthenticatedUser: boolean } | null> {
-  if (req.headers.authorization) {
-    const verified = await verifyBearerFirebaseUser(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({
-        error: 'Invalid or expired authentication token. Please sign in again.',
-        code: 'AUTH_REQUIRED',
-      });
-      return null;
-    }
+  const verified = await verifyRequestAuthUser(req.headers).catch(() => null);
+  if (verified) {
     return { uid: verified.uid, isAuthenticatedUser: true };
+  }
+  if (req.headers.authorization) {
+    res.status(401).json({
+      error: 'Invalid or expired authentication token. Please sign in again.',
+      code: 'AUTH_REQUIRED',
+    });
+    return null;
   }
 
   const rawSessionHeader = req.headers['x-kyron-session-id'];

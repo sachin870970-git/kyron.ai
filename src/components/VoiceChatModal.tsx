@@ -38,6 +38,7 @@ import {
   VoiceProviderStatus,
 } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
+import { isMobileBrowser } from '../utils/microphone-manager';
 import { useNeuralVoice, KYRON_VOICE_PROFILES } from '../hooks/useNeuralVoice';
 import { KyronLogo } from './KyronLogo';
 import {
@@ -416,12 +417,19 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   }, [isSpeaking, isLoadingAudio, currentStatus]);
 
   const {
+    status: speechStatus,
+    captureMode,
     isListening,
     startListening,
     stopListening,
+    pauseListening,
+    resumeListening,
+    restartListening,
     error: recognitionError,
     errorDetails,
+    audioLevel: speechAudioLevel,
     requestPermission,
+    resetError: resetRecognitionError,
   } = useSpeechRecognition({
     lang: selectedLang,
     silenceTimeoutMs,
@@ -450,75 +458,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     setRate(speechSpeed);
   }, [speechSpeed, setRate]);
 
-  const [hasMicStream, setHasMicStream] = useState<boolean>(false);
-
-  const initAudioAnalyser = useCallback(async () => {
-    try {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      micStreamRef.current = stream;
-      setHasMicStream(true);
-      setMicError(null);
-
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      const ctx = new AudioCtx();
-      if (ctx.state === 'suspended') {
-        await ctx.resume().catch(() => {});
-      }
-      analyserCtxRef.current = ctx;
-
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 128;
-      analyser.smoothingTimeConstant = 0.72;
-      analyserRef.current = analyser;
-
-      const source = ctx.createMediaStreamSource(stream);
-      source.connect(analyser);
-    } catch (err: any) {
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        setMicError(
-          'Microphone permission required for voice input. Click "Grant Access" below or enable mic access in your browser.'
-        );
-      } else {
-        setMicError(`Microphone initialization issue: ${err.message || 'Check device audio settings'}`);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    if (navigator.permissions && navigator.permissions.query) {
-      navigator.permissions
-        .query({ name: 'microphone' as any })
-        .then((result) => {
-          if (result.state === 'granted') {
-            void initAudioAnalyser();
-          }
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      if (micStreamRef.current) {
-        micStreamRef.current.getTracks().forEach((t) => t.stop());
-        micStreamRef.current = null;
-      }
-      if (analyserCtxRef.current) {
-        analyserCtxRef.current.close().catch(() => {});
-        analyserCtxRef.current = null;
-      }
-    };
-  }, [isOpen, initAudioAnalyser]);
-
-  // Dual-Mirror Harmonic Spectrum Visualizer
+  // Dual-Mirror Harmonic Spectrum Visualizer (uses hook audioLevel so no competing getUserMedia stream locks Android Chrome mic)
   useEffect(() => {
     if (!isOpen) return;
     const canvas = canvasRef.current;
@@ -534,18 +474,12 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       const height = canvas.height;
       ctx.clearRect(0, 0, width, height);
 
-      let freqBins: Uint8Array | null = null;
       let energy = 0.16;
-
-      if (analyserRef.current && isListening && !isMuted) {
-        const buffer = new Uint8Array(analyserRef.current.frequencyBinCount);
-        analyserRef.current.getByteFrequencyData(buffer);
-        freqBins = buffer;
-        const sum = buffer.reduce((a, b) => a + b, 0);
-        energy = Math.max(0.22, (sum / buffer.length / 255) * 2.4);
+      if (isListening && !isMuted) {
+        energy = Math.max(0.24, 0.28 + speechAudioLevel * 1.9);
       } else if (isSpeaking || currentStatus === 'speaking') {
         energy = 0.82 + Math.sin(phase * 3.5) * 0.35;
-      } else if (isAiStreaming || currentStatus === 'processing') {
+      } else if (isAiStreaming || currentStatus === 'processing' || speechStatus === 'processing') {
         energy = 0.55 + Math.cos(phase * 4) * 0.2;
       }
 
@@ -558,14 +492,8 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         const distFromCenter = Math.abs(i - (bars - 1) / 2) / (bars / 2);
         const bellCurve = Math.exp(-distFromCenter * distFromCenter * 2.2);
 
-        let binBoost = 1;
-        if (freqBins) {
-          const binIdx = Math.min(freqBins.length - 1, Math.floor(distFromCenter * 24));
-          binBoost = 0.5 + (freqBins[binIdx] / 255) * 1.4;
-        }
-
         const wave = Math.sin(phase * 2.8 + i * 0.32) * 14 * energy * bellCurve;
-        const barHeight = Math.max(4, Math.min(height - 6, 38 * energy * bellCurve * binBoost + wave));
+        const barHeight = Math.max(4, Math.min(height - 6, 38 * energy * bellCurve + wave));
         const y = (height - barHeight) / 2;
 
         const gradient = ctx.createLinearGradient(0, y, 0, y + barHeight);
@@ -577,7 +505,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           gradient.addColorStop(0, '#22D3EE');
           gradient.addColorStop(0.5, '#34D399');
           gradient.addColorStop(1, '#3B82F6');
-        } else if (currentStatus === 'processing') {
+        } else if (currentStatus === 'processing' || speechStatus === 'processing') {
           gradient.addColorStop(0, '#38BDF8');
           gradient.addColorStop(1, '#A855F7');
         } else {
@@ -598,7 +526,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     return () => {
       if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
     };
-  }, [isOpen, isListening, isSpeaking, isMuted, isAiStreaming, currentStatus]);
+  }, [isOpen, isListening, isSpeaking, isMuted, isAiStreaming, currentStatus, speechStatus, speechAudioLevel]);
 
   const stopAllAudioPlayback = useCallback(() => {
     isAudioPlayingRef.current = false;
@@ -617,13 +545,13 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      if (typeof navigator !== 'undefined' && (navigator as any).permissions?.query) {
+      if (!isMobileBrowser() && typeof navigator !== 'undefined' && (navigator as any).permissions?.query) {
         (navigator as any).permissions
           .query({ name: 'microphone' })
-          .then((res: any) => {
+          .then(async (res: any) => {
             if (res.state === 'granted') {
-              startListeningRef.current('');
-              setCurrentStatus('listening');
+              const started = await startListeningRef.current('');
+              setCurrentStatus(started ? 'listening' : 'idle');
             } else {
               setCurrentStatus('idle');
             }
@@ -638,7 +566,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         chatAbortRef.current = null;
       }
       stopAllAudioPlaybackRef.current();
-      stopListeningRef.current();
+      void stopListeningRef.current();
       setCurrentStatus('idle');
       setLiveTranscript('');
       setLiveCaptionText('');
@@ -1100,10 +1028,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           onSendMessage(query, [], currentMode);
         }
 
-        const onVoiceFinish = () => {
+        const onVoiceFinish = async () => {
           if (isOpen && !isMuted && handsFreeLoop) {
-            setCurrentStatus('listening');
-            startListening('');
+            const started = await startListening('');
+            setCurrentStatus(started ? 'listening' : 'idle');
           } else {
             setCurrentStatus('idle');
           }
@@ -1111,9 +1039,11 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
         if (isAutoSpeakEnabled && accumulated.trim()) {
           setCurrentStatus('speaking');
-          void playAudioSpeech(accumulated, effectiveLang, onVoiceFinish);
+          void playAudioSpeech(accumulated, effectiveLang, () => {
+            void onVoiceFinish();
+          });
         } else {
-          onVoiceFinish();
+          void onVoiceFinish();
         }
       } catch (err: any) {
         if (err?.name !== 'AbortError') {
@@ -1148,12 +1078,13 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     ]
   );
 
-  const handleInterrupt = useCallback(() => {
+  const handleInterrupt = useCallback(async () => {
+    unlockSpeech();
     stopAllAudioPlayback();
     setIsMuted(false);
-    setCurrentStatus('listening');
-    startListening('');
-  }, [stopAllAudioPlayback, startListening]);
+    const started = await startListening('');
+    setCurrentStatus(started ? 'listening' : 'idle');
+  }, [unlockSpeech, stopAllAudioPlayback, startListening]);
 
   const handleStopVoiceOutput = useCallback(() => {
     stopAllAudioPlayback();
@@ -1166,10 +1097,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       const targetText = textToReplay || lastAiResponse;
       if (targetText) {
         setCurrentStatus('speaking');
-        void playAudioSpeech(targetText, langHint || selectedLang, () => {
+        void playAudioSpeech(targetText, langHint || selectedLang, async () => {
           if (isOpen && !isMuted && handsFreeLoop) {
-            setCurrentStatus('listening');
-            startListening('');
+            const started = await startListening('');
+            setCurrentStatus(started ? 'listening' : 'idle');
           } else {
             setCurrentStatus('idle');
           }
@@ -1182,23 +1113,18 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   const toggleMic = useCallback(async () => {
     unlockSpeech();
     if (isListening) {
-      stopListening();
+      await stopListening();
       setIsMuted(true);
       setCurrentStatus('idle');
     } else {
       setIsMuted(false);
       setMicError(null);
+      resetRecognitionError();
       setLiveTranscript('');
-      const granted = await requestPermission();
-      if (!hasMicStream) {
-        await initAudioAnalyser();
-      }
-      if (granted) {
-        await startListening('');
-        setCurrentStatus('listening');
-      }
+      const started = await startListening('');
+      setCurrentStatus(started ? 'listening' : 'idle');
     }
-  }, [unlockSpeech, isListening, stopListening, requestPermission, hasMicStream, initAudioAnalyser, startListening]);
+  }, [unlockSpeech, isListening, stopListening, resetRecognitionError, startListening]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -2188,16 +2114,17 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             <button
               type="button"
               onClick={async () => {
+                unlockSpeech();
                 setMicError(null);
+                resetRecognitionError();
                 const granted = await requestPermission();
                 if (granted) {
-                  await initAudioAnalyser();
-                  await startListening(liveTranscript);
+                  const started = await startListening(liveTranscript);
                   setIsMuted(false);
-                  setCurrentStatus('listening');
+                  setCurrentStatus(started ? 'listening' : 'idle');
                 }
               }}
-              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-medium rounded-lg text-xs cursor-pointer whitespace-nowrap"
+              className="min-h-[40px] px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-medium rounded-lg text-xs cursor-pointer whitespace-nowrap"
             >
               Grant Access
             </button>
@@ -2414,18 +2341,73 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           </form>
         )}
 
-        <div className="flex flex-wrap items-center justify-center gap-2 bg-slate-900 border border-slate-800 px-3 py-2 rounded-2xl shadow-2xl">
+        <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 bg-slate-900 border border-slate-800 px-2.5 sm:px-3 py-2 rounded-2xl shadow-2xl w-full sm:w-auto">
           <button
             type="button"
             onClick={() => void toggleMic()}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+            className={`flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
               isListening && !isMuted
                 ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                : speechStatus === 'paused'
+                ? 'bg-amber-600 hover:bg-amber-500 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
             }`}
           >
             {isListening && !isMuted ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-            <span>{isListening && !isMuted ? 'Listening' : 'Start Mic'}</span>
+            <span>
+              {isListening && !isMuted
+                ? captureMode === 'recorder'
+                  ? 'Stop & Send'
+                  : 'Listening'
+                : speechStatus === 'processing'
+                ? 'Transcribing...'
+                : 'Start Mic'}
+            </span>
+          </button>
+
+          {isListening && !isMuted && captureMode === 'native' && (
+            <button
+              type="button"
+              onClick={() => pauseListening()}
+              className="flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-600/20 border border-amber-500/40 text-amber-200 hover:bg-amber-600/30 text-xs font-semibold cursor-pointer whitespace-nowrap"
+              title="Pause microphone listening"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Pause Mic</span>
+            </button>
+          )}
+
+          {speechStatus === 'paused' && (
+            <button
+              type="button"
+              onClick={async () => {
+                unlockSpeech();
+                const started = await resumeListening();
+                setCurrentStatus(started ? 'listening' : 'idle');
+              }}
+              className="flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              title="Resume microphone listening"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Resume Mic</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={async () => {
+              unlockSpeech();
+              setMicError(null);
+              resetRecognitionError();
+              setIsMuted(false);
+              const started = await restartListening('');
+              setCurrentStatus(started ? 'listening' : 'idle');
+            }}
+            className="flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer whitespace-nowrap"
+            title="Restart microphone capture"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Restart</span>
           </button>
 
           {/* Voice Output Mute / Unmute */}
@@ -2437,7 +2419,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               }
               toggleSpeechMute();
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+            className={`flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
               isSpeechMuted
                 ? 'bg-amber-600/25 border border-amber-500/40 text-amber-200'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-200'

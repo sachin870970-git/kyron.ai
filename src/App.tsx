@@ -54,16 +54,13 @@ import {
   Image as ImageIcon,
   Film,
   Scissors,
-  Crown,
   ShieldAlert,
   Settings,
-  Sparkles,
   Menu,
   Orbit,
   Calculator,
   Lock,
   ChevronDown,
-  Activity,
   Check,
   X,
   Brain,
@@ -302,13 +299,27 @@ export default function App() {
     activeSessions: authSessions,
     getAuthHeaders,
     loginWithGoogle: authGoogleLogin,
-    login: authLogin,
-    signup: authSignup,
+    sendEmailOtp: authSendEmailOtp,
+    verifyEmailOtp: authVerifyEmailOtp,
     guestLogin: authGuestLogin,
     logout: authLogout,
     updatePrivacySettings: authUpdatePrivacy,
     revokeOtherSessions: authRevokeSessions,
   } = useAuth();
+
+  // Strictly owner-only Admin UI gate (verified Firebase owner UID confirmed by server; Email OTP never grants Admin)
+  const isOwnerAdmin = Boolean(
+    authUser.isAuthenticated &&
+    isFirebaseSignedIn &&
+    authUser.authMethod === 'firebase' &&
+    authUser.role === 'admin'
+  );
+
+  useEffect(() => {
+    if (!isOwnerAdmin && isAdminOpen) {
+      setIsAdminOpen(false);
+    }
+  }, [isOwnerAdmin, isAdminOpen]);
 
   // Unified Studio Hub dropdown open/close state
   const [isStudioDropdownOpen, setIsStudioDropdownOpen] = useState(false);
@@ -354,13 +365,14 @@ export default function App() {
     return DEFAULT_ADMIN_CONFIG;
   });
 
-  // Toggleable Performance Monitor HUD state (default open for visibility)
+  // Toggleable Performance Monitor HUD state (closed by default on mobile/tablet < 1024px)
   const [isPerfMonitorOpen, setIsPerfMonitorOpen] = useState<boolean>(() => {
     try {
       const stored = localStorage.getItem(STORAGE_KEY_PERF_MONITOR);
-      return stored !== null ? JSON.parse(stored) : true;
+      if (stored !== null) return JSON.parse(stored);
+      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
     } catch {
-      return true;
+      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
     }
   });
 
@@ -512,7 +524,10 @@ export default function App() {
     (async () => {
       try {
         const headers = await getAuthHeaders();
-        const res = await fetch('/api/subscription/status', { headers });
+        const res = await fetch('/api/subscription/status', {
+          headers,
+          credentials: 'same-origin',
+        });
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (cancelled) return;
@@ -533,7 +548,7 @@ export default function App() {
                 }
               : {}),
           }));
-        } else if (!isFirebaseSignedIn) {
+        } else if (!isFirebaseSignedIn && authUser.authMethod !== 'email_otp') {
           setSubscription((prev) => ({
             ...prev,
             plan: 'free',
@@ -567,7 +582,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isFirebaseSignedIn, authUser.id, getAuthHeaders, loadSavedVoicePreference]);
+  }, [isFirebaseSignedIn, authUser.id, authUser.authMethod, getAuthHeaders, loadSavedVoicePreference]);
 
   // Handle redirect callback verification from Cashfree / PhonePe / Stripe
   useEffect(() => {
@@ -1914,13 +1929,13 @@ export default function App() {
     );
   }
 
-  // User Authentication Gate: Prioritize login or signup screen before user enters the web app
+  // User Authentication Gate: Email OTP, Google Sign-In, or Guest access
   if (!authUser.isAuthenticated) {
     return (
       <AuthGate
         onGoogleLogin={authGoogleLogin}
-        onLogin={authLogin}
-        onSignup={authSignup}
+        onSendEmailOtp={authSendEmailOtp}
+        onVerifyEmailOtp={authVerifyEmailOtp}
         onGuestAccess={authGuestLogin}
       />
     );
@@ -1975,7 +1990,7 @@ export default function App() {
         onSelectWorkspaceTab={(tab) => setWorkspaceTab(tab)}
         userPlan={subscription.plan}
         onOpenSubscription={() => setIsSubscriptionOpen(true)}
-        onOpenAdmin={() => setIsAdminOpen(true)}
+        onOpenAdmin={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
         dailyQuotaUsed={subscription.dailyMessagesUsed}
         dailyQuotaLimit={
           typeof subscription.dailyMessageLimit === 'number'
@@ -2002,7 +2017,7 @@ export default function App() {
                 type="button"
                 onClick={() => setIsSidebarOpen(true)}
                 aria-label="Open sidebar"
-                className="p-2 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0 cursor-pointer"
               >
                 <Menu className="w-4 h-4" />
               </button>
@@ -2018,11 +2033,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setIsStudioDropdownOpen((prev) => !prev)}
-                className="flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:border-violet-500/50 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-sm min-w-0 cursor-pointer"
+                className="min-h-[38px] flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:border-violet-500/50 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-sm min-w-0 cursor-pointer"
                 title="Integrated Studio Hub — Click to switch workspace"
               >
                 <CurrentStudioIcon className="w-3.5 h-3.5 text-violet-600 dark:text-cyan-400 shrink-0" />
-                <span className="font-medium truncate max-w-[110px] sm:max-w-none">{currentStudio.name}</span>
+                <span className="font-medium truncate max-w-[104px] sm:max-w-none">{currentStudio.name}</span>
                 <ChevronDown
                   className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
                     isStudioDropdownOpen ? 'rotate-180 text-violet-500' : ''
@@ -2036,7 +2051,7 @@ export default function App() {
                     className="fixed inset-0 z-40"
                     onClick={() => setIsStudioDropdownOpen(false)}
                   />
-                  <div className="absolute left-0 mt-2 w-80 rounded-2xl bg-white dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700/80 shadow-2xl backdrop-blur-xl p-2 z-50">
+                  <div className="absolute left-0 mt-2 w-[calc(100vw-1.5rem)] max-w-80 rounded-2xl bg-white dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700/80 shadow-2xl backdrop-blur-xl p-2 z-50">
                     <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase font-mono tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
                       <span>Unified Studio Suite</span>
                       <span className="text-violet-600 dark:text-cyan-400 font-bold">7 Engines</span>
@@ -2097,7 +2112,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsAuthModalOpen(true)}
-              className="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 text-xs text-slate-800 dark:text-slate-200 transition-all cursor-pointer"
+              className="min-h-[38px] flex items-center gap-2 pl-1.5 pr-2 sm:pr-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 text-xs text-slate-800 dark:text-slate-200 transition-all cursor-pointer"
               title="Account & Security"
             >
               <div className="w-6 h-6 rounded-lg bg-gradient-to-tr from-violet-600 to-cyan-500 flex items-center justify-center text-white text-[11px] font-bold">
@@ -2113,20 +2128,22 @@ export default function App() {
               </div>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setIsAdminOpen(true)}
-              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition-colors cursor-pointer"
-              title="System Admin & Quota Controls"
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
-              <span>Admin</span>
-            </button>
+            {isOwnerAdmin && (
+              <button
+                type="button"
+                onClick={() => setIsAdminOpen(true)}
+                className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition-colors cursor-pointer"
+                title="Owner Admin & Quota Controls"
+              >
+                <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
+                <span>Admin</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => setIsSettingsOpen(true)}
-              className="p-2 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors cursor-pointer"
               title="Preferences"
               aria-label="Open Settings"
             >
@@ -2270,6 +2287,9 @@ export default function App() {
                   );
                 }}
                 onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+                activeWorkspaceTab={workspaceTab}
+                onSelectWorkspaceTab={(tab) => setWorkspaceTab(tab)}
+                onOpenSubscription={() => setIsSubscriptionOpen(true)}
               />
             </main>
           )}
@@ -2327,70 +2347,6 @@ export default function App() {
             />
           )}
         </div>
-
-        {/* Mobile Ergonomic Bottom Navigation Bar */}
-        <nav className="md:hidden shrink-0 z-40 bg-white/95 dark:bg-slate-950/95 backdrop-blur-xl border-t border-slate-200 dark:border-slate-800/90 px-2 py-1 flex items-center justify-around shadow-lg">
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('chat')}
-            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'chat'
-                ? 'text-violet-600 dark:text-cyan-400 font-bold'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4" />
-            <span className="text-[10px]">Chat</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab(workspaceTab === 'image-studio' ? 'video-studio' : 'image-studio')}
-            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'image-studio' || workspaceTab === 'video-studio'
-                ? 'text-violet-600 dark:text-cyan-400 font-bold'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
-            <span className="text-[10px]">{workspaceTab === 'video-studio' ? 'Video' : 'Create'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('multiverse')}
-            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'multiverse'
-                ? 'text-violet-600 dark:text-cyan-400 font-bold'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            <Orbit className="w-4 h-4" />
-            <span className="text-[10px]">Multiverse</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWorkspaceTab('video-editor')}
-            className={`flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all cursor-pointer ${
-              workspaceTab === 'video-editor'
-                ? 'text-violet-600 dark:text-cyan-400 font-bold'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            <Scissors className="w-4 h-4" />
-            <span className="text-[10px]">Editor</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsSubscriptionOpen(true)}
-            className="flex flex-col items-center justify-center min-h-[44px] gap-0.5 py-1 px-3 rounded-xl transition-all text-amber-600 dark:text-amber-400 cursor-pointer"
-          >
-            <Crown className="w-4 h-4" />
-            <span className="text-[10px] font-semibold">Plans</span>
-          </button>
-        </nav>
       </div>
 
       {/* Artifact Studio Split Panel */}
@@ -2486,17 +2442,19 @@ export default function App() {
         userName={authUser.name}
       />
 
-      {/* Admin Dashboard Console Modal */}
-      <AdminDashboard
-        isOpen={isAdminOpen}
-        onClose={() => setIsAdminOpen(false)}
-        config={adminConfig}
-        onSaveConfig={(newConfig) => setAdminConfig(newConfig)}
-        getAuthHeaders={getAuthHeaders}
-        isFirebaseSignedIn={isFirebaseSignedIn}
-        isAdmin={authUser.role === 'admin'}
-        onOpenAuthModal={() => setIsAuthModalOpen(true)}
-      />
+      {/* Owner-Only Admin Dashboard Console Modal */}
+      {isOwnerAdmin && isAdminOpen && (
+        <AdminDashboard
+          isOpen={isAdminOpen}
+          onClose={() => setIsAdminOpen(false)}
+          config={adminConfig}
+          onSaveConfig={(newConfig) => setAdminConfig(newConfig)}
+          getAuthHeaders={getAuthHeaders}
+          isFirebaseSignedIn={isFirebaseSignedIn}
+          isAdmin={isOwnerAdmin}
+          onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        />
+      )}
 
       {/* User Authentication & Security Credentials Modal */}
       <AuthModal
@@ -2504,8 +2462,8 @@ export default function App() {
         onClose={() => setIsAuthModalOpen(false)}
         user={authUser}
         onGoogleLogin={authGoogleLogin}
-        onLogin={authLogin}
-        onSignup={authSignup}
+        onSendEmailOtp={authSendEmailOtp}
+        onVerifyEmailOtp={authVerifyEmailOtp}
         onLogout={authLogout}
         onUpdatePrivacySettings={authUpdatePrivacy}
         isFirebaseSignedIn={isFirebaseSignedIn}

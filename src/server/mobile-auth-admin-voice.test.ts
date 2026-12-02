@@ -1,0 +1,427 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Server } from 'node:http';
+import { app } from './app.ts';
+import {
+  checkIsOwnerAdmin,
+  getAuthorizedAdminUids,
+} from '../lib/firebase-admin.ts';
+import {
+  OTP_EMAIL_MAX_SENDS,
+  OTP_RESEND_COOLDOWN_MS,
+  OTP_TTL_MS,
+  requestEmailOtp,
+  verifyEmailOtp,
+  resetOtpStoresForTests,
+} from './otp-auth.ts';
+import { verifyOtpSessionToken } from './otp-session.ts';
+
+async function startTestServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server: Server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind ephemeral port for tests');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+function withEnvBackup(
+  overrides: Record<string, string | undefined>,
+  fn: () => Promise<void> | void
+): Promise<void> {
+  const backup: Record<string, string | undefined> = {};
+  for (const k of Object.keys(overrides)) {
+    backup[k] = process.env[k];
+    if (overrides[k] === undefined) {
+      delete process.env[k];
+    } else {
+      process.env[k] = overrides[k];
+    }
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const k of Object.keys(overrides)) {
+        if (backup[k] === undefined) delete process.env[k];
+        else process.env[k] = backup[k];
+      }
+    });
+}
+
+test('Owner-Only Admin RBAC: ADMIN_UIDS ignores otp_ UIDs and checkIsOwnerAdmin requires verified Firebase owner UID', async () => {
+  await withEnvBackup(
+    {
+      ADMIN_UIDS: 'owner_firebase_uid_123, otp_spoofed_uid_456 , secondary_owner_789',
+    },
+    async () => {
+      const uids = getAuthorizedAdminUids();
+      assert.equal(uids.has('owner_firebase_uid_123'), true);
+      assert.equal(uids.has('secondary_owner_789'), true);
+      assert.equal(uids.has('otp_spoofed_uid_456'), false);
+
+      // Matching verified Firebase owner -> true
+      assert.equal(
+        await checkIsOwnerAdmin({
+          uid: 'owner_firebase_uid_123',
+          emailVerified: true,
+          authMethod: 'firebase',
+        }),
+        true
+      );
+
+      // Unverified Firebase email -> false
+      assert.equal(
+        await checkIsOwnerAdmin({
+          uid: 'owner_firebase_uid_123',
+          emailVerified: false,
+          authMethod: 'firebase',
+        }),
+        false
+      );
+
+      // Email OTP session -> always false even if UID matches
+      assert.equal(
+        await checkIsOwnerAdmin({
+          uid: 'owner_firebase_uid_123',
+          emailVerified: true,
+          authMethod: 'email_otp',
+        }),
+        false
+      );
+
+      // Non-owner Firebase user -> false
+      assert.equal(
+        await checkIsOwnerAdmin({
+          uid: 'random_signed_in_user',
+          emailVerified: true,
+          authMethod: 'firebase',
+        }),
+        false
+      );
+    }
+  );
+});
+
+test('Email OTP Lifecycle: unconfigured mail provider returns 503, cooldown/lockout/expiry/single-use enforced', async () => {
+  resetOtpStoresForTests();
+
+  // 1) Missing email provider returns 503 EMAIL_PROVIDER_NOT_CONFIGURED
+  await withEnvBackup(
+    {
+      RESEND_API_KEY: undefined,
+      BREVO_API_KEY: undefined,
+      SMTP_HOST: undefined,
+      SMTP_USER: undefined,
+      SMTP_PASS: undefined,
+      EMAIL_FROM: undefined,
+    },
+    async () => {
+      const res = await requestEmailOtp({ email: 'user@example.com' });
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.error.status, 503);
+        assert.equal(res.error.code, 'EMAIL_PROVIDER_NOT_CONFIGURED');
+      }
+    }
+  );
+
+  // 2) Valid provider + cooldown + attempt lockout + expiry + single-use
+  await withEnvBackup(
+    {
+      RESEND_API_KEY: 're_test_key_12345',
+      EMAIL_FROM: 'noreply@kyron.ai',
+      AUTH_SESSION_SECRET: 'test-session-secret-for-unit-tests-only',
+    },
+    async () => {
+      resetOtpStoresForTests();
+      const capturedCodes: string[] = [];
+      const t0 = 1_700_000_000_000;
+
+      const send1 = await requestEmailOtp({
+        email: 'User@Example.COM',
+        ip: '127.0.0.1',
+        nowMs: t0,
+        customSender: async (msg) => {
+          const match = msg.text.match(/\b(\d{6})\b/);
+          if (match) capturedCodes.push(match[1]);
+        },
+      });
+      assert.equal(send1.ok, true);
+      assert.equal(capturedCodes.length, 1);
+      assert.equal('code' in send1, false);
+
+      // Immediate resend hits 60s cooldown (429 OTP_COOLDOWN)
+      const cooldownRes = await requestEmailOtp({
+        email: 'user@example.com',
+        ip: '127.0.0.1',
+        nowMs: t0 + 10_000,
+        customSender: async () => {},
+      });
+      assert.equal(cooldownRes.ok, false);
+      if (!cooldownRes.ok) {
+        assert.equal(cooldownRes.error.status, 429);
+        assert.equal(cooldownRes.error.code, 'OTP_COOLDOWN');
+      }
+
+      // 5 wrong attempts lock out the challenge
+      const wrongCode = capturedCodes[0] === '000000' ? '999999' : '000000';
+      for (let i = 1; i <= 4; i++) {
+        const bad = await verifyEmailOtp({
+          email: 'user@example.com',
+          code: wrongCode,
+          nowMs: t0 + 15_000,
+        });
+        assert.equal(bad.ok, false);
+        if (!bad.ok) {
+          assert.equal(bad.error.code, 'OTP_INVALID');
+          assert.equal(bad.error.attemptsRemaining, 5 - i);
+        }
+      }
+      const locked = await verifyEmailOtp({
+        email: 'user@example.com',
+        code: wrongCode,
+        nowMs: t0 + 16_000,
+      });
+      assert.equal(locked.ok, false);
+      if (!locked.ok) {
+        assert.equal(locked.error.status, 429);
+        assert.equal(locked.error.code, 'OTP_LOCKED');
+      }
+
+      // Expired challenge rejects after TTL
+      resetOtpStoresForTests();
+      const captured2: string[] = [];
+      await requestEmailOtp({
+        email: 'expire@example.com',
+        ip: '10.0.0.1',
+        nowMs: t0,
+        customSender: async (msg) => {
+          const match = msg.text.match(/\b(\d{6})\b/);
+          if (match) captured2.push(match[1]);
+        },
+      });
+      const expired = await verifyEmailOtp({
+        email: 'expire@example.com',
+        code: captured2[0],
+        nowMs: t0 + OTP_TTL_MS + 1000,
+      });
+      assert.equal(expired.ok, false);
+      if (!expired.ok) {
+        assert.equal(expired.error.status, 400);
+        assert.equal(expired.error.code, 'OTP_EXPIRED');
+      }
+
+      // Per-email sliding window rate limit after exceeding OTP_EMAIL_MAX_SENDS
+      resetOtpStoresForTests();
+      for (let i = 0; i < OTP_EMAIL_MAX_SENDS; i++) {
+        const okSend = await requestEmailOtp({
+          email: 'ratelimit@example.com',
+          ip: `10.0.1.${i}`,
+          nowMs: t0 + i * (OTP_RESEND_COOLDOWN_MS + 1000),
+          customSender: async () => {},
+        });
+        assert.equal(okSend.ok, true);
+      }
+      const rateLimited = await requestEmailOtp({
+        email: 'ratelimit@example.com',
+        ip: '10.0.1.99',
+        nowMs: t0 + OTP_EMAIL_MAX_SENDS * (OTP_RESEND_COOLDOWN_MS + 1000),
+        customSender: async () => {},
+      });
+      assert.equal(rateLimited.ok, false);
+      if (!rateLimited.ok) {
+        assert.equal(rateLimited.error.status, 429);
+        assert.equal(rateLimited.error.code, 'OTP_RATE_LIMITED');
+      }
+    }
+  );
+});
+
+test('HTTP Auth, OTP Cookie/Bearer Session, Subscription Status, and Owner-Only Admin Endpoints', async () => {
+  resetOtpStoresForTests();
+  const { baseUrl, close } = await startTestServer();
+
+  try {
+    await withEnvBackup(
+      {
+        RESEND_API_KEY: 're_test_key_http',
+        EMAIL_FROM: 'auth@kyron.ai',
+        AUTH_SESSION_SECRET: 'http-unit-test-secret-key-min-32-chars',
+        ADMIN_UIDS: 'firebase_owner_uid_only',
+      },
+      async () => {
+        // 1) Unauthenticated /api/admin/overview -> 401
+        const unauthAdmin = await fetch(`${baseUrl}/api/admin/overview`, {
+          headers: {
+            'x-admin-email': 'spoof@example.com',
+            'x-user-role': 'admin',
+          },
+        });
+        assert.equal(unauthAdmin.status, 401);
+
+        // 2) Invalid email on /api/auth/otp/send -> 400
+        const badEmailRes = await fetch(`${baseUrl}/api/auth/otp/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'not-an-email' }),
+        });
+        assert.equal(badEmailRes.status, 400);
+
+        // 3) Seed OTP challenge directly in server memory via requestEmailOtp customSender
+        let issuedCode = '';
+        const otpSend = await requestEmailOtp({
+          email: 'member@example.com',
+          customSender: async (msg) => {
+            const m = msg.text.match(/\b(\d{6})\b/);
+            if (m) issuedCode = m[1];
+          },
+        });
+        assert.equal(otpSend.ok, true);
+        assert.match(issuedCode, /^\d{6}$/);
+
+        // 4) Verify via HTTP /api/auth/otp/verify -> sets HttpOnly cookie & returns sessionToken
+        const verifyRes = await fetch(`${baseUrl}/api/auth/otp/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'member@example.com',
+            code: issuedCode,
+            name: 'Member User',
+          }),
+        });
+        assert.equal(verifyRes.status, 200);
+        const setCookieHeader = verifyRes.headers.get('set-cookie') || '';
+        assert.ok(setCookieHeader.includes('kyron_auth_session='));
+        assert.ok(setCookieHeader.toLowerCase().includes('httponly'));
+
+        const verifyBody = await verifyRes.json();
+        assert.equal(verifyBody.success, true);
+        assert.equal(verifyBody.user.authMethod, 'email_otp');
+        assert.equal(verifyBody.user.isAdmin, false);
+        assert.ok(verifyBody.sessionToken.startsWith('kyron_otp_v1.'));
+        assert.ok(verifyOtpSessionToken(verifyBody.sessionToken));
+
+        // 5) Replay of same OTP code fails (single-use)
+        const replayRes = await fetch(`${baseUrl}/api/auth/otp/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'member@example.com', code: issuedCode }),
+        });
+        assert.equal(replayRes.status, 400);
+
+        // 6) Cookie-authenticated GET /api/auth/session -> authenticated user, isAdmin: false
+        const cookiePair = setCookieHeader.split(';')[0];
+        const sessionByCookie = await fetch(`${baseUrl}/api/auth/session`, {
+          headers: { Cookie: cookiePair },
+        });
+        assert.equal(sessionByCookie.status, 200);
+        const sessionCookieJson = await sessionByCookie.json();
+        assert.equal(sessionCookieJson.authenticated, true);
+        assert.equal(sessionCookieJson.user.isAdmin, false);
+        assert.equal(sessionCookieJson.user.authMethod, 'email_otp');
+
+        // 7) Signed-in Email OTP user accessing /api/admin/overview -> 403 Forbidden
+        const adminAsOtp = await fetch(`${baseUrl}/api/admin/overview`, {
+          headers: {
+            Authorization: `Bearer ${verifyBody.sessionToken}`,
+            'x-user-role': 'admin',
+          },
+        });
+        assert.equal(adminAsOtp.status, 403);
+
+        // 8) /api/subscription/status recognizes OTP user and returns isAdmin: false
+        const subStatusRes = await fetch(`${baseUrl}/api/subscription/status`, {
+          headers: { Cookie: cookiePair },
+        });
+        assert.equal(subStatusRes.status, 200);
+        const subJson = await subStatusRes.json();
+        assert.equal(subJson.authenticated, true);
+        assert.equal(subJson.isAdmin, false);
+        assert.equal(subJson.user.authMethod, 'email_otp');
+
+        // 9) POST /api/auth/logout clears session cookie
+        const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, { method: 'POST' });
+        assert.equal(logoutRes.status, 200);
+        const clearedCookie = logoutRes.headers.get('set-cookie') || '';
+        assert.ok(clearedCookie.includes('kyron_auth_session=;'));
+      }
+    );
+  } finally {
+    await close();
+  }
+});
+
+test('Voice & Transcribe API: handles audio/webm;codecs=opus mime normalization without erroring on codec suffix', async () => {
+  const { baseUrl, close } = await startTestServer();
+  try {
+    const emptyRes = await fetch(`${baseUrl}/api/transcribe-audio`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mimeType: 'audio/webm;codecs=opus' }),
+    });
+    assert.equal(emptyRes.status, 400);
+
+    await withEnvBackup({ GEMINI_API_KEY: undefined }, async () => {
+      const noKeyRes = await fetch(`${baseUrl}/api/transcribe-audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioData: 'data:audio/webm;codecs=opus;base64,AAAA',
+          mimeType: 'audio/webm;codecs=opus',
+        }),
+      });
+      assert.equal(noKeyRes.status, 503);
+    });
+  } finally {
+    await close();
+  }
+});
+
+test('Security & UI Invariants: zero hardcoded personal emails and strict Owner-Only Admin UI gating', () => {
+  const root = process.cwd();
+  const filesToInspect = [
+    'firestore.rules',
+    'src/lib/firebase-admin.ts',
+    'src/server/app.ts',
+    'src/hooks/useAuth.ts',
+    'src/components/PrivacyCenter.tsx',
+    'src/components/AuthGate.tsx',
+    'src/components/AuthModal.tsx',
+    'src/App.tsx',
+  ];
+
+  const forbiddenEmail = ['kumarsachin870970', 'gmail.com'].join('@');
+  const forbiddenVar = ['AUTHORIZED', 'ADMIN', 'EMAILS'].join('_');
+
+  for (const rel of filesToInspect) {
+    const content = fs.readFileSync(path.join(root, rel), 'utf8');
+    assert.equal(
+      content.includes(forbiddenEmail),
+      false,
+      `Hardcoded personal email must not exist in ${rel}`
+    );
+    assert.equal(
+      content.includes(forbiddenVar),
+      false,
+      `Hardcoded admin email list must not exist in ${rel}`
+    );
+  }
+
+  const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  assert.ok(appTsx.includes('isOwnerAdmin'));
+  assert.ok(appTsx.includes('{isOwnerAdmin && isAdminOpen && ('));
+  assert.ok(!appTsx.includes('Mobile Ergonomic Bottom Navigation Bar'));
+
+  const voiceModal = fs.readFileSync(path.join(root, 'src/components/VoiceChatModal.tsx'), 'utf8');
+  assert.equal(voiceModal.includes('initAudioAnalyser'), false);
+});

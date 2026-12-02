@@ -205,6 +205,7 @@ export interface UserAccount {
   createdAt: number;
   lastLoginAt: number;
   sessionToken?: string;
+  authMethod?: 'firebase' | 'email_otp' | 'guest';
 }
 
 export interface AuthSession {

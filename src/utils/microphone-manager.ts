@@ -42,6 +42,18 @@ export interface DetailedMicError {
 /**
  * Detects current browser engine for tailored troubleshooting guidance.
  */
+export function isMobileBrowser(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua)) {
+    return true;
+  }
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+    return window.innerWidth < 1024;
+  }
+  return false;
+}
+
 export function getBrowserInfo(): string {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return 'Unknown';
   const ua = navigator.userAgent;
@@ -106,16 +118,17 @@ export function parseMicrophoneError(err: any): DetailedMicError {
   const errMsg = err?.message || String(err);
   const browser = getBrowserInfo();
 
-  if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+  if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'service-not-allowed') {
     return {
       type: 'PERMISSION_DENIED',
       message: 'Microphone access is blocked by browser permissions.',
-      solution:
-        browser === 'Google Chrome' || browser === 'Microsoft Edge'
-          ? 'Click the lock or tuning icon next to the URL in your address bar, ensure "Microphone" is set to "Allow", and click Reload.'
-          : browser === 'Apple Safari'
-          ? 'Open Safari Settings > Websites > Microphone, find this site, and select "Allow".'
-          : 'Please open Site Settings or click the microphone icon in your address bar to allow microphone access.',
+      solution: isMobileBrowser()
+        ? 'Tap the site settings / lock icon in your mobile browser address bar, allow Microphone access, and tap Retry.'
+        : browser === 'Google Chrome' || browser === 'Microsoft Edge'
+        ? 'Click the lock or tuning icon next to the URL in your address bar, ensure "Microphone" is set to "Allow", and click Reload.'
+        : browser === 'Apple Safari'
+        ? 'Open Safari Settings > Websites > Microphone, find this site, and select "Allow".'
+        : 'Please open Site Settings or click the microphone icon in your address bar to allow microphone access.',
       rawError: err,
     };
   }
@@ -123,19 +136,19 @@ export function parseMicrophoneError(err: any): DetailedMicError {
   if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
     return {
       type: 'NO_DEVICE',
-      message: 'No microphone hardware found on your computer.',
+      message: 'No microphone hardware found on your device.',
       solution:
-        'Please plug in a USB microphone, headset, or enable your internal computer microphone in your system Sound Settings.',
+        'Please connect a headset/microphone or enable your device microphone in system Sound Settings.',
       rawError: err,
     };
   }
 
-  if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+  if (errName === 'NotReadableError' || errName === 'TrackStartError' || errName === 'audio-capture') {
     return {
       type: 'DEVICE_BUSY',
-      message: 'The microphone is in use by another application or operating system process.',
+      message: 'The microphone is busy or held by another app or audio session.',
       solution:
-        'Close other applications that might be using your microphone (Zoom, Teams, Discord, Skype, or other browser tabs) and try again.',
+        'Close other apps using the mic (calls, recorder, other tabs) or tap Restart Mic to switch to fallback capture.',
       rawError: err,
     };
   }
@@ -161,7 +174,7 @@ export function parseMicrophoneError(err: any): DetailedMicError {
   return {
     type: 'UNKNOWN',
     message: errMsg || 'Could not acquire microphone stream.',
-    solution: 'Please ensure your microphone is plugged in, permitted in browser settings, and retry.',
+    solution: 'Please ensure your microphone is permitted in browser settings, then tap Start Mic again.',
     rawError: err,
   };
 }
@@ -272,11 +285,11 @@ export class UniversalAudioRecorder {
     this.stream = stream;
     this.audioChunks = [];
 
-    // Find supported mimeType
-    const mimeTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    // Find supported mimeType (handles iOS Safari audio/mp4 & Chrome/Android audio/webm)
+    const mimeTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
     let selectedMime = '';
     for (const m of mimeTypes) {
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) {
+      if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)) {
         selectedMime = m;
         break;
       }
@@ -289,36 +302,59 @@ export class UniversalAudioRecorder {
       }
     };
     this.mediaRecorder = mr;
-    mr.start(100);
+    mr.start(250);
     return true;
   }
 
   async stop(): Promise<{ blob: Blob; base64: string; mimeType: string }> {
     return new Promise((resolve, reject) => {
       if (!this.mediaRecorder) {
+        if (this.stream) {
+          this.stream.getTracks().forEach((t) => t.stop());
+          this.stream = null;
+        }
         return reject(new Error('Recorder not started'));
       }
 
-      this.mediaRecorder.onstop = () => {
-        const mimeType = this.mediaRecorder?.mimeType || 'audio/webm';
+      const activeRecorder = this.mediaRecorder;
+      const mimeType = (activeRecorder.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+
+      activeRecorder.onstop = () => {
         const blob = new Blob(this.audioChunks, { type: mimeType });
         const reader = new FileReader();
         reader.onloadend = () => {
           const base64 = reader.result as string;
-          // Stop stream tracks
           if (this.stream) {
             this.stream.getTracks().forEach((t) => t.stop());
             this.stream = null;
           }
           resolve({ blob, base64, mimeType });
         };
-        reader.onerror = reject;
+        reader.onerror = (err) => {
+          if (this.stream) {
+            this.stream.getTracks().forEach((t) => t.stop());
+            this.stream = null;
+          }
+          reject(err);
+        };
         reader.readAsDataURL(blob);
       };
 
       try {
-        this.mediaRecorder.stop();
+        if (activeRecorder.state !== 'inactive') {
+          activeRecorder.stop();
+        } else {
+          if (this.stream) {
+            this.stream.getTracks().forEach((t) => t.stop());
+            this.stream = null;
+          }
+          reject(new Error('Recorder already stopped'));
+        }
       } catch (e) {
+        if (this.stream) {
+          this.stream.getTracks().forEach((t) => t.stop());
+          this.stream = null;
+        }
         reject(e);
       }
     });

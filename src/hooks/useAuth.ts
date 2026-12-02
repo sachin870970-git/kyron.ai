@@ -10,7 +10,14 @@ import {
 
 const STORAGE_KEY_AUTH_USER = 'ultimate_ai_auth_user_v3';
 const STORAGE_KEY_AUTH_SESSIONS = 'ultimate_ai_auth_sessions_v2';
-const ADMIN_EMAIL = 'kumarsachin870970@gmail.com';
+const STORAGE_KEY_OTP_TOKEN = 'kyron_otp_session_token_v1';
+
+export interface SendOtpResult {
+  email: string;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  provider: string;
+}
 
 export const DEFAULT_USER: UserAccount = {
   id: 'guest',
@@ -20,6 +27,7 @@ export const DEFAULT_USER: UserAccount = {
   role: 'user',
   plan: 'free',
   isAuthenticated: false,
+  authMethod: 'guest',
   twoFactorEnabled: false,
   autoLockMinutes: 0,
   incognitoMode: false,
@@ -45,6 +53,15 @@ const INITIAL_SESSIONS: AuthSession[] = [
   },
 ];
 
+function readStoredOtpToken(): string | null {
+  try {
+    const t = localStorage.getItem(STORAGE_KEY_OTP_TOKEN);
+    return t && t.startsWith('kyron_otp_v1.') ? t : null;
+  } catch {
+    return null;
+  }
+}
+
 export function useAuth() {
   const [user, setUser] = useState<UserAccount>(() => {
     try {
@@ -55,7 +72,7 @@ export function useAuth() {
           typeof parsed.avatar === 'string' && parsed.avatar.includes('unsplash.com')
             ? ''
             : parsed.avatar || '';
-        // Never restore stale unverified admin/pro privileges from local storage
+        // Never restore unverified admin/pro privileges from localStorage — server confirms role
         return {
           ...DEFAULT_USER,
           ...parsed,
@@ -78,13 +95,62 @@ export function useAuth() {
     return INITIAL_SESSIONS;
   });
 
-  // Subscribe to real Firebase Auth state
+  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const fbToken = await getFreshIdToken(false).catch(() => null);
+    if (fbToken) {
+      return { Authorization: `Bearer ${fbToken}` };
+    }
+    const otpToken = readStoredOtpToken();
+    if (otpToken) {
+      return { Authorization: `Bearer ${otpToken}` };
+    }
+    return {};
+  }, []);
+
+  const syncSessionFromServer = useCallback(async (tokenOverride?: string | null) => {
+    try {
+      const headers: Record<string, string> = {};
+      if (tokenOverride) {
+        headers.Authorization = `Bearer ${tokenOverride}`;
+      } else {
+        const authHdrs = await getAuthHeaders();
+        Object.assign(headers, authHdrs);
+      }
+      const res = await fetch('/api/auth/session', {
+        headers,
+        credentials: 'same-origin',
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.authenticated && data.user) {
+        const serverIsAdmin = Boolean(data.user.isAdmin && data.user.authMethod === 'firebase');
+        setUser((prev) => ({
+          ...prev,
+          id: data.user.uid || prev.id,
+          name: data.user.name || prev.name || 'KYRON User',
+          email: data.user.email || prev.email,
+          role: serverIsAdmin ? 'admin' : 'user',
+          isAuthenticated: true,
+          authMethod: data.user.authMethod === 'firebase' ? 'firebase' : 'email_otp',
+          lastLoginAt: Date.now(),
+        }));
+        return data.user;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [getAuthHeaders]);
+
+  // Subscribe to real Firebase Auth state + resolve owner Admin strictly via server
   useEffect(() => {
     const unsubscribe = subscribeFirebaseAuth(async (fbUser) => {
       if (fbUser) {
         setIsFirebaseSignedIn(true);
+        try {
+          localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+        } catch {}
         const email = fbUser.email || '';
-        const isOwner = Boolean(fbUser.emailVerified && email.toLowerCase() === ADMIN_EMAIL);
         const token = await getFreshIdToken(false).catch(() => null);
 
         setUser((prev) => ({
@@ -93,20 +159,36 @@ export function useAuth() {
           name: fbUser.displayName || email.split('@')[0] || 'KYRON User',
           email,
           avatar: fbUser.photoURL || '',
-          role: isOwner ? 'admin' : 'user',
+          role: 'user', // Always default to 'user'; server /api/auth/session confirms owner Admin
           isAuthenticated: true,
+          authMethod: 'firebase',
           lastLoginAt: Date.now(),
           sessionToken: token || undefined,
         }));
 
-        // Persist user profile + private email doc in Firestore (non-blocking)
+        if (token) {
+          void syncSessionFromServer(token);
+        }
         void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
       } else {
         setIsFirebaseSignedIn(false);
+        const otpToken = readStoredOtpToken();
+        if (otpToken) {
+          void syncSessionFromServer(otpToken).then((serverUser) => {
+            if (!serverUser) {
+              try {
+                localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+              } catch {}
+            }
+          });
+        } else {
+          // Verify if cookie session exists on server
+          void syncSessionFromServer(null);
+        }
       }
     });
     return () => unsubscribe();
-  }, []);
+  }, [syncSessionFromServer]);
 
   useEffect(() => {
     try {
@@ -120,20 +202,17 @@ export function useAuth() {
     } catch {}
   }, [activeSessions]);
 
-  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
-    const token = await getFreshIdToken(false).catch(() => null);
-    if (token) {
-      return { Authorization: `Bearer ${token}` };
-    }
-    return {};
-  }, []);
-
   const loginWithGoogle = useCallback(async () => {
     const fbUser = await signInWithGooglePopup();
     const email = fbUser.email || '';
-    const isOwner = Boolean(fbUser.emailVerified && email.toLowerCase() === ADMIN_EMAIL);
     const token = await fbUser.getIdToken();
+    try {
+      localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+    } catch {}
     setIsFirebaseSignedIn(true);
+
+    const serverUser = await syncSessionFromServer(token);
+    const isServerAdmin = Boolean(serverUser?.isAdmin && serverUser?.authMethod === 'firebase');
 
     const updatedUser: UserAccount = {
       ...user,
@@ -142,7 +221,8 @@ export function useAuth() {
       email,
       avatar: fbUser.photoURL || '',
       isAuthenticated: true,
-      role: isOwner ? 'admin' : 'user',
+      authMethod: 'firebase',
+      role: isServerAdmin ? 'admin' : 'user',
       plan: 'free',
       lastLoginAt: Date.now(),
       sessionToken: token,
@@ -150,27 +230,69 @@ export function useAuth() {
     setUser(updatedUser);
     void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
     return updatedUser;
-  }, [user]);
+  }, [user, syncSessionFromServer]);
 
-  const login = useCallback(
-    async (email: string, pass: string, _rememberMe: boolean = true) => {
-      const trimmed = email.trim();
-      if (!trimmed || !pass) {
-        throw new Error('Please enter both email and password, or use Google Sign-In.');
+  const sendEmailOtp = useCallback(async (email: string): Promise<SendOtpResult> => {
+    const trimmed = email.trim().toLowerCase();
+    const res = await fetch('/api/auth/otp/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ email: trimmed }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      const err: any = new Error(data?.error || 'Unable to send verification code.');
+      err.code = data?.code;
+      err.retryAfterSeconds = data?.retryAfterSeconds;
+      err.missingEnvVars = data?.missingEnvVars;
+      throw err;
+    }
+    return {
+      email: data.email || trimmed,
+      expiresInSeconds: Number(data.expiresInSeconds) || 300,
+      resendCooldownSeconds: Number(data.resendCooldownSeconds) || 60,
+      provider: String(data.provider || 'email'),
+    };
+  }, []);
+
+  const verifyEmailOtp = useCallback(
+    async (email: string, code: string, name?: string): Promise<UserAccount> => {
+      const res = await fetch('/api/auth/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          code: code.trim(),
+          name: name?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success || !data?.user || !data?.sessionToken) {
+        const err: any = new Error(data?.error || 'Verification failed.');
+        err.code = data?.code;
+        err.attemptsRemaining = data?.attemptsRemaining;
+        err.retryAfterSeconds = data?.retryAfterSeconds;
+        throw err;
       }
-      // Local workspace login NEVER grants verified admin/paid gateway privileges
-      const displayName = trimmed.split('@')[0] || 'Workspace User';
+
+      try {
+        localStorage.setItem(STORAGE_KEY_OTP_TOKEN, data.sessionToken);
+      } catch {}
+
       const updatedUser: UserAccount = {
         ...user,
-        id: `local-${Date.now()}`,
-        name: displayName,
-        email: trimmed,
+        id: data.user.uid,
+        name: data.user.name || email.split('@')[0] || 'KYRON User',
+        email: data.user.email,
         avatar: '',
         isAuthenticated: true,
-        role: 'user',
+        authMethod: 'email_otp',
+        role: 'user', // Email OTP never elevates to owner Admin
         plan: 'free',
         lastLoginAt: Date.now(),
-        sessionToken: undefined,
+        sessionToken: data.sessionToken,
       };
       setUser(updatedUser);
       return updatedUser;
@@ -178,43 +300,18 @@ export function useAuth() {
     [user]
   );
 
-  const signup = useCallback(
-    async (name: string, email: string, pass: string) => {
-      const trimmedName = name.trim();
-      const trimmedEmail = email.trim();
-      if (!trimmedName || !trimmedEmail || !pass) {
-        throw new Error('Please fill all required fields.');
-      }
-      if (pass.length < 6) {
-        throw new Error('Password must be at least 6 characters long.');
-      }
-      const newUser: UserAccount = {
-        ...user,
-        id: `local-${Date.now()}`,
-        name: trimmedName,
-        email: trimmedEmail,
-        avatar: '',
-        isAuthenticated: true,
-        role: 'user',
-        plan: 'free',
-        createdAt: Date.now(),
-        lastLoginAt: Date.now(),
-        sessionToken: undefined,
-      };
-      setUser(newUser);
-      return newUser;
-    },
-    [user]
-  );
-
   const guestLogin = useCallback(() => {
+    try {
+      localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+    } catch {}
     const guestUser: UserAccount = {
       ...DEFAULT_USER,
       id: `guest-${Date.now()}`,
       name: 'Guest Explorer',
-      email: 'guest@kyron.ai',
+      email: '',
       avatar: '',
       isAuthenticated: true,
+      authMethod: 'guest',
       role: 'user',
       plan: 'free',
       lastLoginAt: Date.now(),
@@ -225,28 +322,42 @@ export function useAuth() {
 
   const logout = useCallback(async () => {
     try {
+      localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+    } catch {}
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {}
+    try {
       await signOutFirebase();
     } catch {}
     setIsFirebaseSignedIn(false);
     setUser({
       ...DEFAULT_USER,
       isAuthenticated: false,
+      authMethod: 'guest',
+      role: 'user',
       sessionToken: undefined,
     });
   }, []);
 
   const updateProfile = useCallback((updates: Partial<UserAccount>) => {
-    setUser((prev) => ({
-      ...prev,
-      ...updates,
-    }));
+    setUser((prev) => {
+      const { role: _ignoredRole, ...safeUpdates } = updates;
+      return {
+        ...prev,
+        ...safeUpdates,
+      };
+    });
   }, []);
 
   const updatePrivacySettings = useCallback((updates: Partial<UserAccount>) => {
-    setUser((prev) => ({
-      ...prev,
-      ...updates,
-    }));
+    setUser((prev) => {
+      const { role: _ignoredRole, ...safeUpdates } = updates;
+      return {
+        ...prev,
+        ...safeUpdates,
+      };
+    });
   }, []);
 
   const revokeOtherSessions = useCallback(() => {
@@ -256,11 +367,13 @@ export function useAuth() {
   return {
     user,
     isFirebaseSignedIn,
+    isVerifiedAccount: isFirebaseSignedIn || user.authMethod === 'email_otp',
     activeSessions,
     getAuthHeaders,
+    syncSessionFromServer,
     loginWithGoogle,
-    login,
-    signup,
+    sendEmailOtp,
+    verifyEmailOtp,
     guestLogin,
     logout,
     updateProfile,

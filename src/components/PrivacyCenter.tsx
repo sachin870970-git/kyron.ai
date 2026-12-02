@@ -42,9 +42,10 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
 }) => {
   // Local toggles for settings if not provided via user prop
   const [localUser, setLocalUser] = useState<Partial<UserAccount>>({
-    isAuthenticated: user?.isAuthenticated ?? true,
-    name: user?.name || 'Sachin Kumar',
-    email: user?.email || 'kumarsachin870970@gmail.com',
+    isAuthenticated: user?.isAuthenticated ?? false,
+    name: user?.name || 'Guest Explorer',
+    email: user?.email || '',
+    plan: user?.plan || 'free',
     twoFactorEnabled: user?.twoFactorEnabled ?? false,
     autoLockMinutes: user?.autoLockMinutes ?? 0,
     incognitoMode: user?.incognitoMode ?? false,
@@ -208,20 +209,24 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
               </span>
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-white">{localUser.name || 'Sachin Kumar'}</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-bold text-white">{localUser.name || 'Guest Explorer'}</h3>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-semibold border border-indigo-500/30">
-                  {localUser.isAuthenticated ? 'VERIFIED' : 'GUEST'}
+                  {localUser.authMethod === 'firebase' || localUser.authMethod === 'email_otp' ? 'VERIFIED' : 'GUEST'}
                 </span>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-semibold border border-amber-500/30 flex items-center gap-1">
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-semibold border border-amber-500/30 flex items-center gap-1 uppercase">
                   <Crown className="w-2.5 h-2.5 fill-amber-300" />
-                  <span>PRO TIER</span>
+                  <span>{localUser.plan || 'free'} TIER</span>
                 </span>
               </div>
-              <p className="text-xs text-slate-400 font-mono mt-0.5">{localUser.email || 'kumarsachin870970@gmail.com'}</p>
-              <div className="flex items-center gap-3 text-[11px] text-slate-500 mt-1.5">
-                <span>Created by Sachin</span>
-                <span>•</span>
+              <p className="text-xs text-slate-400 font-mono mt-0.5">{localUser.email || 'Not signed in (Guest session)'}</p>
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-[11px] text-slate-500 mt-1.5">
+                {localUser.id && localUser.id !== 'guest' && (
+                  <>
+                    <span className="font-mono">UID: {localUser.id.slice(0, 14)}...</span>
+                    <span>•</span>
+                  </>
+                )}
                 <span>Session: Active (Encrypted)</span>
                 <span>•</span>
                 <span className="text-emerald-400">256-Bit TLS</span>

@@ -6,7 +6,7 @@
 import "dotenv/config";
 import express from "express";
 import rateLimit from "express-rate-limit";
-import crypto10 from "crypto";
+import crypto12 from "crypto";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 // src/utils/ai-helpers.ts
@@ -1642,7 +1642,7 @@ function detectPromptLanguage(text, selectedSpeechLang) {
 }
 
 // src/lib/firebase-admin.ts
-import crypto from "crypto";
+import crypto2 from "crypto";
 import { initializeApp, getApps, cert, applicationDefault } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
@@ -1661,16 +1661,116 @@ var firebase_applet_config_default = {
   recaptchaSiteKey: ""
 };
 
+// src/server/otp-session.ts
+import crypto from "crypto";
+var OTP_SESSION_PREFIX = "kyron_otp_v1";
+var DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+function getSessionSigningSecret() {
+  const configured = (process.env.AUTH_SESSION_SECRET || process.env.OTP_SECRET || "").trim();
+  if (configured.length >= 16) {
+    return configured;
+  }
+  if (!globalThis.__kyronEphemeralAuthSecret) {
+    globalThis.__kyronEphemeralAuthSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return globalThis.__kyronEphemeralAuthSecret;
+}
+function deriveOtpUserId(email) {
+  const normalized = email.trim().toLowerCase();
+  const digest = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 24);
+  return `otp_${digest}`;
+}
+function toBase64Url(input) {
+  return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function fromBase64Url(segment) {
+  const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - normalized.length % 4);
+  return Buffer.from(normalized + pad, "base64");
+}
+function issueOtpSessionToken(params) {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const ttlSec = Math.max(60, Math.floor((params.ttlMs ?? DEFAULT_SESSION_TTL_MS) / 1e3));
+  const cleanName = (params.name || "").trim().slice(0, 80) || normalizedEmail.split("@")[0] || "KYRON User";
+  const payload = {
+    sub: deriveOtpUserId(normalizedEmail),
+    email: normalizedEmail,
+    name: cleanName,
+    emailVerified: true,
+    authMethod: "email_otp",
+    iat: nowSec,
+    exp: nowSec + ttlSec
+  };
+  const payloadB64 = toBase64Url(JSON.stringify(payload));
+  const signingInput = `${OTP_SESSION_PREFIX}.${payloadB64}`;
+  const sig = crypto.createHmac("sha256", getSessionSigningSecret()).update(signingInput).digest();
+  const sigB64 = toBase64Url(sig);
+  return {
+    token: `${signingInput}.${sigB64}`,
+    payload
+  };
+}
+function verifyOtpSessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || parts[0] !== OTP_SESSION_PREFIX) return null;
+  const [prefix, payloadB64, sigB64] = parts;
+  const signingInput = `${prefix}.${payloadB64}`;
+  try {
+    const expectedSig = crypto.createHmac("sha256", getSessionSigningSecret()).update(signingInput).digest();
+    const providedSig = fromBase64Url(sigB64);
+    if (providedSig.length !== expectedSig.length) return null;
+    if (!crypto.timingSafeEqual(providedSig, expectedSig)) return null;
+    const payload = JSON.parse(fromBase64Url(payloadB64).toString("utf8"));
+    const nowSec = Math.floor(Date.now() / 1e3);
+    if (!payload || payload.authMethod !== "email_otp" || payload.emailVerified !== true || typeof payload.sub !== "string" || !payload.sub.startsWith("otp_") || typeof payload.email !== "string" || !payload.email.includes("@") || typeof payload.exp !== "number" || payload.exp <= nowSec) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 // src/lib/firebase-admin.ts
 var FIREBASE_PROJECT_ID = firebase_applet_config_default.projectId;
 var FIRESTORE_DATABASE_ID = firebase_applet_config_default.firestoreDatabaseId;
-var AUTHORIZED_ADMIN_EMAILS = /* @__PURE__ */ new Set(["kumarsachin870970@gmail.com"]);
+var AUTH_SESSION_COOKIE_NAME = "kyron_auth_session";
 var adminApp = null;
 var adminDb = null;
 var adminAuth = null;
 var firestoreAvailable = null;
 var cachedCerts = {};
 var certsExpireAt = 0;
+function getAuthorizedAdminUids() {
+  const raw = process.env.ADMIN_UIDS || "";
+  return new Set(
+    raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0 && !s.startsWith("otp_"))
+  );
+}
+async function checkIsOwnerAdmin(params) {
+  if (!params.uid || !params.emailVerified || params.authMethod !== "firebase") {
+    return false;
+  }
+  const envAdminUids = getAuthorizedAdminUids();
+  if (envAdminUids.has(params.uid)) {
+    return true;
+  }
+  if (firestoreAvailable !== false) {
+    try {
+      const db = getAdminFirestore();
+      if (db) {
+        const snap = await db.collection("admins").doc(params.uid).get();
+        if (snap.exists && snap.data()?.active !== false) {
+          return true;
+        }
+      }
+    } catch {
+    }
+  }
+  return false;
+}
 function initAdminApp() {
   if (adminApp) return adminApp;
   const existing = getApps();
@@ -1772,7 +1872,7 @@ async function verifyFirebaseJwtWithGoogleCerts(idToken) {
   const certs = await fetchGooglePublicCerts();
   const certPem = certs[header.kid];
   if (!certPem) return null;
-  const verifier = crypto.createVerify("RSA-SHA256");
+  const verifier = crypto2.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const signatureBytes = decodeBase64Url(signatureB64);
@@ -1780,30 +1880,75 @@ async function verifyFirebaseJwtWithGoogleCerts(idToken) {
   if (!isValid) return null;
   const email = typeof payload.email === "string" ? payload.email : "";
   const emailVerified = Boolean(payload.email_verified);
+  const isAdmin = await checkIsOwnerAdmin({
+    uid: payload.sub,
+    emailVerified,
+    authMethod: "firebase"
+  });
   return {
     uid: payload.sub,
     email,
     emailVerified,
     name: typeof payload.name === "string" ? payload.name : email.split("@")[0] || "User",
-    isAdmin: emailVerified && AUTHORIZED_ADMIN_EMAILS.has(email.toLowerCase())
+    isAdmin,
+    authMethod: "firebase"
   };
+}
+function extractAuthTokenFromCookie(cookieHeader) {
+  if (!cookieHeader || typeof cookieHeader !== "string") return null;
+  const pairs = cookieHeader.split(";");
+  for (const pair of pairs) {
+    const idx = pair.indexOf("=");
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    if (key === AUTH_SESSION_COOKIE_NAME) {
+      const val = pair.slice(idx + 1).trim();
+      if (!val) return null;
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
 }
 async function verifyBearerFirebaseUser(authHeader) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
   const token = authHeader.slice(7).trim();
-  if (!token || token.split(".").length !== 3) return null;
+  if (!token) return null;
+  if (token.startsWith("kyron_otp_v1.")) {
+    const otpPayload = verifyOtpSessionToken(token);
+    if (!otpPayload) return null;
+    return {
+      uid: otpPayload.sub,
+      email: otpPayload.email,
+      emailVerified: true,
+      name: otpPayload.name,
+      isAdmin: false,
+      // Owner Admin strictly requires verified Firebase UID in ADMIN_UIDS
+      authMethod: "email_otp"
+    };
+  }
+  if (token.split(".").length !== 3) return null;
   try {
     const auth = getAdminAuth();
     if (auth) {
       const decoded = await auth.verifyIdToken(token, false);
       const email = decoded.email || "";
       const emailVerified = Boolean(decoded.email_verified);
+      const isAdmin = await checkIsOwnerAdmin({
+        uid: decoded.uid,
+        emailVerified,
+        authMethod: "firebase"
+      });
       return {
         uid: decoded.uid,
         email,
         emailVerified,
         name: decoded.name || email.split("@")[0] || "User",
-        isAdmin: emailVerified && AUTHORIZED_ADMIN_EMAILS.has(email.toLowerCase())
+        isAdmin,
+        authMethod: "firebase"
       };
     }
   } catch {
@@ -1814,9 +1959,460 @@ async function verifyBearerFirebaseUser(authHeader) {
     return null;
   }
 }
+async function verifyRequestAuthUser(headers) {
+  if (headers.authorization) {
+    const bearerUser = await verifyBearerFirebaseUser(headers.authorization);
+    if (bearerUser) return bearerUser;
+  }
+  const cookieToken = extractAuthTokenFromCookie(headers.cookie);
+  if (cookieToken) {
+    return verifyBearerFirebaseUser(`Bearer ${cookieToken}`);
+  }
+  return null;
+}
+
+// src/server/otp-auth.ts
+import crypto3 from "crypto";
+import nodemailer from "nodemailer";
+var OTP_TTL_MS = 5 * 60 * 1e3;
+var OTP_RESEND_COOLDOWN_MS = 60 * 1e3;
+var OTP_MAX_ATTEMPTS = 5;
+var OTP_EMAIL_WINDOW_MS = 15 * 60 * 1e3;
+var OTP_EMAIL_MAX_SENDS = 5;
+var OTP_IP_WINDOW_MS = 15 * 60 * 1e3;
+var OTP_IP_MAX_SENDS = 12;
+var memoryChallenges = /* @__PURE__ */ new Map();
+var emailSendHistory = /* @__PURE__ */ new Map();
+var ipSendHistory = /* @__PURE__ */ new Map();
+function normalizeOtpEmail(email) {
+  return String(email || "").trim().toLowerCase();
+}
+function isValidEmailAddress(email) {
+  const normalized = normalizeOtpEmail(email);
+  if (!normalized || normalized.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalized);
+}
+function hashEmailKey(email) {
+  return crypto3.createHash("sha256").update(normalizeOtpEmail(email)).digest("hex");
+}
+function computeOtpDigest(email, salt, code) {
+  return crypto3.createHmac("sha256", getSessionSigningSecret()).update(`${normalizeOtpEmail(email)}:${salt}:${code}`).digest("hex");
+}
+function getEmailProviderStatus() {
+  const resendKey = (process.env.RESEND_API_KEY || "").trim();
+  const brevoKey = (process.env.BREVO_API_KEY || "").trim();
+  const smtpHost = (process.env.SMTP_HOST || "").trim();
+  const smtpUser = (process.env.SMTP_USER || "").trim();
+  const smtpPass = (process.env.SMTP_PASS || "").trim();
+  const fromAddress = (process.env.EMAIL_FROM || process.env.RESEND_FROM_EMAIL || process.env.SMTP_FROM || smtpUser || "").trim();
+  if (resendKey && fromAddress) {
+    return { configured: true, provider: "resend", fromAddress, missingEnvVars: [] };
+  }
+  if (brevoKey && fromAddress) {
+    return { configured: true, provider: "brevo", fromAddress, missingEnvVars: [] };
+  }
+  if (smtpHost && smtpUser && smtpPass) {
+    return {
+      configured: true,
+      provider: "smtp",
+      fromAddress: fromAddress || smtpUser,
+      missingEnvVars: []
+    };
+  }
+  const missing = [];
+  if (!resendKey && !brevoKey && !(smtpHost && smtpUser && smtpPass)) {
+    missing.push("RESEND_API_KEY (or BREVO_API_KEY, or SMTP_HOST + SMTP_USER + SMTP_PASS)");
+  }
+  if (!fromAddress) {
+    missing.push("EMAIL_FROM");
+  }
+  return {
+    configured: false,
+    provider: null,
+    fromAddress: null,
+    missingEnvVars: missing
+  };
+}
+function buildOtpEmailContent(code, ttlMinutes) {
+  const subject = `Your KYRON AI Verification Code: ${code}`;
+  const text = [
+    "KYRON AI Verification Code",
+    "",
+    `Use this one-time 6-digit code to sign in: ${code}`,
+    "",
+    `This code expires in ${ttlMinutes} minutes. Do not share it with anyone.`,
+    "If you did not request this sign-in code, you can safely ignore this email."
+  ].join("\n");
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 16px; border: 1px solid #1e293b;">
+      <div style="font-size: 18px; font-weight: 700; letter-spacing: -0.02em; color: #ffffff; margin-bottom: 8px;">KYRON AI</div>
+      <p style="font-size: 14px; color: #cbd5e1; line-height: 1.5; margin: 0 0 18px;">
+        Enter the verification code below to finish signing in to your KYRON AI account.
+      </p>
+      <div style="background: #020617; border: 1px solid #334155; border-radius: 12px; padding: 18px; text-align: center; margin-bottom: 18px;">
+        <span style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 800; letter-spacing: 0.25em; color: #38bdf8;">${code}</span>
+      </div>
+      <p style="font-size: 12px; color: #94a3b8; line-height: 1.5; margin: 0;">
+        This code expires in <strong>${ttlMinutes} minutes</strong> and can only be used once. If you didn&apos;t request this email, please ignore it.
+      </p>
+    </div>
+  `.trim();
+  return { subject, text, html };
+}
+async function dispatchTransactionalEmail(params) {
+  if (params.provider === "resend") {
+    const apiKey = (process.env.RESEND_API_KEY || "").trim();
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        from: params.fromAddress,
+        to: [params.to],
+        subject: params.subject,
+        html: params.html,
+        text: params.text
+      })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.message || `Resend delivery failed (${res.status})`);
+    }
+    return;
+  }
+  if (params.provider === "brevo") {
+    const apiKey = (process.env.BREVO_API_KEY || "").trim();
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": apiKey,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        sender: { email: params.fromAddress, name: "KYRON AI" },
+        to: [{ email: params.to }],
+        subject: params.subject,
+        htmlContent: params.html,
+        textContent: params.text
+      })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.message || `Brevo delivery failed (${res.status})`);
+    }
+    return;
+  }
+  const host = (process.env.SMTP_HOST || "").trim();
+  const port = parseInt(process.env.SMTP_PORT || "587", 10) || 587;
+  const secure = process.env.SMTP_SECURE === "true" || port === 465;
+  const user = (process.env.SMTP_USER || "").trim();
+  const pass = (process.env.SMTP_PASS || "").trim();
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure,
+    auth: { user, pass },
+    connectionTimeout: 8e3,
+    greetingTimeout: 8e3,
+    socketTimeout: 1e4
+  });
+  await transporter.sendMail({
+    from: params.fromAddress.includes("<") ? params.fromAddress : `"KYRON AI" <${params.fromAddress}>`,
+    to: params.to,
+    subject: params.subject,
+    text: params.text,
+    html: params.html
+  });
+}
+async function readChallenge(emailHash) {
+  const mem = memoryChallenges.get(emailHash);
+  if (mem) return mem;
+  if (!isFirestoreMarkedUnavailable()) {
+    try {
+      const db = getAdminFirestore();
+      if (db) {
+        const snap = await db.collection("otp_challenges").doc(emailHash).get();
+        if (snap.exists) {
+          const rec = snap.data();
+          memoryChallenges.set(emailHash, rec);
+          return rec;
+        }
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+async function writeChallenge(record) {
+  memoryChallenges.set(record.emailHash, record);
+  if (!isFirestoreMarkedUnavailable()) {
+    try {
+      const db = getAdminFirestore();
+      if (db) {
+        await db.collection("otp_challenges").doc(record.emailHash).set(record);
+      }
+    } catch {
+    }
+  }
+}
+async function deleteChallenge(emailHash) {
+  memoryChallenges.delete(emailHash);
+  if (!isFirestoreMarkedUnavailable()) {
+    try {
+      const db = getAdminFirestore();
+      if (db) {
+        await db.collection("otp_challenges").doc(emailHash).delete();
+      }
+    } catch {
+    }
+  }
+}
+function pruneAndCheckSlidingWindow(store, key, windowMs, maxCount, now) {
+  const timestamps = (store.get(key) || []).filter((ts) => now - ts < windowMs);
+  store.set(key, timestamps);
+  if (timestamps.length >= maxCount) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1e3));
+    return { allowed: false, retryAfterSeconds };
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+function recordSlidingWindowHit(store, key, now) {
+  const list = store.get(key) || [];
+  list.push(now);
+  store.set(key, list);
+}
+async function requestEmailOtp(params) {
+  const now = params.nowMs ?? Date.now();
+  const normalizedEmail = normalizeOtpEmail(params.email);
+  if (!isValidEmailAddress(normalizedEmail)) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "INVALID_EMAIL",
+        message: "Please enter a valid email address."
+      }
+    };
+  }
+  const providerStatus = getEmailProviderStatus();
+  if (!providerStatus.configured || !providerStatus.provider || !providerStatus.fromAddress) {
+    return {
+      ok: false,
+      error: {
+        status: 503,
+        code: "EMAIL_PROVIDER_NOT_CONFIGURED",
+        message: "Email OTP delivery is not configured on this server. Configure Resend, Brevo, or SMTP credentials, or sign in with Google.",
+        missingEnvVars: providerStatus.missingEnvVars
+      }
+    };
+  }
+  const emailHash = hashEmailKey(normalizedEmail);
+  const ipKey = String(params.ip || "unknown").trim() || "unknown";
+  const ipLimit = pruneAndCheckSlidingWindow(ipSendHistory, ipKey, OTP_IP_WINDOW_MS, OTP_IP_MAX_SENDS, now);
+  if (!ipLimit.allowed) {
+    return {
+      ok: false,
+      error: {
+        status: 429,
+        code: "OTP_RATE_LIMITED",
+        message: `Too many verification requests from this network. Try again in ${ipLimit.retryAfterSeconds}s.`,
+        retryAfterSeconds: ipLimit.retryAfterSeconds
+      }
+    };
+  }
+  const emailLimit = pruneAndCheckSlidingWindow(
+    emailSendHistory,
+    emailHash,
+    OTP_EMAIL_WINDOW_MS,
+    OTP_EMAIL_MAX_SENDS,
+    now
+  );
+  if (!emailLimit.allowed) {
+    return {
+      ok: false,
+      error: {
+        status: 429,
+        code: "OTP_RATE_LIMITED",
+        message: `Too many codes requested for this email. Try again in ${emailLimit.retryAfterSeconds}s.`,
+        retryAfterSeconds: emailLimit.retryAfterSeconds
+      }
+    };
+  }
+  const existing = await readChallenge(emailHash);
+  if (existing && now - existing.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((existing.lastSentAt + OTP_RESEND_COOLDOWN_MS - now) / 1e3)
+    );
+    return {
+      ok: false,
+      error: {
+        status: 429,
+        code: "OTP_COOLDOWN",
+        message: `Please wait ${retryAfterSeconds}s before requesting a new code.`,
+        retryAfterSeconds
+      }
+    };
+  }
+  const code = crypto3.randomInt(1e5, 1e6).toString();
+  const salt = crypto3.randomBytes(16).toString("hex");
+  const otpHmac = computeOtpDigest(normalizedEmail, salt, code);
+  const { subject, text, html } = buildOtpEmailContent(code, Math.round(OTP_TTL_MS / 6e4));
+  try {
+    const sender = params.customSender || dispatchTransactionalEmail;
+    await sender({
+      to: normalizedEmail,
+      subject,
+      html,
+      text,
+      provider: providerStatus.provider,
+      fromAddress: providerStatus.fromAddress
+    });
+  } catch (err) {
+    console.warn("[Email OTP] Delivery error (code suppressed):", err?.message || "Unknown transport error");
+    return {
+      ok: false,
+      error: {
+        status: 502,
+        code: "OTP_DELIVERY_FAILED",
+        message: "Unable to deliver verification email through the configured mail provider. Please try again or use Google Sign-In."
+      }
+    };
+  }
+  const challenge = {
+    emailHash,
+    email: normalizedEmail,
+    salt,
+    otpHmac,
+    createdAt: now,
+    expiresAt: now + OTP_TTL_MS,
+    lastSentAt: now,
+    attempts: 0
+  };
+  await writeChallenge(challenge);
+  recordSlidingWindowHit(emailSendHistory, emailHash, now);
+  recordSlidingWindowHit(ipSendHistory, ipKey, now);
+  return {
+    ok: true,
+    email: normalizedEmail,
+    expiresInSeconds: Math.round(OTP_TTL_MS / 1e3),
+    resendCooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1e3),
+    provider: providerStatus.provider
+  };
+}
+async function verifyEmailOtp(params) {
+  const now = params.nowMs ?? Date.now();
+  const normalizedEmail = normalizeOtpEmail(params.email);
+  const cleanCode = String(params.code || "").replace(/\s+/g, "");
+  if (!isValidEmailAddress(normalizedEmail)) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "INVALID_EMAIL",
+        message: "Please enter a valid email address."
+      }
+    };
+  }
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "INVALID_CODE_FORMAT",
+        message: "Please enter the 6-digit numeric verification code."
+      }
+    };
+  }
+  const emailHash = hashEmailKey(normalizedEmail);
+  const challenge = await readChallenge(emailHash);
+  if (!challenge) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "OTP_NOT_FOUND",
+        message: "No active verification code found for this email. Please request a new code."
+      }
+    };
+  }
+  if (challenge.lockedUntil && now < challenge.lockedUntil) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((challenge.lockedUntil - now) / 1e3));
+    return {
+      ok: false,
+      error: {
+        status: 429,
+        code: "OTP_LOCKED",
+        message: `Too many incorrect attempts. Please request a new code in ${retryAfterSeconds}s.`,
+        retryAfterSeconds
+      }
+    };
+  }
+  if (now > challenge.expiresAt) {
+    await deleteChallenge(emailHash);
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "OTP_EXPIRED",
+        message: "Verification code has expired. Please request a fresh code."
+      }
+    };
+  }
+  const expectedHex = challenge.otpHmac;
+  const candidateHex = computeOtpDigest(normalizedEmail, challenge.salt, cleanCode);
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  const candidateBuf = Buffer.from(candidateHex, "hex");
+  const matches = expectedBuf.length === candidateBuf.length && crypto3.timingSafeEqual(expectedBuf, candidateBuf);
+  if (!matches) {
+    const nextAttempts = challenge.attempts + 1;
+    if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+      await writeChallenge({
+        ...challenge,
+        attempts: nextAttempts,
+        lockedUntil: now + OTP_TTL_MS
+      });
+      return {
+        ok: false,
+        error: {
+          status: 429,
+          code: "OTP_LOCKED",
+          message: "Maximum verification attempts reached. Please wait and request a new code.",
+          attemptsRemaining: 0
+        }
+      };
+    }
+    await writeChallenge({
+      ...challenge,
+      attempts: nextAttempts
+    });
+    return {
+      ok: false,
+      error: {
+        status: 401,
+        code: "OTP_INVALID",
+        message: `Invalid verification code. ${OTP_MAX_ATTEMPTS - nextAttempts} attempt(s) remaining.`,
+        attemptsRemaining: OTP_MAX_ATTEMPTS - nextAttempts
+      }
+    };
+  }
+  await deleteChallenge(emailHash);
+  const { token, payload } = issueOtpSessionToken({
+    email: normalizedEmail,
+    name: params.name
+  });
+  return {
+    ok: true,
+    sessionToken: token,
+    payload
+  };
+}
 
 // src/server/db-repository.ts
-import crypto2 from "crypto";
+import crypto4 from "crypto";
 import { Timestamp } from "firebase-admin/firestore";
 var DEFAULT_PLAN_CATALOG = {
   free: {
@@ -2298,7 +2894,7 @@ async function finalizeVerifiedPaymentAtomically(params) {
   const grantedCredits = planEntry.monthlyCredits * (params.interval === "yearly" ? 12 : 1);
   const durationDays = params.interval === "yearly" ? 365 : 30;
   const expiryDateMs = now + durationDays * 86400 * 1e3;
-  const invoiceNumber = `INV-${(/* @__PURE__ */ new Date()).getFullYear()}-${crypto2.createHash("sha256").update(safeTxId).digest("hex").slice(0, 8).toUpperCase()}`;
+  const invoiceNumber = `INV-${(/* @__PURE__ */ new Date()).getFullYear()}-${crypto4.createHash("sha256").update(safeTxId).digest("hex").slice(0, 8).toUpperCase()}`;
   const txRecord = {
     transactionId: safeTxId,
     orderId: params.orderId,
@@ -3111,7 +3707,7 @@ async function incrementDailyChatUsage(rawUserId, planId = "free") {
 }
 
 // src/server/voice-providers.ts
-import crypto3 from "crypto";
+import crypto5 from "crypto";
 
 // src/utils/speech-text-normalizer.ts
 var ABBREVIATION_EXPANSIONS_EN = [
@@ -3979,7 +4575,7 @@ async function synthesizeWithAmazonPolly(text, voiceId, langCode) {
   });
   const amzDate = (/* @__PURE__ */ new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "");
   const dateStamp = amzDate.slice(0, 8);
-  const payloadHash = crypto3.createHash("sha256").update(body).digest("hex");
+  const payloadHash = crypto5.createHash("sha256").update(body).digest("hex");
   const canonicalHeaders = `content-type:application/json
 host:${host}
 x-amz-date:${amzDate}
@@ -3995,13 +4591,13 @@ ${payloadHash}`;
   const stringToSign = `AWS4-HMAC-SHA256
 ${amzDate}
 ${credentialScope}
-${crypto3.createHash("sha256").update(canonicalRequest).digest("hex")}`;
-  const hmac = (k, d) => crypto3.createHmac("sha256", k).update(d).digest();
+${crypto5.createHash("sha256").update(canonicalRequest).digest("hex")}`;
+  const hmac = (k, d) => crypto5.createHmac("sha256", k).update(d).digest();
   const kDate = hmac(`AWS4${secretKey}`, dateStamp);
   const kRegion = hmac(kDate, region);
   const kService = hmac(kRegion, "polly");
   const kSigning = hmac(kService, "aws4_request");
-  const signature = crypto3.createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+  const signature = crypto5.createHmac("sha256", kSigning).update(stringToSign).digest("hex");
   const authorization = `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
   const res = await fetch(endpoint, {
     method: "POST",
@@ -4346,7 +4942,7 @@ async function getVoiceHealthReport(ai2, probe = false) {
 }
 
 // src/server/payment-gateways.ts
-import crypto4 from "crypto";
+import crypto6 from "crypto";
 function readEnvConfig(key) {
   const raw = (process.env[key] || "").trim();
   if (!raw) return "";
@@ -4420,7 +5016,7 @@ function safeTimingEqualHexOrUtf8(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
-  return crypto4.timingSafeEqual(bufA, bufB);
+  return crypto6.timingSafeEqual(bufA, bufB);
 }
 async function createGatewayOrder(params) {
   const { gateway, orderId, userId, userEmail, planId, interval, amountMinor, currency, appOrigin } = params;
@@ -4532,7 +5128,7 @@ async function createGatewayOrder(params) {
       paymentInstrument: { type: "PAY_PAGE" }
     };
     const base64Payload = Buffer.from(JSON.stringify(payloadObj)).toString("base64");
-    const checksum = crypto4.createHash("sha256").update(`${base64Payload}/pg/v1/pay${saltKey}`).digest("hex") + `###${saltIndex}`;
+    const checksum = crypto6.createHash("sha256").update(`${base64Payload}/pg/v1/pay${saltKey}`).digest("hex") + `###${saltIndex}`;
     const ppRes = await fetch(`${baseUrl}/pg/v1/pay`, {
       method: "POST",
       headers: {
@@ -4632,7 +5228,7 @@ async function verifyPaymentWithGatewayServer(params) {
         reason: "Missing razorpay_payment_id or razorpay_signature"
       };
     }
-    const expectedSig = crypto4.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
+    const expectedSig = crypto6.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
     if (!safeTimingEqualHexOrUtf8(signature, expectedSig)) {
       return {
         verified: false,
@@ -4772,7 +5368,7 @@ async function verifyPaymentWithGatewayServer(params) {
     const isProd = readEnvConfig("PHONEPE_ENV") === "production";
     const baseUrl = isProd ? "https://api.phonepe.com/apis/hermes" : "https://api-preprod.phonepe.com/apis/pg-sandbox";
     const path = `/pg/v1/status/${merchantId}/${orderId}`;
-    const checksum = crypto4.createHash("sha256").update(`${path}${saltKey}`).digest("hex") + `###${saltIndex}`;
+    const checksum = crypto6.createHash("sha256").update(`${path}${saltKey}`).digest("hex") + `###${saltIndex}`;
     const ppRes = await fetch(`${baseUrl}${path}`, {
       headers: {
         "Content-Type": "application/json",
@@ -4870,7 +5466,7 @@ async function verifyPaymentWithGatewayServer(params) {
 function verifyRazorpayWebhookSignature(rawBody, signatureHeader) {
   const secret = readEnvConfig("RAZORPAY_WEBHOOK_SECRET");
   if (!secret || !signatureHeader) return false;
-  const expected = crypto4.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = crypto6.createHmac("sha256", secret).update(rawBody).digest("hex");
   return safeTimingEqualHexOrUtf8(signatureHeader, expected);
 }
 function verifyStripeWebhookSignature(rawBody, stripeSignatureHeader) {
@@ -4887,7 +5483,7 @@ function verifyStripeWebhookSignature(rawBody, stripeSignatureHeader) {
   if (!timestamp || !v1) return false;
   const ageSec = Math.abs(Math.floor(Date.now() / 1e3) - Number(timestamp));
   if (!Number.isFinite(ageSec) || ageSec > 300) return false;
-  const expected = crypto4.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
+  const expected = crypto6.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
   return safeTimingEqualHexOrUtf8(v1, expected);
 }
 function verifyCashfreeWebhookSignature(rawBody, signatureHeader, timestampHeader) {
@@ -4899,14 +5495,14 @@ function verifyCashfreeWebhookSignature(rawBody, signatureHeader, timestampHeade
     const ageSec = Math.abs(Math.floor(Date.now() / 1e3) - tsSec);
     if (!Number.isFinite(ageSec) || ageSec > 300) return false;
   }
-  const expected = crypto4.createHmac("sha256", secret).update(`${timestampHeader}${rawBody}`).digest("base64");
+  const expected = crypto6.createHmac("sha256", secret).update(`${timestampHeader}${rawBody}`).digest("base64");
   return safeTimingEqualHexOrUtf8(signatureHeader, expected);
 }
 function verifyPhonePeWebhookSignature(base64Response, xVerifyHeader) {
   const saltKey = readEnvConfig("PHONEPE_SALT_KEY");
   const saltIndex = readEnvConfig("PHONEPE_SALT_INDEX") || "1";
   if (!saltKey || !xVerifyHeader || !base64Response) return false;
-  const expected = `${crypto4.createHash("sha256").update(`${base64Response}${saltKey}`).digest("hex")}###${saltIndex}`;
+  const expected = `${crypto6.createHash("sha256").update(`${base64Response}${saltKey}`).digest("hex")}###${saltIndex}`;
   return safeTimingEqualHexOrUtf8(xVerifyHeader, expected);
 }
 async function issueGatewayRefund(params) {
@@ -4991,7 +5587,7 @@ async function issueGatewayRefund(params) {
 }
 
 // src/server/task-planner.ts
-import crypto5 from "crypto";
+import crypto7 from "crypto";
 
 // src/server/agent-types.ts
 var ALLOWED_AUTO_TOOLS = [
@@ -5392,7 +5988,7 @@ function buildDeterministicPlanSteps(analysis) {
 async function createExecutionPlan(params) {
   const analysis = analyzeObjectiveComplexity(params.objective);
   const now = Date.now();
-  const planId = `plan_${now}_${crypto5.randomBytes(3).toString("hex")}`;
+  const planId = `plan_${now}_${crypto7.randomBytes(3).toString("hex")}`;
   let steps = null;
   let strategySummary = "";
   if (params.llmCaller && analysis.needsMultiStep) {
@@ -5624,10 +6220,10 @@ function verifyPlanCompletion(plan, _objective) {
 }
 
 // src/server/agent-orchestrator.ts
-import crypto9 from "crypto";
+import crypto11 from "crypto";
 
 // src/server/permission-guard.ts
-import crypto6 from "crypto";
+import crypto8 from "crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 var memAuditLogs = [];
@@ -5856,7 +6452,7 @@ function evaluateToolPermission(params) {
 }
 async function recordToolAudit(entry) {
   const fullEntry = {
-    auditId: `audit_${Date.now()}_${crypto6.randomBytes(3).toString("hex")}`,
+    auditId: `audit_${Date.now()}_${crypto8.randomBytes(3).toString("hex")}`,
     timestamp: Date.now(),
     userId: entry.userId,
     runId: entry.runId,
@@ -5892,10 +6488,10 @@ function listToolAudits(userId, limit = 40) {
 }
 
 // src/server/memory-engine.ts
-import crypto8 from "crypto";
+import crypto10 from "crypto";
 
 // src/server/memory-store.ts
-import crypto7 from "crypto";
+import crypto9 from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 var COLLECTION_RECORDS = "memory_records";
 var COLLECTION_SETTINGS = "memory_settings";
@@ -6061,7 +6657,7 @@ async function saveUserMemorySettings(userId, updates) {
 }
 async function recordMemoryActivity(userId, action, summary, memoryId) {
   const entry = {
-    id: `mact_${Date.now()}_${crypto7.randomBytes(3).toString("hex")}`,
+    id: `mact_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
     userId,
     action,
     summary: summary.slice(0, 260),
@@ -6651,7 +7247,7 @@ function classifyMemorySnippet(text, hintType, hintCategory) {
     normalizedKey = `stack:${keywords.slice(0, 2).join("_") || "general"}`;
     importance = 7;
   } else {
-    normalizedKey = `${category}:${keywords.slice(0, 3).join("_") || crypto8.createHash("sha1").update(lower).digest("hex").slice(0, 8)}`;
+    normalizedKey = `${category}:${keywords.slice(0, 3).join("_") || crypto10.createHash("sha1").update(lower).digest("hex").slice(0, 8)}`;
   }
   if (/\b(remember|always|important|critical|never forget)\b/i.test(lower)) {
     importance = Math.min(10, importance + 1);
@@ -6805,7 +7401,7 @@ async function saveOrResolveMemory(input) {
   const sensitiveCheck = detectSensitivePersonalInfo(cleanContent);
   if (sensitiveCheck.sensitive && settings.askBeforeSensitive && !input.confirmSensitive) {
     const candidate = {
-      candidateId: `pmem_${Date.now()}_${crypto8.randomBytes(3).toString("hex")}`,
+      candidateId: `pmem_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
       content: cleanContent,
       memoryType: classified.memoryType,
       category: classified.category,
@@ -6914,7 +7510,7 @@ async function saveOrResolveMemory(input) {
   }
   const now = Date.now();
   const record = {
-    memoryId: `mem_${now}_${crypto8.randomBytes(4).toString("hex")}`,
+    memoryId: `mem_${now}_${crypto10.randomBytes(4).toString("hex")}`,
     userId: input.userId,
     memoryType: classified.memoryType,
     category: classified.category,
@@ -7147,7 +7743,7 @@ async function upsertShortTermConversationSummary(params) {
   }
   const now = Date.now();
   return saveMemoryRecord({
-    memoryId: `mem_st_${now}_${crypto8.randomBytes(3).toString("hex")}`,
+    memoryId: `mem_st_${now}_${crypto10.randomBytes(3).toString("hex")}`,
     userId: params.userId,
     memoryType: "short_term",
     category: "conversation_summary",
@@ -9152,7 +9748,7 @@ async function runWithAbortTimeout(work, timeoutMs, parentSignal, label = "Step 
 }
 function appendLog(run, phase, level, message, stepId, metadata) {
   const entry = {
-    id: `log_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
+    id: `log_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
     timestamp: Date.now(),
     phase,
     level,
@@ -9395,7 +9991,7 @@ async function executeRunLoop(runId) {
             candidateStep.status = "waiting_approval";
             run.status = "waiting_approval";
             run.pendingApproval = {
-              approvalId: `appr_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
+              approvalId: `appr_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
               stepId: candidateStep.id,
               stepTitle: candidateStep.title,
               tool: candidateStep.tool,
@@ -9509,7 +10105,7 @@ async function executeRunLoop(runId) {
             step.attempts = Math.max(0, step.attempts - 1);
             run.status = "waiting_approval";
             run.pendingApproval = {
-              approvalId: `appr_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
+              approvalId: `appr_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
               stepId: step.id,
               stepTitle: step.title,
               tool: rawReason.toolId,
@@ -9691,7 +10287,7 @@ async function startAgentRun(options) {
   if (!cleanObjective) {
     throw new Error("Objective is required to start an agent task.");
   }
-  const runId = `run_${Date.now()}_${crypto9.randomBytes(4).toString("hex")}`;
+  const runId = `run_${Date.now()}_${crypto11.randomBytes(4).toString("hex")}`;
   const llmPlanner = options.llmPlanner ?? createGeminiLlmCaller(options.aiClient, options.preferredModel);
   const toolExecutor = options.toolExecutor ?? createDefaultToolExecutor(options.aiClient, options.preferredModel);
   const memoryLookup = await retrieveRelevantMemories({
@@ -10239,6 +10835,7 @@ app.post("/api/transcribe-audio", async (req, res) => {
       return res.status(400).json({ error: "No audio data provided" });
     }
     const base64Data = audioData.includes("base64,") ? audioData.split("base64,")[1] : audioData;
+    const normalizedMimeType = String(mimeType || "audio/webm").split(";")[0].trim().toLowerCase() || "audio/webm";
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: "GEMINI_API_KEY is not configured on the server." });
     }
@@ -10262,7 +10859,7 @@ app.post("/api/transcribe-audio", async (req, res) => {
                 parts: [
                   {
                     inlineData: {
-                      mimeType,
+                      mimeType: normalizedMimeType,
                       data: base64Data
                     }
                   },
@@ -10407,11 +11004,138 @@ app.post("/api/voice-subtitle", async (req, res) => {
     res.status(500).json({ error: err.message || "Failed to generate voice subtitle" });
   }
 });
+function getClientIpAddress(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+function isSecureRequest(req) {
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "";
+  return proto.toLowerCase().includes("https") || req.secure === true;
+}
+app.get("/api/auth/otp/status", (_req, res) => {
+  const status = getEmailProviderStatus();
+  res.json({
+    success: true,
+    configured: status.configured,
+    provider: status.provider,
+    missingEnvVars: status.missingEnvVars
+  });
+});
+app.post("/api/auth/otp/send", async (req, res) => {
+  try {
+    const email = typeof req.body?.email === "string" ? req.body.email : "";
+    const result = await requestEmailOtp({
+      email,
+      ip: getClientIpAddress(req)
+    });
+    if (!result.ok) {
+      const errResult = result.error;
+      return res.status(errResult.status).json({
+        success: false,
+        code: errResult.code,
+        error: errResult.message,
+        retryAfterSeconds: errResult.retryAfterSeconds,
+        missingEnvVars: errResult.missingEnvVars
+      });
+    }
+    return res.json({
+      success: true,
+      email: result.email,
+      expiresInSeconds: result.expiresInSeconds,
+      resendCooldownSeconds: result.resendCooldownSeconds,
+      provider: result.provider
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      code: "OTP_SEND_ERROR",
+      error: err?.message || "Unable to process verification request."
+    });
+  }
+});
+app.post("/api/auth/otp/verify", async (req, res) => {
+  try {
+    const email = typeof req.body?.email === "string" ? req.body.email : "";
+    const code = typeof req.body?.code === "string" ? req.body.code : "";
+    const name = typeof req.body?.name === "string" ? req.body.name : void 0;
+    const result = await verifyEmailOtp({ email, code, name });
+    if (!result.ok) {
+      const errResult = result.error;
+      return res.status(errResult.status).json({
+        success: false,
+        code: errResult.code,
+        error: errResult.message,
+        retryAfterSeconds: errResult.retryAfterSeconds,
+        attemptsRemaining: errResult.attemptsRemaining
+      });
+    }
+    const secureAttr = isSecureRequest(req) ? "; Secure" : "";
+    res.setHeader(
+      "Set-Cookie",
+      `${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secureAttr}`
+    );
+    return res.json({
+      success: true,
+      sessionToken: result.sessionToken,
+      user: {
+        uid: result.payload.sub,
+        email: result.payload.email,
+        name: result.payload.name,
+        emailVerified: true,
+        isAdmin: false,
+        authMethod: "email_otp"
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      code: "OTP_VERIFY_ERROR",
+      error: err?.message || "Unable to verify verification code."
+    });
+  }
+});
+app.get("/api/auth/session", async (req, res) => {
+  try {
+    const authUser = await verifyRequestAuthUser(req.headers);
+    if (!authUser) {
+      return res.json({
+        success: true,
+        authenticated: false,
+        user: null
+      });
+    }
+    return res.json({
+      success: true,
+      authenticated: true,
+      user: {
+        uid: authUser.uid,
+        email: authUser.email,
+        name: authUser.name,
+        emailVerified: authUser.emailVerified,
+        isAdmin: Boolean(authUser.isAdmin),
+        authMethod: authUser.authMethod
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to inspect auth session" });
+  }
+});
+app.post("/api/auth/logout", (req, res) => {
+  const secureAttr = isSecureRequest(req) ? "; Secure" : "";
+  res.setHeader(
+    "Set-Cookie",
+    `${AUTH_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`
+  );
+  return res.json({ success: true });
+});
 async function requireAuthUser(req, res) {
-  const user = await verifyBearerFirebaseUser(req.headers.authorization);
+  const user = await verifyRequestAuthUser(req.headers);
   if (!user) {
     res.status(401).json({
-      error: "Authentication required. Please sign in with your verified Google account to perform billing actions.",
+      error: "Authentication required. Please sign in with your verified account to perform billing actions.",
       code: "AUTH_REQUIRED"
     });
     return null;
@@ -10419,17 +11143,17 @@ async function requireAuthUser(req, res) {
   return user;
 }
 async function requireAdminUser(req, res) {
-  const user = await verifyBearerFirebaseUser(req.headers.authorization);
+  const user = await verifyRequestAuthUser(req.headers);
   if (!user) {
     res.status(401).json({
-      error: "Administrator authentication required. Please sign in with Google.",
+      error: "Administrator authentication required. Please sign in with your verified owner account.",
       code: "AUTH_REQUIRED"
     });
     return null;
   }
   if (!user.isAdmin) {
     res.status(403).json({
-      error: "Access denied. Administrator privileges required.",
+      error: "Access denied. Owner administrator privileges required.",
       code: "ADMIN_FORBIDDEN"
     });
     return null;
@@ -10485,7 +11209,7 @@ app.get("/api/subscription/status", async (req, res) => {
   try {
     const [plansList, gateways] = await Promise.all([getPlanCatalog(), Promise.resolve(getPaymentGatewaysStatus())]);
     const plansMap = Object.fromEntries(plansList.map((p) => [p.id, p]));
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     if (!authUser) {
       const now = Date.now();
@@ -10493,6 +11217,8 @@ app.get("/api/subscription/status", async (req, res) => {
       return res.json({
         success: true,
         authenticated: false,
+        isAdmin: false,
+        user: null,
         subscription: {
           userId: "guest",
           plan: "free",
@@ -10526,6 +11252,15 @@ app.get("/api/subscription/status", async (req, res) => {
     res.json({
       success: true,
       authenticated: true,
+      isAdmin: Boolean(authUser.isAdmin),
+      user: {
+        uid: authUser.uid,
+        email: authUser.email,
+        name: authUser.name,
+        emailVerified: authUser.emailVerified,
+        isAdmin: Boolean(authUser.isAdmin),
+        authMethod: authUser.authMethod
+      },
       subscription: {
         ...subscription,
         renewalDate: new Date(subscription.expiryDateMs).toISOString().split("T")[0]
@@ -10541,7 +11276,7 @@ app.get("/api/subscription/status", async (req, res) => {
 });
 app.get("/api/usage/daily", async (req, res) => {
   try {
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     let planId = "free";
     if (authUser) {
@@ -10564,7 +11299,7 @@ app.get("/api/usage/daily", async (req, res) => {
   }
 });
 app.get("/api/credits", async (req, res) => {
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   if (!authUser) {
     return res.json({
       success: true,
@@ -10636,7 +11371,7 @@ app.post("/api/payment/create-order", async (req, res) => {
         code: "DUPLICATE_ORDER_IN_PROGRESS"
       });
     }
-    const localOrderId = `ord_${Date.now()}_${crypto10.randomBytes(5).toString("hex")}`;
+    const localOrderId = `ord_${Date.now()}_${crypto12.randomBytes(5).toString("hex")}`;
     const gatewayResult = await createGatewayOrder({
       gateway: validGateway,
       orderId: localOrderId,
@@ -11445,10 +12180,8 @@ app.post("/api/chat", async (req, res) => {
     }
     let memoryCallerUid = null;
     let verifiedAuthUser = null;
-    if (req.headers.authorization) {
-      verifiedAuthUser = await verifyBearerFirebaseUser(req.headers.authorization).catch(() => null);
-      if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
-    }
+    verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+    if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
     if (!memoryCallerUid) {
       const rawSess = req.headers["x-kyron-session-id"];
       const sess = typeof rawSess === "string" ? rawSess.trim() : "";
@@ -12959,7 +13692,7 @@ app.get("/api/voice/models", async (_req, res) => {
 });
 app.get("/api/voice/preferences", async (req, res) => {
   try {
-    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const authUser = await verifyRequestAuthUser(req.headers);
     const { preferences, isStored } = await getUserVoicePreferencesWithMeta(authUser?.uid || "guest");
     res.json({ success: true, authenticated: Boolean(authUser), isStored, preferences });
   } catch (err) {
@@ -13008,7 +13741,7 @@ app.post("/api/voice/preview", async (req, res) => {
     const resolvedVoiceId = matched?.id || targetVoiceId;
     const resolvedGender = matched?.gender || gender || (resolvedVoiceId.includes("Fenrir") ? "male" : "female");
     const sampleText = typeof text === "string" && text.trim() || matched?.samplePreviewText || (resolvedGender === "male" ? "\u0928\u092E\u0938\u094D\u0924\u0947! \u092E\u0948\u0902 \u0906\u092A\u0915\u093E KYRON \u0935\u0949\u0907\u0938 \u0905\u0938\u093F\u0938\u094D\u091F\u0947\u0902\u091F \u0939\u0942\u0901\u0964 Let us talk naturally in Hindi, Hinglish, or English\u2014aaj main aapki kya madad karoon?" : "\u0928\u092E\u0938\u094D\u0924\u0947! \u092E\u0948\u0902 \u0906\u092A\u0915\u0940 KYRON \u0935\u0949\u0907\u0938 \u0938\u093E\u0925\u0940 \u0939\u0942\u0901\u0964 Tell me what is on your mind, aaj hum kis topic par baat karein?");
-    const previewCacheKey = crypto10.createHash("sha256").update(`preview:${resolvedVoiceId}:${resolvedGender}:${lang}:${tone}:${sampleText}`).digest("hex");
+    const previewCacheKey = crypto12.createHash("sha256").update(`preview:${resolvedVoiceId}:${resolvedGender}:${lang}:${tone}:${sampleText}`).digest("hex");
     const cachedEntry = ttsAudioCache.get(previewCacheKey);
     if (cachedEntry?.audioUrl) {
       quotaManager.recordTtsSuccess(cachedEntry.providerUsed, cachedEntry.modelUsed || null, { cached: true });
@@ -13077,7 +13810,7 @@ app.post("/api/voice/preview", async (req, res) => {
 });
 app.post("/api/tts", async (req, res) => {
   const startedAt = Date.now();
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   const uid = authUser?.uid || "guest";
   try {
     const {
@@ -13098,7 +13831,7 @@ app.post("/api/tts", async (req, res) => {
     }
     quotaManager.recordTtsRequest();
     const requestedVoiceId = voiceId || voiceName || "gemini:Kore";
-    const cacheKey = crypto10.createHash("sha256").update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ""}_${gender || ""}_${lang}_${tone}_${speed}_${pitch}`).digest("hex");
+    const cacheKey = crypto12.createHash("sha256").update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ""}_${gender || ""}_${lang}_${tone}_${speed}_${pitch}`).digest("hex");
     let currentWalletBalance;
     if (authUser) {
       const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin).catch(
@@ -13156,7 +13889,7 @@ app.post("/api/tts", async (req, res) => {
     const remainingCredits = currentWalletBalance;
     if (!joinedExisting) {
       await logVoiceUsageEvent({
-        usageId: `vuse_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+        usageId: `vuse_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
         userId: uid,
         providerId: entry.providerUsed,
         voiceId: entry.voiceIdUsed,
@@ -13188,7 +13921,7 @@ app.post("/api/tts", async (req, res) => {
     const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
     console.warn("[TTS] Synthesis unavailable:", reason);
     await logVoiceUsageEvent({
-      usageId: `vuse_err_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_err_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: req.body?.provider || "unknown",
       voiceId: req.body?.voiceId || req.body?.voiceName || "unknown",
@@ -13220,7 +13953,7 @@ app.post("/api/tts", async (req, res) => {
 });
 app.post("/api/tts/stream", async (req, res) => {
   const startedAt = Date.now();
-  const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+  const authUser = await verifyRequestAuthUser(req.headers);
   const uid = authUser?.uid || "guest";
   const {
     text,
@@ -13261,7 +13994,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const fallbackByGender = gender === "male" ? "gemini:Fenrir" : "gemini:Kore";
     const requestedVoice = voiceId || (gender ? fallbackByGender : voiceName) || "gemini:Kore";
     const requestedProv = provider || (requestedVoice.includes(":") ? requestedVoice.split(":")[0] : "gemini");
-    const streamCacheKey = crypto10.createHash("sha256").update(
+    const streamCacheKey = crypto12.createHash("sha256").update(
       `stream:${text.slice(0, 1800)}:${requestedVoice}:${requestedProv}:${gender || ""}:${lang}:${tone}:${speed}:${pitch}`
     ).digest("hex");
     const cachedStream = ttsAudioCache.get(streamCacheKey);
@@ -13374,7 +14107,7 @@ app.post("/api/tts/stream", async (req, res) => {
         const remainingCredits2 = currentWalletBalance;
         const deducted2 = 0;
         await logVoiceUsageEvent({
-          usageId: `vuse_str_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+          usageId: `vuse_str_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
           userId: uid,
           providerId: "gemini",
           voiceId: `gemini:${chosenVoice}`,
@@ -13423,7 +14156,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const remainingCredits = currentWalletBalance;
     const deducted = 0;
     await logVoiceUsageEvent({
-      usageId: `vuse_str_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_str_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: result.providerUsed,
       voiceId: result.voiceIdUsed,
@@ -13458,7 +14191,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
     console.warn("[TTS Stream] All cloud TTS providers unavailable:", reason);
     await logVoiceUsageEvent({
-      usageId: `vuse_err_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_err_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: req.body?.provider || "gemini",
       voiceId: req.body?.voiceId || req.body?.voiceName || "unknown",
@@ -13490,16 +14223,16 @@ app.post("/api/tts/stream", async (req, res) => {
   }
 });
 async function resolveAgentCaller(req, res) {
-  if (req.headers.authorization) {
-    const verified = await verifyBearerFirebaseUser(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({
-        error: "Invalid or expired authentication token. Please sign in again.",
-        code: "AUTH_REQUIRED"
-      });
-      return null;
-    }
+  const verified = await verifyRequestAuthUser(req.headers).catch(() => null);
+  if (verified) {
     return { uid: verified.uid, isAuthenticatedUser: true };
+  }
+  if (req.headers.authorization) {
+    res.status(401).json({
+      error: "Invalid or expired authentication token. Please sign in again.",
+      code: "AUTH_REQUIRED"
+    });
+    return null;
   }
   const rawSessionHeader = req.headers["x-kyron-session-id"];
   const sessionId = typeof rawSessionHeader === "string" ? rawSessionHeader.trim() : "";

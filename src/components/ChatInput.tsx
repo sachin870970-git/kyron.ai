@@ -13,8 +13,18 @@ import {
   BookOpen,
   Palette,
   Bot,
+  Plus,
+  Radio,
+  Image as ImageIcon,
+  Film,
+  Scissors,
+  Orbit,
+  Calculator,
+  Brain,
+  Lock,
+  Crown,
 } from 'lucide-react';
-import { AIMode, Attachment } from '../types';
+import { AIMode, Attachment, WorkspaceTab } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
 import { useNeuralVoice } from '../hooks/useNeuralVoice';
 import { AdvancedMicButton, MicButtonState } from './AdvancedMicButton';
@@ -27,6 +37,9 @@ interface ChatInputProps {
   currentMode: AIMode;
   onModeChange: (mode: AIMode) => void;
   onOpenVoiceModal?: () => void;
+  activeWorkspaceTab?: WorkspaceTab;
+  onSelectWorkspaceTab?: (tab: WorkspaceTab) => void;
+  onOpenSubscription?: () => void;
 }
 
 const SUPPORTED_MODES: {
@@ -45,6 +58,29 @@ const SUPPORTED_MODES: {
   { id: 'study', label: 'Study', title: 'Study Mode: Step-by-step tutoring & quizzes', icon: BookOpen },
 ];
 
+const MOBILE_SPEECH_LANGUAGES = [
+  { code: 'en-US', short: 'EN', label: 'English (US)' },
+  { code: 'hi-IN', short: 'HI', label: 'Hindi' },
+  { code: 'en-GB', short: 'UK', label: 'English (UK)' },
+  { code: 'es-ES', short: 'ES', label: 'Spanish' },
+  { code: 'fr-FR', short: 'FR', label: 'French' },
+];
+
+const MOBILE_STUDIOS: {
+  id: WorkspaceTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  accent: string;
+}[] = [
+  { id: 'image-studio', label: 'Image Studio', icon: ImageIcon, accent: 'text-rose-500' },
+  { id: 'video-studio', label: 'Video Studio', icon: Film, accent: 'text-violet-500' },
+  { id: 'video-editor', label: 'Video Editor', icon: Scissors, accent: 'text-fuchsia-500' },
+  { id: 'multiverse', label: 'Multiverse Lab', icon: Orbit, accent: 'text-cyan-500' },
+  { id: 'scientific-engine', label: 'Scientific Engine', icon: Calculator, accent: 'text-emerald-500' },
+  { id: 'memory-center', label: 'Memory Center', icon: Brain, accent: 'text-indigo-500' },
+  { id: 'privacy-center', label: 'Privacy Vault', icon: Lock, accent: 'text-amber-500' },
+];
+
 export const ChatInput: React.FC<ChatInputProps> = ({
   onSendMessage,
   isLoading,
@@ -52,11 +88,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   currentMode,
   onModeChange,
   onOpenVoiceModal,
+  activeWorkspaceTab,
+  onSelectWorkspaceTab,
+  onOpenSubscription,
 }) => {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedLang, setSelectedLang] = useState('en-US');
+  const [isMobileToolsOpen, setIsMobileToolsOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -88,6 +128,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     ? 'thinking'
     : speechStatus === 'requesting_permission'
     ? 'requesting_permission'
+    : speechStatus === 'paused'
+    ? 'paused'
     : speechStatus === 'processing'
     ? 'processing'
     : isListening
@@ -97,7 +139,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`;
+      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 180)}px`;
     }
   }, [input]);
 
@@ -188,8 +230,24 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     }
   };
 
+  const activeModeMeta = SUPPORTED_MODES.find(
+    (m) => m.id === currentMode && m.id !== 'immediate' && m.id !== 'standard'
+  );
+  const ActiveModeIcon = activeModeMeta?.icon;
+
   return (
-    <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 pb-3 pb-safe">
+    <div className="w-full max-w-4xl mx-auto px-2.5 sm:px-4 pb-2.5 sm:pb-3 pb-safe">
+      {/* Hidden shared file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="image/*,.pdf,.txt,.js,.jsx,.ts,.tsx,.json,.csv,.py,.md,.html,.css,.sql,.xml,.yaml,.yml"
+        onChange={handleFileUpload}
+        className="hidden"
+        id="file-upload-input"
+      />
+
       {/* Error Banners (Speech or Upload Validation) */}
       {(speechError || uploadError) && (
         <div className="mb-2 p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between shadow-sm">
@@ -203,7 +261,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               setUploadError(null);
               if (speechError) stopListening();
             }}
-            className="text-xs text-rose-600 dark:text-rose-300 hover:underline ml-3 whitespace-nowrap cursor-pointer"
+            className="text-xs text-rose-600 dark:text-rose-300 hover:underline ml-3 whitespace-nowrap cursor-pointer min-h-[32px] px-1"
           >
             Dismiss
           </button>
@@ -213,15 +271,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/95 shadow-lg dark:shadow-2xl transition-all focus-within:border-violet-500 focus-within:ring-2 focus-within:ring-violet-500/20 relative">
         {/* Active Voice Dictation Banner */}
         {isListening && (
-          <div className="flex items-center justify-between px-4 py-2 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-500/30 rounded-t-2xl">
-            <div className="flex items-center gap-2.5">
-              <span className="w-2 h-2 rounded-full bg-rose-500" />
-              <span className="text-xs font-medium text-rose-700 dark:text-rose-300">
-                Listening... Speak your message
+          <div className="flex items-center justify-between px-3 sm:px-4 py-2 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-500/30 rounded-t-2xl">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+              <span className="text-xs font-medium text-rose-700 dark:text-rose-300 truncate">
+                {speechStatus === 'processing' ? 'Transcribing audio...' : 'Listening... Speak your message'}
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               {interimTranscript && (
                 <span className="text-[11px] text-rose-600/80 dark:text-rose-300/80 italic max-w-xs truncate hidden sm:inline">
                   "{interimTranscript}"
@@ -230,7 +288,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               <button
                 type="button"
                 onClick={() => stopListening()}
-                className="px-2.5 py-1 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-500 transition-colors cursor-pointer"
+                className="px-3 py-1 min-h-[34px] rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-500 transition-colors cursor-pointer"
               >
                 Stop
               </button>
@@ -240,7 +298,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
         {/* Attachment Previews */}
         {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 p-3 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex flex-wrap gap-2 p-2.5 sm:p-3 border-b border-slate-200 dark:border-slate-800">
             {attachments.map((att) => (
               <div
                 key={att.id}
@@ -260,7 +318,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   type="button"
                   onClick={() => removeAttachment(att.id)}
                   aria-label={`Remove ${att.name}`}
-                  className="p-0.5 rounded-full hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                  className="p-1 rounded-full hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -285,30 +343,56 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               : currentMode === 'code'
               ? 'Ask for code, debugging, refactoring, or architecture...'
               : currentMode === 'agent'
-              ? 'Describe a multi-step goal for KYRON Autonomous Agent to plan, execute & verify...'
+              ? 'Describe a multi-step goal for KYRON Autonomous Agent...'
               : currentMode === 'creative'
-              ? 'Brainstorm stories, scripts, concepts, or persuasive writing...'
+              ? 'Brainstorm stories, scripts, or concepts...'
               : currentMode === 'study'
-              ? 'Ask to learn a topic step-by-step or request a practice quiz...'
-              : 'Message KYRON AI... (English, Hindi, Hinglish, images, PDFs, or code files)'
+              ? 'Ask to learn a topic step-by-step or request a quiz...'
+              : 'Message KYRON AI...'
           }
           rows={1}
           aria-label="Prompt input"
-          className="w-full bg-transparent px-4 pt-3 pb-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 outline-none resize-none min-h-[48px] max-h-[200px]"
+          className="w-full bg-transparent px-3.5 sm:px-4 pt-3 pb-1.5 text-[15px] sm:text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 outline-none resize-none min-h-[46px] max-h-[180px]"
         />
 
         {/* Controls Bar */}
-        <div className="flex items-center justify-between gap-2 px-2.5 sm:px-3 pb-2.5 pt-1">
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept="image/*,.pdf,.txt,.js,.jsx,.ts,.tsx,.json,.csv,.py,.md,.html,.css,.sql,.xml,.yaml,.yml"
-              onChange={handleFileUpload}
-              className="hidden"
-              id="file-upload-input"
-            />
+        <div className="flex items-center justify-between gap-2 px-2 sm:px-3 pb-2 pt-1">
+          {/* Mobile Clean Essential Controls (< 768px) */}
+          <div className="flex md:hidden items-center gap-1.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={() => setIsMobileToolsOpen(true)}
+              aria-label="Open attachments, AI modes, and tools"
+              title="Attachments, AI Modes & Tools"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors shrink-0 cursor-pointer"
+            >
+              <Plus className="w-5 h-5" />
+            </button>
+
+            {activeModeMeta && ActiveModeIcon && (
+              <div className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 min-h-[36px] rounded-xl bg-violet-600/12 dark:bg-violet-600/25 border border-violet-500/35 text-violet-700 dark:text-violet-200 text-xs font-semibold min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setIsMobileToolsOpen(true)}
+                  className="inline-flex items-center gap-1.5 truncate cursor-pointer"
+                >
+                  <ActiveModeIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{activeModeMeta.label}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onModeChange('immediate')}
+                  aria-label={`Reset ${activeModeMeta.label} mode`}
+                  className="p-1 rounded-lg hover:bg-violet-500/20 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Desktop Full Controls (>= 768px) */}
+          <div className="hidden md:flex items-center gap-1.5 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -359,15 +443,40 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="hidden sm:inline">{m.label}</span>
+                    <span>{m.label}</span>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Send / Stop button */}
-          <div className="shrink-0">
+          {/* Right Essential Actions: Mobile Mic + Send/Stop */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="md:hidden">
+              <AdvancedMicButton
+                compactMobile={true}
+                state={micButtonState}
+                audioLevel={audioLevel}
+                onClick={() => {
+                  unlockSpeech();
+                  toggleListening(input);
+                }}
+                onOpenVoiceHub={() => {
+                  unlockSpeech();
+                  onOpenVoiceModal?.();
+                }}
+                errorDetails={errorDetails}
+                onRetryPermission={async () => {
+                  unlockSpeech();
+                  await requestPermission();
+                  startListening(input);
+                }}
+                selectedLang={selectedLang}
+                onSelectLang={(lang) => setSelectedLang(lang)}
+                onStopSpeaking={() => stopSpeaking()}
+              />
+            </div>
+
             {isLoading ? (
               <button
                 type="button"
@@ -401,6 +510,196 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       <p className="hidden sm:block text-center text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-sans">
         Verify critical facts and citations. Press Enter to send or Ctrl+M for voice dictation.
       </p>
+
+      {/* Mobile Categorized Tools, Modes & Studios Bottom Sheet */}
+      {isMobileToolsOpen && (
+        <div
+          className="fixed inset-0 z-50 md:hidden flex items-end justify-center bg-black/60 backdrop-blur-sm"
+          onClick={() => setIsMobileToolsOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chat tools and AI modes"
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shadow-2xl p-4 pb-6 max-h-[84dvh] overflow-y-auto space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Drag handle & Header */}
+            <div className="flex flex-col items-center">
+              <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mb-3" />
+              <div className="w-full flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Tools, Modes &amp; Voice
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setIsMobileToolsOpen(false)}
+                  aria-label="Close tools menu"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* 1. Attachments */}
+            <section>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                Attachments
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMobileToolsOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-sm font-medium text-slate-800 dark:text-slate-100 cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Paperclip className="w-4 h-4 text-violet-600 dark:text-cyan-400" />
+                  <span>Upload Image, PDF, or Code File</span>
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Max 15MB</span>
+              </button>
+            </section>
+
+            {/* 2. AI Modes */}
+            <section>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  AI Modes
+                </p>
+                {currentMode !== 'immediate' && currentMode !== 'standard' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onModeChange('immediate');
+                      setIsMobileToolsOpen(false);
+                    }}
+                    className="text-xs font-medium text-violet-600 dark:text-cyan-400 cursor-pointer"
+                  >
+                    Default Chat
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {SUPPORTED_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
+                  const Icon = m.icon;
+                  const active = currentMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        onModeChange(active ? 'immediate' : m.id);
+                        setIsMobileToolsOpen(false);
+                      }}
+                      className={`min-h-[46px] px-3 py-2 rounded-2xl border flex items-center gap-2.5 text-left text-xs font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-violet-600 border-violet-500 text-white shadow-sm'
+                          : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{m.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 3. Voice & Speech Language */}
+            <section className="space-y-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Voice &amp; Speech Language
+              </p>
+              {onOpenVoiceModal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockSpeech();
+                    setIsMobileToolsOpen(false);
+                    onOpenVoiceModal();
+                  }}
+                  className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl bg-cyan-600/12 dark:bg-cyan-600/20 border border-cyan-500/35 flex items-center justify-between text-xs font-semibold text-cyan-800 dark:text-cyan-200 cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Radio className="w-4 h-4 text-cyan-500" />
+                    <span>Open Live Voice Conversation Studio</span>
+                  </span>
+                  <span className="text-[10px] font-mono uppercase">Free</span>
+                </button>
+              )}
+
+              <div className="flex flex-wrap gap-1.5">
+                {MOBILE_SPEECH_LANGUAGES.map((l) => {
+                  const active = selectedLang === l.code;
+                  return (
+                    <button
+                      key={l.code}
+                      type="button"
+                      onClick={() => setSelectedLang(l.code)}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-violet-600 border-violet-500 text-white'
+                          : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {l.short} · {l.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 4. Workspaces & Plans */}
+            {onSelectWorkspaceTab && (
+              <section className="space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Studios &amp; Workspace
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {MOBILE_STUDIOS.map((st) => {
+                    const Icon = st.icon;
+                    const active = activeWorkspaceTab === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectWorkspaceTab(st.id);
+                          setIsMobileToolsOpen(false);
+                        }}
+                        className={`min-h-[44px] px-3 py-2 rounded-2xl border flex items-center gap-2 text-xs font-medium cursor-pointer ${
+                          active
+                            ? 'bg-violet-600/15 border-violet-500/40 text-violet-700 dark:text-violet-200 font-semibold'
+                            : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        <Icon className={`w-4 h-4 shrink-0 ${st.accent}`} />
+                        <span className="truncate">{st.label}</span>
+                      </button>
+                    );
+                  })}
+                  {onOpenSubscription && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileToolsOpen(false);
+                        onOpenSubscription();
+                      }}
+                      className="min-h-[44px] px-3 py-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300 cursor-pointer"
+                    >
+                      <Crown className="w-4 h-4 shrink-0 text-amber-500" />
+                      <span className="truncate">Plans &amp; Usage</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

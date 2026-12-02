@@ -32,10 +32,9 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerifiedUser() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        (request.auth.token.email is string && request.auth.token.email == 'kumarsachin870970@gmail.com')
-      );
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.trim().lower() == 'kumarsachin870970@gmail.com';
     }
 
     function isValidUserPublic(data, userId) {

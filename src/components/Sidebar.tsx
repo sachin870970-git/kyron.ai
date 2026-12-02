@@ -206,7 +206,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div
         key={session.id}
         onClick={() => !isEditing && handleSessionClick(session.id)}
-        className={`group relative flex items-center justify-between px-2.5 py-2 rounded-xl text-left cursor-pointer transition-colors ${
+        className={`group relative flex items-center justify-between min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-xl text-left cursor-pointer transition-colors ${
           isActive
             ? 'bg-violet-600/12 dark:bg-violet-600/20 text-violet-900 dark:text-white border border-violet-300 dark:border-violet-500/40'
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-900/80 border border-transparent'
@@ -226,7 +226,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onChange={(e) => setEditingTitle(e.target.value)}
                 onBlur={() => saveEditing(session.id)}
                 autoFocus
-                className="w-full bg-white dark:bg-slate-900 border border-violet-500 rounded px-1.5 py-0.5 text-xs text-slate-900 dark:text-white focus:outline-none"
+                className="w-full bg-white dark:bg-slate-900 border border-violet-500 rounded px-1.5 py-1 text-xs text-slate-900 dark:text-white focus:outline-none"
               />
             </form>
           ) : (
@@ -241,20 +241,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               e.stopPropagation();
               onTogglePin(session.id);
             }}
-            className={`p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer ${
+            className={`p-2 md:p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer ${
               session.isPinned ? 'text-amber-500' : 'text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
             title={session.isPinned ? 'Unpin' : 'Pin chat'}
           >
-            <Pin className="w-3 h-3" />
+            <Pin className="w-3.5 h-3.5 md:w-3 md:h-3" />
           </button>
           <button
             type="button"
             onClick={(e) => startEditing(session, e)}
-            className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            className="p-2 md:p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
             title="Rename chat"
           >
-            <Edit2 className="w-3 h-3" />
+            <Edit2 className="w-3.5 h-3.5 md:w-3 md:h-3" />
           </button>
           <button
             type="button"
@@ -262,10 +262,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               e.stopPropagation();
               onDeleteSession(session.id);
             }}
-            className="p-1.5 rounded hover:bg-rose-500/15 text-slate-400 hover:text-rose-500 cursor-pointer"
+            className="p-2 md:p-1.5 rounded hover:bg-rose-500/15 text-slate-400 hover:text-rose-500 cursor-pointer"
             title="Delete chat"
           >
-            <Trash2 className="w-3 h-3" />
+            <Trash2 className="w-3.5 h-3.5 md:w-3 md:h-3" />
           </button>
         </div>
       </div>
@@ -393,7 +393,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             onClick={onToggleOpen}
             aria-label="Collapse sidebar"
-            className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+            className="min-w-[42px] min-h-[42px] md:min-w-0 md:min-h-0 flex items-center justify-center p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
             title="Collapse sidebar"
           >
             <ChevronLeft className="w-4 h-4" />
@@ -409,7 +409,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
               if (window.innerWidth < 768) onToggleOpen();
             }}
-            className="w-full min-h-[40px] flex items-center justify-between py-2 px-3.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-sm transition-colors cursor-pointer"
+            className="w-full min-h-[44px] md:min-h-[40px] flex items-center justify-between py-2 px-3.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-sm transition-colors cursor-pointer"
           >
             <div className="flex items-center gap-2">
               <Plus className="w-4 h-4" />
@@ -427,7 +427,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={toggleAiTools}
-              className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+              className="w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
             >
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-violet-600 dark:text-cyan-400" />
@@ -449,7 +449,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       key={tool.id}
                       type="button"
                       onClick={() => handleToolClick(tool.id)}
-                      className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2.5 px-2.5 py-2 md:py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                         isActive
                           ? 'bg-violet-600/15 text-violet-900 dark:text-white font-medium border border-violet-300 dark:border-violet-500/40'
                           : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-900 border border-transparent'
@@ -479,7 +479,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             onModeSelect(m.id);
                             if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
                           }}
-                          className={`flex items-center gap-1.5 p-1.5 rounded-md text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                          className={`min-h-[40px] md:min-h-0 flex items-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                             isModeActive
                               ? 'bg-violet-600/15 dark:bg-violet-600/30 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-500/40 font-semibold'
                               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-900'
@@ -581,7 +581,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={onOpenSubscription}
-              className="w-full flex items-center justify-between p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/50 transition-colors text-left cursor-pointer"
+              className="w-full min-h-[44px] md:min-h-0 flex items-center justify-between p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/50 transition-colors text-left cursor-pointer"
             >
               <div className="flex items-center gap-2 min-w-0">
                 <Crown className="w-4 h-4 text-amber-500 shrink-0" />
@@ -599,7 +599,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+              className="min-h-[42px] md:min-h-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-900 transition-colors cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />
               <span>Settings</span>
@@ -609,7 +609,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={onOpenAdmin}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-rose-600 dark:text-rose-300 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                className="min-h-[42px] md:min-h-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-rose-600 dark:text-rose-300 hover:bg-rose-500/10 transition-colors cursor-pointer"
               >
                 <ShieldAlert className="w-3.5 h-3.5" />
                 <span>Admin</span>

@@ -3,10 +3,11 @@ import { initializeApp, getApps, cert, applicationDefault, type App } from 'fire
 import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import { getAuth, Auth } from 'firebase-admin/auth';
 import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
+import { verifyOtpSessionToken } from '../server/otp-session.ts';
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
-export const AUTHORIZED_ADMIN_EMAILS = new Set(['kumarsachin870970@gmail.com']);
+export const AUTH_SESSION_COOKIE_NAME = 'kyron_auth_session';
 
 let adminApp: App | null = null;
 let adminDb: Firestore | null = null;
@@ -16,6 +17,49 @@ let firestoreAvailable: boolean | null = null;
 // Cached Google public X.509 certs for fallback Firebase JWT signature verification on serverless hosts
 let cachedCerts: Record<string, string> = {};
 let certsExpireAt = 0;
+
+export const AUTHORIZED_OWNER_EMAIL = 'kumarsachin870970@gmail.com';
+
+export function normalizeAuthEmail(email?: string | null): string {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+/**
+ * Returns owner-configured admin UIDs strictly from server environment variable ADMIN_UIDS (kept for compatibility).
+ */
+export function getAuthorizedAdminUids(): Set<string> {
+  const raw = process.env.ADMIN_UIDS || '';
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith('otp_'))
+  );
+}
+
+/**
+ * Strictly checks whether a cryptographically verified Firebase user is the authorized owner:
+ * 1. Must be authenticated via Firebase Auth (Email OTP never qualifies).
+ * 2. Must have Firebase email_verified === true.
+ * 3. Normalized email (trimmed + lowercased) must exactly match AUTHORIZED_OWNER_EMAIL.
+ */
+export async function checkIsOwnerAdmin(params: {
+  uid?: string;
+  email?: string | null;
+  emailVerified: boolean;
+  authMethod: 'firebase' | 'email_otp';
+}): Promise<boolean> {
+  if (params.authMethod !== 'firebase' || !params.emailVerified) {
+    return false;
+  }
+
+  const normalizedEmail = normalizeAuthEmail(params.email);
+  if (!normalizedEmail || normalizedEmail !== AUTHORIZED_OWNER_EMAIL) {
+    return false;
+  }
+
+  return true;
+}
 
 function initAdminApp(): App {
   if (adminApp) return adminApp;
@@ -140,14 +184,23 @@ async function verifyFirebaseJwtWithGoogleCerts(idToken: string): Promise<Verifi
   const isValid = verifier.verify(certPem, signatureBytes);
   if (!isValid) return null;
 
-  const email = typeof payload.email === 'string' ? payload.email : '';
+  const rawEmail = typeof payload.email === 'string' ? payload.email : '';
+  const email = normalizeAuthEmail(rawEmail);
   const emailVerified = Boolean(payload.email_verified);
+  const isAdmin = await checkIsOwnerAdmin({
+    uid: payload.sub,
+    email,
+    emailVerified,
+    authMethod: 'firebase',
+  });
+
   return {
     uid: payload.sub,
     email,
     emailVerified,
     name: typeof payload.name === 'string' ? payload.name : email.split('@')[0] || 'User',
-    isAdmin: emailVerified && AUTHORIZED_ADMIN_EMAILS.has(email.toLowerCase()),
+    isAdmin,
+    authMethod: 'firebase',
   };
 }
 
@@ -157,29 +210,74 @@ export interface VerifiedAuthUser {
   emailVerified: boolean;
   name: string;
   isAdmin: boolean;
+  authMethod: 'firebase' | 'email_otp';
+}
+
+export function extractAuthTokenFromCookie(cookieHeader?: string): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    if (key === AUTH_SESSION_COOKIE_NAME) {
+      const val = pair.slice(idx + 1).trim();
+      if (!val) return null;
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
 }
 
 /**
- * Cryptographically verifies the Firebase ID token from Authorization: Bearer <token>.
- * Never trusts client-supplied userId/email for privileged operations.
+ * Cryptographically verifies either:
+ * 1) A server-signed Email OTP session token (`kyron_otp_v1.<payload>.<sig>`), or
+ * 2) A Firebase ID token from Authorization: Bearer <token>.
+ * Never trusts client-supplied roles, emails, or headers.
  */
 export async function verifyBearerFirebaseUser(authHeader?: string): Promise<VerifiedAuthUser | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
-  if (!token || token.split('.').length !== 3) return null;
+  if (!token) return null;
+
+  if (token.startsWith('kyron_otp_v1.')) {
+    const otpPayload = verifyOtpSessionToken(token);
+    if (!otpPayload) return null;
+    return {
+      uid: otpPayload.sub,
+      email: otpPayload.email,
+      emailVerified: true,
+      name: otpPayload.name,
+      isAdmin: false, // Owner Admin strictly requires verified Firebase UID in ADMIN_UIDS
+      authMethod: 'email_otp',
+    };
+  }
+
+  if (token.split('.').length !== 3) return null;
 
   try {
     const auth = getAdminAuth();
     if (auth) {
       const decoded = await auth.verifyIdToken(token, false);
-      const email = decoded.email || '';
+      const email = normalizeAuthEmail(decoded.email || '');
       const emailVerified = Boolean(decoded.email_verified);
+      const isAdmin = await checkIsOwnerAdmin({
+        uid: decoded.uid,
+        email,
+        emailVerified,
+        authMethod: 'firebase',
+      });
       return {
         uid: decoded.uid,
         email,
         emailVerified,
         name: (decoded as any).name || email.split('@')[0] || 'User',
-        isAdmin: emailVerified && AUTHORIZED_ADMIN_EMAILS.has(email.toLowerCase()),
+        isAdmin,
+        authMethod: 'firebase',
       };
     }
   } catch {
@@ -191,4 +289,19 @@ export async function verifyBearerFirebaseUser(authHeader?: string): Promise<Ver
   } catch {
     return null;
   }
+}
+
+export async function verifyRequestAuthUser(headers: {
+  authorization?: string;
+  cookie?: string;
+}): Promise<VerifiedAuthUser | null> {
+  if (headers.authorization) {
+    const bearerUser = await verifyBearerFirebaseUser(headers.authorization);
+    if (bearerUser) return bearerUser;
+  }
+  const cookieToken = extractAuthTokenFromCookie(headers.cookie);
+  if (cookieToken) {
+    return verifyBearerFirebaseUser(`Bearer ${cookieToken}`);
+  }
+  return null;
 }
