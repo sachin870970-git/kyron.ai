@@ -10,7 +10,7 @@ await build({
   outfile: path.join(rootDir, 'api/_app.mjs'),
   bundle: true,
   platform: 'node',
-  target: 'node20',
+  target: 'node24',
   format: 'esm',
   packages: 'external',
   sourcemap: false,

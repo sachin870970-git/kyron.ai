@@ -142,6 +142,13 @@
         "autoPlay": {
           "type": "boolean"
         },
+        "subtitlesEnabled": {
+          "type": "boolean"
+        },
+        "subtitleLanguage": {
+          "type": "string",
+          "enum": ["english", "hindi", "hinglish", "auto"]
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -701,6 +708,36 @@
         "defaultRetentionDays",
         "updatedAt"
       ]
+    },
+    "DailyUsageRecord": {
+      "title": "DailyUsageRecord",
+      "description": "Server-authoritative UTC daily message usage counter per user or workspace session",
+      "type": "object",
+      "properties": {
+        "usageId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "utcDate": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "used": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["usageId", "userId", "utcDate", "used", "updatedAt"]
     }
   },
   "firestore": {
@@ -763,6 +800,10 @@
     "/memory_settings/{userId}": {
       "schema": { "$ref": "#/entities/MemorySettings" },
       "description": "Per-user persistent memory privacy and retention settings"
+    },
+    "/daily_usage/{usageId}": {
+      "schema": { "$ref": "#/entities/DailyUsageRecord" },
+      "description": "Server-authoritative UTC daily chat usage counts"
     }
   }
 }

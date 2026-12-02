@@ -49,41 +49,41 @@ const FALLBACK_DISPLAY_PLANS: PlanCatalogEntry[] = [
     id: 'free',
     name: 'Free Starter',
     badge: 'Starter Tier',
-    description: 'Essential AI chat, Hindi voice preview, and starter credits',
+    description: 'Essential AI chat, free Aarav & Kavya Voice Mode, and starter studio credits',
     monthlyPriceINR: 0,
     yearlyPriceINR: 0,
     monthlyPriceUSD: 0,
     yearlyPriceUSD: 0,
     monthlyCredits: 100,
-    dailyMessageLimit: 30,
-    maxResolution: 'Standard HD',
-    voiceQuality: 'Standard Neural',
+    dailyMessageLimit: 50,
+    maxResolution: '1080p',
+    voiceQuality: 'Free Aarav & Kavya Voice Mode',
     features: [
-      '30 daily AI messages',
-      '100 monthly voice & AI credits',
-      'Hindi, English & Hinglish chat',
-      'Standard AI voice preview',
+      'Voice Mode (Aarav & Kavya) included 100% Free',
+      '100 monthly AI & creative studio credits',
+      '50 daily chat requests',
+      'Hindi, English & Hinglish multilingual interaction',
     ],
     isActive: true,
   },
   {
     id: 'basic',
     name: 'Basic Explorer',
-    badge: 'Value Entry',
-    description: 'Natural Indian Hindi & English voice conversation with 1,500 credits',
-    monthlyPriceINR: 299,
-    yearlyPriceINR: 2990,
-    monthlyPriceUSD: 4,
-    yearlyPriceUSD: 40,
+    badge: 'Value',
+    description: 'More daily AI requests, 1,500 studio credits & 2K image creation',
+    monthlyPriceINR: 399,
+    yearlyPriceINR: 3990,
+    monthlyPriceUSD: 5,
+    yearlyPriceUSD: 50,
     monthlyCredits: 1500,
-    dailyMessageLimit: 250,
-    maxResolution: '2K HD',
-    voiceQuality: 'HD Indian Multilingual',
+    dailyMessageLimit: 300,
+    maxResolution: '2K',
+    voiceQuality: 'Free Aarav & Kavya HD Streaming',
     features: [
-      '250 daily AI messages',
-      '1,500 monthly voice & studio credits',
-      'Natural Indian Hindi, Hinglish & English TTS',
-      '2K Image Studio generations',
+      '1,500 monthly AI & creative studio credits',
+      '300 daily requests',
+      'Free Aarav & Kavya Voice Mode (no credit cost)',
+      '2K Image Diffusion & Storyboards',
     ],
     isActive: true,
   },
@@ -91,45 +91,41 @@ const FALLBACK_DISPLAY_PLANS: PlanCatalogEntry[] = [
     id: 'pro',
     name: 'Pro Performance',
     badge: 'Most Popular',
-    description: 'Priority low-latency streaming voices, deep reasoning & 4K studios',
+    description: 'High-capacity AI intelligence, deep reasoning & 4K studios',
     monthlyPriceINR: 999,
     yearlyPriceINR: 9990,
-    monthlyPriceUSD: 12,
-    yearlyPriceUSD: 120,
+    monthlyPriceUSD: 19,
+    yearlyPriceUSD: 190,
     monthlyCredits: 6000,
     dailyMessageLimit: 1000,
-    maxResolution: '4K UHD',
-    voiceQuality: 'Studio Neural HD + Streaming',
+    maxResolution: '4K',
+    voiceQuality: 'Free Aarav & Kavya + Multi-Provider Routing',
     features: [
-      '1,000 high-speed daily AI messages',
-      '6,000 monthly voice & AI credits',
-      'Ultra-low latency 24kHz PCM voice streaming',
-      'Multi-provider voice routing & failover',
-      '4K Image Studio & AI Video Studio access',
-      'Verified GST PDF invoices',
+      '6,000 monthly AI & creative studio credits',
+      '1,000 daily high-speed requests',
+      'Deep Reasoning & live Google Search grounding',
+      '4K Image Studio, Video Studio & Invoice Receipts',
     ],
     isActive: true,
   },
   {
     id: 'premium',
     name: 'Premium Sovereign',
-    badge: 'Maximum Power',
-    description: 'Unrestricted flagship reasoning, 25,000 monthly credits & VIP voice routing',
-    monthlyPriceINR: 2499,
-    yearlyPriceINR: 24990,
+    badge: 'Best Value',
+    description: 'Maximum priority AI workloads, 8K studios & commercial receipts',
+    monthlyPriceINR: 1999,
+    yearlyPriceINR: 19990,
     monthlyPriceUSD: 29,
     yearlyPriceUSD: 290,
-    monthlyCredits: 25000,
-    dailyMessageLimit: -1,
-    maxResolution: '8K Master',
-    voiceQuality: 'Master Expressive Studio',
+    monthlyCredits: 18000,
+    dailyMessageLimit: 5000,
+    maxResolution: '8K',
+    voiceQuality: 'Free Ultra HD Voice + Priority Engine',
     features: [
-      'Unlimited daily AI conversations',
-      '25,000 monthly voice & studio credits',
-      'Priority ElevenLabs, Sarvam & Gemini HD voice access',
-      '8K Image Diffusion & multi-track Video Editor',
-      'Multiverse Council & Scientific Engine priority',
-      'Priority verified support & SLA',
+      '18,000 monthly AI & creative studio credits',
+      '5,000 daily priority requests',
+      'Priority routing across active AI & voice providers',
+      'Full 8K Studio, Multiverse Council & Commercial GST Invoices',
     ],
     isActive: true,
   },
@@ -275,6 +271,8 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     : null;
 
   const activeGatewayStatus = gateways.find((g) => g.id === selectedGateway);
+  const hasConfiguredGateway = gateways.some((g) => g.configured);
+  const gatewaysResolved = gateways.length > 0 && !isLoadingData;
 
   const handleSelectPlan = async (tier: PlanTier) => {
     if (tier === subscription.plan) return;
@@ -288,6 +286,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       }
       setConfirmCancelRenewal(true);
       setActiveTab('billing');
+      return;
+    }
+
+    if (!hasConfiguredGateway) {
+      setPaymentError(
+        'No payment gateway credentials are configured on the server yet. Paid checkout is disabled until Razorpay, PhonePe, Cashfree, or Stripe server environment variables are configured.'
+      );
       return;
     }
 
@@ -443,7 +448,14 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         // Load Cashfree v3 SDK dynamically if not present
         await new Promise<void>((resolve, reject) => {
           if ((window as any).Cashfree) return resolve();
+          const existing = document.getElementById('cashfree-sdk-script');
+          if (existing) {
+            existing.addEventListener('load', () => resolve());
+            existing.addEventListener('error', () => reject(new Error('Failed to load Cashfree Checkout SDK')));
+            return;
+          }
           const s = document.createElement('script');
+          s.id = 'cashfree-sdk-script';
           s.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
           s.async = true;
           s.onload = () => resolve();
@@ -723,15 +735,36 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 <span>
                   Supported Gateways:{' '}
-                  {gateways.filter((g) => g.configured).length > 0
+                  {hasConfiguredGateway
                     ? gateways
                         .filter((g) => g.configured)
                         .map((g) => g.name)
                         .join(', ')
-                    : 'Server payment credentials pending setup'}
+                    : isLoadingData
+                    ? 'Checking server gateway configuration...'
+                    : 'Server payment credentials not configured'}
                 </span>
               </div>
             </div>
+
+            {gatewaysResolved && !hasConfiguredGateway && (
+              <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-3">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-amber-100">
+                    Paid Checkout Unavailable — Payment Gateway Credentials Pending Server Setup
+                  </p>
+                  <p className="text-[11px] text-amber-200/85">
+                    Voice Mode (Aarav &amp; Kavya) and standard AI chat remain 100% free. To enable real plan purchases, the server owner must add at least one gateway credential set in deployment environment variables:
+                  </p>
+                  <p className="text-[10px] font-mono text-amber-300/90">
+                    {gateways
+                      .map((g) => `${g.name}: ${g.missingEnvVars.join(' + ')}`)
+                      .join('  •  ')}
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* 4 Primary Tier Cards: Free, Basic, Pro, Premium */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -828,6 +861,15 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         >
                           Current Plan
                         </button>
+                      ) : plan.id !== 'free' && !hasConfiguredGateway ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full py-2.5 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-400 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-75"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>{isLoadingData ? 'Checking Gateways...' : 'Gateway Setup Required'}</span>
+                        </button>
                       ) : (
                         <button
                           type="button"
@@ -891,15 +933,17 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         </div>
                         <button
                           type="button"
-                          disabled={isCurrent}
+                          disabled={isCurrent || !hasConfiguredGateway}
                           onClick={() => handleSelectPlan(plan.id)}
-                          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${
                             isCurrent
                               ? 'bg-slate-800 text-slate-500 cursor-default'
-                              : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30'
+                              : !hasConfiguredGateway
+                              ? 'bg-slate-800/80 text-slate-500 border border-slate-700 cursor-not-allowed'
+                              : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 cursor-pointer'
                           }`}
                         >
-                          {isCurrent ? 'Active' : 'Upgrade'}
+                          {isCurrent ? 'Active' : !hasConfiguredGateway ? 'Unavailable' : 'Upgrade'}
                         </button>
                       </div>
                     );
@@ -929,7 +973,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
                       {subscription.plan === 'free'
-                        ? 'Starter tier — upgrade anytime for higher limits & voice credits'
+                        ? 'Starter tier — Voice Mode (Aarav & Kavya) is free forever; upgrade for higher limits & studio credits'
                         : `Valid through ${subscription.renewalDate} • ${subscription.interval} billing`}
                     </p>
                   </div>
@@ -1127,9 +1171,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               {/* Order Summary */}
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
                 <div className="flex justify-between text-xs text-slate-300">
-                  <span>Plan & Monthly Credits:</span>
+                  <span>Plan & Studio Credits:</span>
                   <span className="font-semibold text-white">
-                    {selectedPlanEntry.name} (+{selectedPlanEntry.monthlyCredits.toLocaleString()} credits)
+                    {selectedPlanEntry.name} (+
+                    {(
+                      selectedPlanEntry.monthlyCredits * (interval === 'yearly' ? 12 : 1)
+                    ).toLocaleString()}{' '}
+                    credits)
                   </span>
                 </div>
                 <div className="flex justify-between text-xs text-slate-300">

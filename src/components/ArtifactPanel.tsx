@@ -20,17 +20,16 @@ interface ArtifactPanelProps {
 }
 
 export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose }) => {
-  if (!artifact) return null;
-
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>(
-    artifact.type === 'html' || artifact.language === 'html' ? 'preview' : 'code'
+    artifact?.type === 'html' || artifact?.language === 'html' ? 'preview' : 'code'
   );
-  const [editableCode, setEditableCode] = useState(artifact.content);
+  const [editableCode, setEditableCode] = useState(artifact?.content ?? '');
   const [isCopied, setIsCopied] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
+    if (!artifact) return;
     setEditableCode(artifact.content);
     if (artifact.type === 'html' || artifact.language === 'html') {
       setActiveTab('preview');
@@ -38,6 +37,8 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({ artifact, onClose 
       setActiveTab('code');
     }
   }, [artifact]);
+
+  if (!artifact) return null;
 
   const handleCopy = () => {
     navigator.clipboard.writeText(editableCode);

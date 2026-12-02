@@ -8,6 +8,11 @@ import type {
 } from '../types/index.ts';
 import { normalizeTextForSpeech } from '../utils/speech-text-normalizer.ts';
 import { getVoiceProviderOverrides } from './db-repository.ts';
+import {
+  quotaManager,
+  computeExponentialBackoffMs,
+  sanitizeErrorForMonitoring,
+} from '../utils/server-quota-manager.ts';
 
 export interface ProviderDefinition {
   id: VoiceProviderId;
@@ -101,16 +106,17 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Kore',
-    name: 'Kore — Kavya (Indian Hindi & Hinglish)',
+    name: 'Kavya — Indian Female (Warm & Sweet)',
     gender: 'female',
     language: 'Hindi / Hinglish / English',
-    languageCode: 'hi-IN',
+    languageCode: 'en-IN',
     accent: 'Indian',
-    style: 'Warm, articulate Indian conversationalist',
-    supportedTones: ['warm', 'professional', 'cheerful', 'calm', 'empathetic'],
+    style: 'Soft, warm, sweet, confident and expressive Indian conversationalist',
+    supportedTones: ['warm', 'cheerful', 'calm', 'empathetic', 'professional'],
     isHindiNative: true,
     supportsStreaming: true,
-    samplePreviewText: 'नमस्ते! मैं कायरा हूँ। आज मैं आपकी किस प्रकार मदद कर सकती हूँ?',
+    samplePreviewText:
+      'नमस्ते! मैं आपकी KYRON वॉइस साथी हूँ। Tell me what is on your mind, aaj hum kis topic par baat karein?',
     creditsPer1kChars: 4,
   },
   {
@@ -118,7 +124,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Zephyr',
-    name: 'Zephyr — Ananya (Bright Storyteller)',
+    name: 'Ananya — Bright Storyteller',
     gender: 'female',
     language: 'Hindi / English / Multilingual',
     languageCode: 'en-IN',
@@ -135,16 +141,17 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Fenrir',
-    name: 'Fenrir — Aarav (Deep Indian Male)',
+    name: 'Aarav — Indian Male (Deep & Warm)',
     gender: 'male',
     language: 'Hindi / Hinglish / English',
-    languageCode: 'hi-IN',
+    languageCode: 'en-IN',
     accent: 'Indian',
-    style: 'Resonant, calm, trustworthy masculine tone',
-    supportedTones: ['professional', 'calm', 'warm', 'energetic'],
+    style: 'Deep, warm, confident, friendly Indian conversational voice',
+    supportedTones: ['warm', 'professional', 'calm', 'energetic', 'empathetic'],
     isHindiNative: true,
     supportsStreaming: true,
-    samplePreviewText: 'नमस्कार! मैं आरव हूँ। किसी भी तकनीकी या दैनिक प्रश्न में मैं आपकी सहायता के लिए तैयार हूँ।',
+    samplePreviewText:
+      'नमस्ते! मैं आपका KYRON वॉइस असिस्टेंट हूँ। Let us talk naturally in Hindi, Hinglish, or English—aaj main aapki kya madad karoon?',
     creditsPer1kChars: 4,
   },
   {
@@ -152,7 +159,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Charon',
-    name: 'Charon — Kabir (Executive Mentor)',
+    name: 'Kabir — Executive Mentor',
     gender: 'male',
     language: 'English / Hindi',
     languageCode: 'en-US',
@@ -169,7 +176,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Puck',
-    name: 'Puck — Rohan (Dynamic Host)',
+    name: 'Rohan — Dynamic Host',
     gender: 'male',
     language: 'English / Hinglish / Multilingual',
     languageCode: 'en-IN',
@@ -497,6 +504,7 @@ export interface SynthesizeRequest {
   speed?: number;
   pitch?: number;
   autoPunctuation?: boolean;
+  excludeProviders?: VoiceProviderId[];
 }
 
 export interface SynthesizeResult {
@@ -504,20 +512,26 @@ export interface SynthesizeResult {
   mimeType: string;
   providerUsed: VoiceProviderId;
   voiceIdUsed: string;
+  modelUsed?: string;
   fallbackUsed: boolean;
   normalizedText: string;
   creditsCost: number;
 }
 
-function buildToneDirective(params: {
-  lang: string;
-  tone: VoiceEmotionTone;
-  accent?: string;
-  speed: number;
-  pitch: number;
-  isHindiText: boolean;
-}): string {
-  const { lang, tone, accent, speed, pitch, isHindiText } = params;
+export function inferContextualEmotionCue(text: string, tone: VoiceEmotionTone): string {
+  const lower = text.toLowerCase();
+  if (/\b(sorry|apologize|unfortunately|maaf|maafi|dukhi|chinta|pareshan|problem|issue|failed|error)\b/i.test(lower)) {
+    return 'Empathetic, reassuring, gentle and supportive human cadence.';
+  }
+  if (/\b(congratulations|awesome|great news|shabash|badhai|fantastic|amazing|badhiya|wonderful|happy)\b/i.test(lower)) {
+    return 'Warmly enthusiastic, smiling, celebratory yet natural delivery.';
+  }
+  if (/\b(namaste|hello|hi|welcome|good morning|good evening|kaise ho|kya haal)\b/i.test(lower)) {
+    return 'Friendly, welcoming, relaxed conversational warmth.';
+  }
+  if (/\b(step 1|first,|second,|however|because|therefore|samajhte hain|dhyaan dein)\b/i.test(lower)) {
+    return 'Clear, engaging, thoughtful explainer rhythm with varied intonation.';
+  }
   const toneDescriptors: Record<VoiceEmotionTone, string> = {
     warm: 'Warm, friendly, sincere human conversational cadence',
     professional: 'Clear, composed, trustworthy studio clarity',
@@ -526,11 +540,43 @@ function buildToneDirective(params: {
     empathetic: 'Gentle, attentive, compassionate voice inflection',
     energetic: 'Dynamic, enthusiastic, engaging presenter rhythm',
   };
-  const parts: string[] = [toneDescriptors[tone] || toneDescriptors.warm];
+  return toneDescriptors[tone] || toneDescriptors.warm;
+}
+
+export function buildToneDirective(params: {
+  text: string;
+  lang: string;
+  tone: VoiceEmotionTone;
+  accent?: string;
+  gender?: 'female' | 'male' | 'neutral';
+  voiceName?: string;
+  speed: number;
+  pitch: number;
+  isHindiText: boolean;
+}): string {
+  const { text, lang, tone, accent, gender, voiceName, speed, pitch, isHindiText } = params;
+  const resolvedGender =
+    gender === 'male' || voiceName === 'Fenrir' || voiceName === 'Charon' || voiceName === 'Puck'
+      ? 'male'
+      : 'female';
+
+  const parts: string[] = [];
+
+  if (resolvedGender === 'male') {
+    parts.push(
+      'Natural Indian male conversational voice: deep, warm, confident, friendly, and expressive. Avoid monotonous, stiff, or robotic TTS rhythm; vary pitch subtly with meaning and breathe naturally between thoughts.'
+    );
+  } else {
+    parts.push(
+      'Natural Indian female conversational voice: soft, warm, sweet, confident, and expressive. Avoid flat or synthetic phrasing; use gentle melodic variation, natural breathing pauses, and sincere human warmth.'
+    );
+  }
+
+  parts.push(inferContextualEmotionCue(text, tone));
 
   if (isHindiText || lang.startsWith('hi')) {
     parts.push(
-      'Speak with authentic, fluent native Indian Hindi pronunciation (Devanagari phonetics, accurate retroflex consonants, natural schwa handling, crisp numbers & currency).'
+      'Speak with authentic, fluent Indian Hindi and Hinglish pronunciation (natural Devanagari phonetics, crisp retroflex consonants, organic Hindi-English code-switching without sounding anglicized or robotic).'
     );
   } else if (lang.startsWith('bn')) {
     parts.push('Authentic Indian Bengali native pronunciation with natural phrasing.');
@@ -543,19 +589,41 @@ function buildToneDirective(params: {
   } else if (lang.startsWith('gu')) {
     parts.push('Authentic Gujarati pronunciation.');
   } else if (accent === 'Indian' || accent === 'Indian English' || lang === 'en-IN') {
-    parts.push('Natural, polished Indian accent with clear enunciation.');
+    parts.push('Natural, polished Indian English & Hinglish accent with warm conversational rhythm.');
   }
 
   if (speed <= 0.85) parts.push('Speak slightly slower and deliberately.');
-  else if (speed >= 1.2) parts.push('Speak briskly while maintaining crisp word boundaries.');
+  else if (speed >= 1.2) parts.push('Speak briskly while keeping natural breath pauses.');
 
   if (pitch <= 0.9) parts.push('Use a slightly deeper vocal register.');
-  else if (pitch >= 1.1) parts.push('Use a slightly lighter, higher vocal register.');
+  else if (pitch >= 1.1) parts.push('Use a slightly lighter vocal register.');
 
   return parts.join(' ');
 }
 
-function resolveGeminiVoiceName(voiceIdOrName?: string, gender?: string): 'Kore' | 'Fenrir' | 'Charon' | 'Puck' | 'Zephyr' {
+/**
+ * Adds sparse, natural breathing pauses between major sentence transitions for gemini-3.8-flash-tts
+ * so long responses flow like real human conversation rather than breathless monotonic reading.
+ */
+export function prepareExpressiveSpeechScript(normalizedText: string): string {
+  const sentences = normalizedText.match(/[^.!?।\n]+[.!?।\n]?/g) || [normalizedText];
+  if (sentences.length <= 2) return normalizedText;
+
+  const out: string[] = [];
+  let breathCount = 0;
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i].trim();
+    if (!s) continue;
+    out.push(s);
+    if (i > 0 && i < sentences.length - 1 && i % 2 === 1 && breathCount < 2) {
+      out.push('<breath>');
+      breathCount++;
+    }
+  }
+  return out.join(' ');
+}
+
+export function resolveGeminiVoiceName(voiceIdOrName?: string, gender?: string): 'Kore' | 'Fenrir' | 'Charon' | 'Puck' | 'Zephyr' {
   const valid = ['Kore', 'Fenrir', 'Charon', 'Puck', 'Zephyr'] as const;
   const candidate = voiceIdOrName?.includes(':') ? voiceIdOrName.split(':')[1] : voiceIdOrName;
   if (candidate && (valid as readonly string[]).includes(candidate)) {
@@ -564,50 +632,109 @@ function resolveGeminiVoiceName(voiceIdOrName?: string, gender?: string): 'Kore'
   return gender === 'male' ? 'Fenrir' : 'Kore';
 }
 
-async function synthesizeWithGemini(
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function synthesizeWithGemini(
   ai: GoogleGenAI,
   text: string,
   voiceName: string,
   styleDirective: string
-): Promise<{ buffer: Buffer; mimeType: string }> {
+): Promise<{ buffer: Buffer; mimeType: string; modelUsed: string }> {
   const chosen = resolveGeminiVoiceName(voiceName);
-  const response: any = await Promise.race([
-    ai.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text,
-              speechMetadata: {
-                style: styleDirective,
+  const expressiveScript = prepareExpressiveSpeechScript(text);
+
+  const allModels: Array<{ model: string; payloadText: string }> = [
+    { model: 'gemini-3.8-flash-lite-tts', payloadText: text },
+    { model: 'gemini-3.8-flash-tts', payloadText: expressiveScript },
+  ];
+
+  // Skip models currently marked exhausted so we never repeatedly hammer daily-exhausted quota
+  const eligibleModels = allModels.filter((m) => quotaManager.isModelAvailable(m.model));
+  if (eligibleModels.length === 0) {
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    const cooldownErr: any = new Error(
+      snap.status === 'daily_quota_exhausted'
+        ? 'Gemini TTS daily free-tier quota exhausted (cooldown active until reset).'
+        : 'Gemini TTS rate limit cooldown active.'
+    );
+    cooldownErr.status = 429;
+    cooldownErr.isDailyQuota = snap.status === 'daily_quota_exhausted';
+    cooldownErr.retryDelayMs = snap.retryAfterMs || 60000;
+    throw cooldownErr;
+  }
+
+  let lastErr: any = null;
+  for (const attempt of eligibleModels) {
+    const maxTransientAttempts = 2;
+    for (let retryIdx = 0; retryIdx < maxTransientAttempts; retryIdx++) {
+      try {
+        const response: any = await Promise.race([
+          ai.models.generateContent({
+            model: attempt.model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: attempt.payloadText,
+                    speechMetadata: {
+                      style: styleDirective,
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: chosen },
+                },
               },
             },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: chosen },
-          },
-        },
-      },
-    }),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gemini TTS timed out')), 9000)),
-  ]);
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${attempt.model} timed out`)), 12000)
+          ),
+        ]);
 
-  const parts = response?.candidates?.[0]?.content?.parts || [];
-  const audioPart = parts.find((p: any) => p?.inlineData?.data);
-  if (!audioPart?.inlineData?.data) {
-    throw new Error('Gemini TTS returned empty audio payload');
+        const parts = response?.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p: any) => p?.inlineData?.data);
+        if (!audioPart?.inlineData?.data) {
+          throw new Error(`${attempt.model} returned empty audio payload`);
+        }
+        return {
+          buffer: Buffer.from(audioPart.inlineData.data, 'base64'),
+          mimeType: audioPart.inlineData.mimeType || 'audio/wav',
+          modelUsed: attempt.model,
+        };
+      } catch (err: any) {
+        lastErr = err;
+        const cls = quotaManager.recordTtsModelError(attempt.model, err);
+        const msg = String(cls.originalError || '').toLowerCase();
+        const isNotFound = msg.includes('404') || msg.includes('not_found');
+        const isTimeout = msg.includes('timed out');
+        const isTransientRateLimit = cls.is429 && !cls.isDailyQuota && cls.retryDelayMs <= 4000;
+        const isTransientServerErr = msg.includes('503') || msg.includes('unavailable');
+
+        if ((isTransientRateLimit || isTransientServerErr) && retryIdx + 1 < maxTransientAttempts) {
+          const backoffMs = computeExponentialBackoffMs(retryIdx, isTransientRateLimit ? cls.retryDelayMs : 0);
+          await sleep(backoffMs);
+          continue;
+        }
+
+        // Break inner retry loop and move cleanly to next Gemini TTS model on quota/404/timeout
+        if (cls.is429 || isNotFound || isTimeout || isTransientServerErr) {
+          break;
+        }
+        throw new Error(sanitizeErrorForMonitoring(err));
+      }
+    }
   }
-  return {
-    buffer: Buffer.from(audioPart.inlineData.data, 'base64'),
-    mimeType: audioPart.inlineData.mimeType || 'audio/wav',
-  };
+
+  throw lastErr || new Error('Gemini TTS synthesis failed');
 }
 
 async function synthesizeWithSarvam(
@@ -883,19 +1010,27 @@ export async function synthesizeSpeechWithFailover(
 
   const hasDevanagari = /[\u0900-\u097F]/.test(normalizedText);
   const isHindiText = hasDevanagari || lang.startsWith('hi') || /\b(namaste|kaise|kya|aap|haan|nahi)\b/i.test(normalizedText);
-  const styleDirective = buildToneDirective({
-    lang,
-    tone,
-    accent: req.accent,
-    speed,
-    pitch,
-    isHindiText,
-  });
 
   const { models, providers } = await getAvailableVoiceModels();
-  const activeProviders = providers.filter((p) => p.available);
+  const excluded = new Set(req.excludeProviders || []);
+  const geminiHasEligibleModel =
+    quotaManager.isModelAvailable('gemini-3.8-flash-lite-tts') ||
+    quotaManager.isModelAvailable('gemini-3.8-flash-tts');
+  if (!geminiHasEligibleModel) {
+    excluded.add('gemini');
+  }
+
+  const activeProviders = providers.filter((p) => p.available && !excluded.has(p.id));
   if (activeProviders.length === 0) {
-    throw new Error('No TTS providers are currently configured and enabled on the server.');
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    const msg =
+      excluded.has('gemini') && snap.reason
+        ? snap.reason
+        : 'No configured cloud TTS providers are currently available.';
+    const noProvErr: any = new Error(msg);
+    noProvErr.status = snap.status === 'daily_quota_exhausted' || snap.status === 'rate_limited' ? 429 : 503;
+    noProvErr.isDailyQuota = snap.status === 'daily_quota_exhausted';
+    throw noProvErr;
   }
 
   // Parse requested voiceId like "sarvam:anushka" or bare "Kore"
@@ -914,7 +1049,7 @@ export async function synthesizeSpeechWithFailover(
   }
 
   const orderedProviders: VoiceProviderStatus[] = [];
-  if (requestedProvider) {
+  if (requestedProvider && !excluded.has(requestedProvider)) {
     const match = activeProviders.find((p) => p.id === requestedProvider);
     if (match) orderedProviders.push(match);
   }
@@ -925,39 +1060,65 @@ export async function synthesizeSpeechWithFailover(
   }
 
   const errors: string[] = [];
+  let lastErrorObj: any = null;
   for (let i = 0; i < orderedProviders.length; i++) {
     const prov = orderedProviders[i];
+    const isRequestedSameProvider = prov.id === requestedProvider;
     const voiceForProv =
-      i === 0 && requestedProviderVoice
+      isRequestedSameProvider && requestedProviderVoice
         ? requestedProviderVoice
         : models.find((m) => m.provider === prov.id && (!req.gender || m.gender === req.gender))?.providerVoiceId ||
           models.find((m) => m.provider === prov.id)?.providerVoiceId ||
-          'Kore';
+          (req.gender === 'male' ? 'Fenrir' : 'Kore');
+
+    const styleDirective = buildToneDirective({
+      text: normalizedText,
+      lang,
+      tone,
+      accent: req.accent,
+      gender: req.gender,
+      voiceName: voiceForProv,
+      speed,
+      pitch,
+      isHindiText,
+    });
 
     try {
-      let out: { buffer: Buffer; mimeType: string };
+      let out: { buffer: Buffer; mimeType: string; modelUsed?: string };
       switch (prov.id) {
         case 'gemini':
           out = await synthesizeWithGemini(ai, normalizedText, voiceForProv, styleDirective);
           break;
-        case 'sarvam':
-          out = await synthesizeWithSarvam(normalizedText, voiceForProv, lang, speed, pitch);
+        case 'sarvam': {
+          const r = await synthesizeWithSarvam(normalizedText, voiceForProv, lang, speed, pitch);
+          out = { ...r, modelUsed: 'bulbul:v2' };
           break;
-        case 'google_cloud':
-          out = await synthesizeWithGoogleCloud(normalizedText, voiceForProv, lang, speed, pitch);
+        }
+        case 'google_cloud': {
+          const r = await synthesizeWithGoogleCloud(normalizedText, voiceForProv, lang, speed, pitch);
+          out = { ...r, modelUsed: voiceForProv };
           break;
-        case 'azure':
-          out = await synthesizeWithAzure(normalizedText, voiceForProv, lang, speed, pitch);
+        }
+        case 'azure': {
+          const r = await synthesizeWithAzure(normalizedText, voiceForProv, lang, speed, pitch);
+          out = { ...r, modelUsed: voiceForProv };
           break;
-        case 'elevenlabs':
-          out = await synthesizeWithElevenLabs(normalizedText, voiceForProv);
+        }
+        case 'elevenlabs': {
+          const r = await synthesizeWithElevenLabs(normalizedText, voiceForProv);
+          out = { ...r, modelUsed: 'eleven_multilingual_v2' };
           break;
-        case 'openai':
-          out = await synthesizeWithOpenAI(normalizedText, voiceForProv, speed);
+        }
+        case 'openai': {
+          const r = await synthesizeWithOpenAI(normalizedText, voiceForProv, speed);
+          out = { ...r, modelUsed: 'tts-1-hd' };
           break;
-        case 'polly':
-          out = await synthesizeWithAmazonPolly(normalizedText, voiceForProv, lang);
+        }
+        case 'polly': {
+          const r = await synthesizeWithAmazonPolly(normalizedText, voiceForProv, lang);
+          out = { ...r, modelUsed: voiceForProv === 'Aditi' ? 'standard' : 'neural' };
           break;
+        }
         default:
           throw new Error(`Unsupported TTS provider: ${prov.id}`);
       }
@@ -966,33 +1127,42 @@ export async function synthesizeSpeechWithFailover(
         throw new Error(`${prov.id} returned invalid audio buffer (${out.buffer?.length || 0} bytes)`);
       }
 
-      const creditsCost = Math.max(1, Math.ceil((normalizedText.length / 250) * 1));
+      const fallbackUsed = i > 0 || excluded.size > 0;
+      quotaManager.recordTtsSuccess(prov.id, out.modelUsed || null, { fallbackUsed });
+      const creditsCost = 0;
       return {
         audioBuffer: out.buffer,
         mimeType: out.mimeType,
         providerUsed: prov.id,
         voiceIdUsed: `${prov.id}:${voiceForProv}`,
-        fallbackUsed: i > 0,
+        modelUsed: out.modelUsed,
+        fallbackUsed,
         normalizedText,
         creditsCost,
       };
     } catch (err: any) {
-      errors.push(`${prov.id}: ${err.message}`);
-      console.warn(`[Voice Engine Failover] ${prov.id} failed:`, err.message);
+      lastErrorObj = err;
+      const safeMsg = sanitizeErrorForMonitoring(err);
+      errors.push(`${prov.id}: ${safeMsg}`);
+      console.warn(`[Voice Engine Failover] ${prov.id} failed:`, safeMsg);
     }
   }
 
-  throw new Error(`All configured TTS providers failed: ${errors.join(' | ')}`);
+  const finalErr: any = new Error(
+    `All configured TTS providers failed: ${sanitizeErrorForMonitoring(errors.join(' | '))}`
+  );
+  if (lastErrorObj?.status) finalErr.status = lastErrorObj.status;
+  throw finalErr;
 }
 
 /**
  * Low-latency streaming TTS generator yielding base64 raw PCM (24kHz mono 16-bit LE) chunks
- * from Gemini 3.8 Flash Lite TTS for progressive AudioContext playback.
+ * from Gemini 3.8 Flash TTS (with fallback to Flash Lite TTS) for progressive AudioContext playback.
  */
 export async function* streamGeminiPcmAudio(
   ai: GoogleGenAI,
   req: SynthesizeRequest
-): AsyncGenerator<{ type: 'meta' | 'pcm'; data?: string; normalizedText?: string; voiceName?: string }> {
+): AsyncGenerator<{ type: 'meta' | 'pcm'; data?: string; normalizedText?: string; voiceName?: string; modelUsed?: string }> {
   const lang = req.lang || 'en-IN';
   const speed = Math.min(2.0, Math.max(0.5, Number(req.speed) || 1.0));
   const pitch = Math.min(1.5, Math.max(0.5, Number(req.pitch) || 1.0));
@@ -1001,55 +1171,200 @@ export async function* streamGeminiPcmAudio(
   const normalizedText = normalizeTextForSpeech(req.text, {
     language: lang,
     autoPunctuation: req.autoPunctuation ?? true,
-    maxLength: 2000,
+    maxLength: 2500,
   });
   if (!normalizedText) {
     throw new Error('No speakable text after normalization');
   }
 
+  const chosenVoice = resolveGeminiVoiceName(req.voiceId, req.gender);
   const hasDevanagari = /[\u0900-\u097F]/.test(normalizedText);
-  const isHindiText = hasDevanagari || lang.startsWith('hi');
+  const isHindiText = hasDevanagari || lang.startsWith('hi') || /\b(namaste|kaise|kya|aap|haan|nahi)\b/i.test(normalizedText);
   const styleDirective = buildToneDirective({
+    text: normalizedText,
     lang,
     tone,
     accent: req.accent,
+    gender: req.gender,
+    voiceName: chosenVoice,
     speed,
     pitch,
     isHindiText,
   });
 
-  const chosenVoice = resolveGeminiVoiceName(req.voiceId, req.gender);
-  yield { type: 'meta', normalizedText, voiceName: chosenVoice };
+  const expressiveScript = prepareExpressiveSpeechScript(normalizedText);
+  const allModels: Array<{ model: string; payloadText: string }> = [
+    { model: 'gemini-3.8-flash-lite-tts', payloadText: normalizedText },
+    { model: 'gemini-3.8-flash-tts', payloadText: expressiveScript },
+  ];
 
-  const responseStream = await ai.models.generateContentStream({
-    model: 'gemini-3.8-flash-lite-tts',
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text: normalizedText,
-            speechMetadata: {
-              style: styleDirective,
+  const eligibleModels = allModels.filter((m) => quotaManager.isModelAvailable(m.model));
+  if (eligibleModels.length === 0) {
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    const cooldownErr: any = new Error(
+      snap.status === 'daily_quota_exhausted'
+        ? 'Gemini TTS daily free-tier quota exhausted (cooldown active until reset).'
+        : 'Gemini TTS rate limit cooldown active.'
+    );
+    cooldownErr.status = 429;
+    cooldownErr.isDailyQuota = snap.status === 'daily_quota_exhausted';
+    cooldownErr.retryDelayMs = snap.retryAfterMs || 60000;
+    throw cooldownErr;
+  }
+
+  let lastErr: any = null;
+  for (const attempt of eligibleModels) {
+    const maxTransientAttempts = 2;
+    for (let retryIdx = 0; retryIdx < maxTransientAttempts; retryIdx++) {
+      let emittedAnyChunk = false;
+      try {
+        const responseStream = await Promise.race([
+          ai.models.generateContentStream({
+            model: attempt.model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: attempt.payloadText,
+                    speechMetadata: {
+                      style: styleDirective,
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: chosenVoice },
+                },
+              },
             },
-          },
-        ],
-      },
-    ],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: chosenVoice },
-        },
-      },
-    },
-  });
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${attempt.model} stream timed out after 12000ms`)), 12000)
+          ),
+        ]);
 
-  for await (const chunk of responseStream) {
-    const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (data) {
-      yield { type: 'pcm', data };
+        let sentMeta = false;
+        for await (const chunk of responseStream) {
+          const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (data) {
+            if (!sentMeta) {
+              sentMeta = true;
+              yield { type: 'meta', normalizedText, voiceName: chosenVoice, modelUsed: attempt.model };
+            }
+            emittedAnyChunk = true;
+            yield { type: 'pcm', data };
+          }
+        }
+
+        if (emittedAnyChunk) {
+          quotaManager.recordTtsSuccess('gemini', attempt.model);
+          return;
+        }
+        throw new Error(`${attempt.model} yielded zero audio chunks`);
+      } catch (err: any) {
+        lastErr = err;
+        const cls = quotaManager.recordTtsModelError(attempt.model, err);
+        const msg = String(cls.originalError || '').toLowerCase();
+        const isNotFound = msg.includes('404') || msg.includes('not_found');
+        const isTransientRateLimit =
+          !emittedAnyChunk && cls.is429 && !cls.isDailyQuota && cls.retryDelayMs <= 4000;
+        const isTransientServerErr = !emittedAnyChunk && (msg.includes('503') || msg.includes('unavailable'));
+
+        if ((isTransientRateLimit || isTransientServerErr) && retryIdx + 1 < maxTransientAttempts) {
+          const backoffMs = computeExponentialBackoffMs(retryIdx, isTransientRateLimit ? cls.retryDelayMs : 0);
+          await sleep(backoffMs);
+          continue;
+        }
+
+        if (!emittedAnyChunk && (cls.is429 || isNotFound || isTransientServerErr)) {
+          break;
+        }
+        throw new Error(sanitizeErrorForMonitoring(err));
+      }
     }
   }
+
+  throw lastErr || new Error('Gemini PCM streaming failed');
+}
+
+export async function getVoiceHealthReport(ai: GoogleGenAI, probe = false) {
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY);
+  let geminiSnap = quotaManager.getTtsHealthSnapshot(hasGeminiKey);
+
+  if (probe && hasGeminiKey) {
+    try {
+      const probeResp: any = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-3.8-flash-lite-tts',
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: 'Hello.', speechMetadata: { style: 'Clear studio voice' } }],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Kore' },
+              },
+            },
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('gemini-3.8-flash-lite-tts timed out')), 9000)
+        ),
+      ]);
+      const parts = probeResp?.candidates?.[0]?.content?.parts || [];
+      const hasAudio = parts.some((p: any) => Boolean(p?.inlineData?.data));
+      if (hasAudio) {
+        quotaManager.recordTtsSuccess('gemini', 'gemini-3.8-flash-lite-tts');
+      }
+    } catch (err: any) {
+      quotaManager.recordTtsModelError('gemini-3.8-flash-lite-tts', err);
+    }
+    geminiSnap = quotaManager.getTtsHealthSnapshot(hasGeminiKey);
+  }
+
+  const providers = await getVoiceProvidersStatus();
+  const secondaryProviders = providers
+    .filter((p) => p.id !== 'gemini')
+    .map((p) => ({
+      id: p.id,
+      displayName: p.displayName,
+      configured: p.configured,
+      available: p.available,
+      supportsHindi: p.supportsHindi,
+      missingEnvVars: p.missingEnvVars,
+      aaravVoiceId:
+        VOICE_MODEL_CATALOG.find((m) => m.provider === p.id && m.gender === 'male')?.providerVoiceId || null,
+      kavyaVoiceId:
+        VOICE_MODEL_CATALOG.find((m) => m.provider === p.id && m.gender === 'female')?.providerVoiceId || null,
+    }));
+
+  return {
+    tier1Primary: {
+      id: 'gemini' as const,
+      displayName: 'Gemini Neural HD (Native Audio)',
+      configured: hasGeminiKey,
+      ...geminiSnap,
+      voices: {
+        aarav: 'gemini:Fenrir',
+        kavya: 'gemini:Kore',
+      },
+    },
+    tier2Secondary: secondaryProviders,
+    tier3Tertiary: {
+      id: 'browser_speech' as const,
+      displayName: 'Browser SpeechSynthesis (Free Built-In Voice)',
+      configured: true,
+      note: 'Automatic free client-side fallback when cloud neural voices are temporarily busy or quota-limited. Always 100% free.',
+    },
+    ttsMetrics: quotaManager.getTtsStatus(),
+  };
 }

@@ -171,6 +171,12 @@ export async function saveVoicePreferencesToFirestore(prefs: VoicePreferences): 
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified) return;
   const targetPath = `voice_preferences/${fbUser.uid}`;
+  const rawSubLang = String(prefs.subtitleLanguage || 'english').toLowerCase();
+  const normalizedSubLang =
+    rawSubLang === 'hindi' || rawSubLang === 'hinglish' || rawSubLang === 'auto'
+      ? rawSubLang
+      : 'english';
+
   const clampedPayload = {
     userId: fbUser.uid,
     preferredVoiceId: String(prefs.preferredVoiceId || 'gemini:Kore').slice(0, 128),
@@ -185,6 +191,8 @@ export async function saveVoicePreferencesToFirestore(prefs: VoicePreferences): 
     autoLanguageDetect: Boolean(prefs.autoLanguageDetect),
     autoPunctuation: Boolean(prefs.autoPunctuation),
     autoPlay: Boolean(prefs.autoPlay),
+    subtitlesEnabled: Boolean(prefs.subtitlesEnabled),
+    subtitleLanguage: normalizedSubLang,
     updatedAt: serverTimestamp(),
   };
 
@@ -207,6 +215,8 @@ export async function saveVoicePreferencesToFirestore(prefs: VoicePreferences): 
         autoLanguageDetect: clampedPayload.autoLanguageDetect,
         autoPunctuation: clampedPayload.autoPunctuation,
         autoPlay: clampedPayload.autoPlay,
+        subtitlesEnabled: clampedPayload.subtitlesEnabled,
+        subtitleLanguage: clampedPayload.subtitleLanguage,
         updatedAt: serverTimestamp(),
       });
     }
@@ -241,6 +251,8 @@ export async function loadVoicePreferencesFromFirestore(): Promise<Partial<Voice
       autoLanguageDetect: data.autoLanguageDetect,
       autoPunctuation: data.autoPunctuation,
       autoPlay: data.autoPlay,
+      subtitlesEnabled: typeof data.subtitlesEnabled === 'boolean' ? data.subtitlesEnabled : false,
+      subtitleLanguage: data.subtitleLanguage || 'english',
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -183,6 +183,8 @@ export interface UserSettings {
   autoSpeak?: boolean;
   speechSpeed?: number;
   contextTurnLimit?: number;
+  subtitlesEnabled?: boolean;
+  subtitleLanguage?: 'english' | 'hindi' | 'hinglish' | 'auto';
 }
 
 export interface UserAccount {
@@ -247,6 +249,16 @@ export interface PlanCatalogEntry {
   isActive: boolean;
 }
 
+export interface DailyUsageSummary {
+  userId: string;
+  utcDate: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  isUnlimited: boolean;
+  resetDateUtc: string;
+}
+
 export interface SubscriptionState {
   plan: PlanTier;
   interval: BillingInterval;
@@ -255,6 +267,8 @@ export interface SubscriptionState {
   expiryDateMs?: number;
   gateway?: string;
   dailyMessagesUsed: number;
+  dailyMessagesDate?: string;
+  dailyMessageLimit?: number;
   imageGenerationsUsed: number;
   videoGenerationsUsed: number;
 }
@@ -329,6 +343,7 @@ export type VoiceProviderId =
   | 'polly';
 
 export type VoiceGender = 'female' | 'male' | 'neutral';
+export type VoiceOutputMode = 'premium' | 'browser' | 'text_only';
 export type VoiceEmotionTone =
   | 'warm'
   | 'professional'
@@ -382,6 +397,8 @@ export interface VoicePreferences {
   autoLanguageDetect: boolean;
   autoPunctuation: boolean;
   autoPlay: boolean;
+  subtitlesEnabled?: boolean;
+  subtitleLanguage?: 'english' | 'hindi' | 'hinglish' | 'auto';
   updatedAt: number;
 }
 

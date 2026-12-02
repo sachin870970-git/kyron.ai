@@ -38,6 +38,7 @@ describe('Firestore Security Rules — Dirty Dozen & Eight Pillars Audit', () =>
       'payment_webhook_events',
       'user_credits',
       'usage_logs',
+      'daily_usage',
     ];
     for (const col of serverOnlyCollections) {
       const pattern = new RegExp(`match /${col}/\\{[^}]+\\}[\\s\\S]*?allow write: if false;`);

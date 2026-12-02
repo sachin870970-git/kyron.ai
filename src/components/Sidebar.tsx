@@ -469,7 +469,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     AI Modes
                   </p>
                   <div className="grid grid-cols-2 gap-1">
-                    {COGNITIVE_MODES.map((m) => {
+                    {COGNITIVE_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
                       const isModeActive = currentMode === m.id && activeWorkspaceTab === 'chat';
                       return (
                         <button
@@ -544,31 +544,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Bottom Quota & Controls */}
         <footer className="p-3 border-t border-slate-200 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-950 shrink-0 flex flex-col gap-2">
-          <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
-            <div className="flex items-center justify-between text-[11px] mb-1">
-              <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                <Activity className="w-3 h-3 text-violet-600 dark:text-cyan-400" />
-                <span>Daily Usage</span>
-              </span>
-              <span className="font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200">
-                {userPlan === 'premium' || userPlan === 'ultra' || userPlan === 'ultra-max' ? 'Unlimited' : `${dailyQuotaUsed} / ${dailyQuotaLimit}`}
-              </span>
-            </div>
-            {userPlan !== 'premium' && userPlan !== 'ultra' && userPlan !== 'ultra-max' && (
-              <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all rounded-full ${
-                    dailyQuotaUsed >= dailyQuotaLimit
-                      ? 'bg-rose-500'
-                      : dailyQuotaUsed / Math.max(1, dailyQuotaLimit) > 0.75
-                      ? 'bg-amber-500'
-                      : 'bg-violet-600'
-                  }`}
-                  style={{ width: `${Math.min(100, (dailyQuotaUsed / Math.max(1, dailyQuotaLimit)) * 100)}%` }}
-                />
+          {(() => {
+            const isUnlimited =
+              dailyQuotaLimit <= 0 || userPlan === 'ultra-max' || userPlan === 'enterprise';
+            const safeLimit = Math.max(1, dailyQuotaLimit || 50);
+            return (
+              <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
+                <div className="flex items-center justify-between text-[11px] mb-1">
+                  <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                    <Activity className="w-3 h-3 text-violet-600 dark:text-cyan-400" />
+                    <span>Daily Usage</span>
+                  </span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200">
+                    {isUnlimited ? 'Unlimited' : `${dailyQuotaUsed} / ${safeLimit}`}
+                  </span>
+                </div>
+                {!isUnlimited && (
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all rounded-full ${
+                        dailyQuotaUsed >= safeLimit
+                          ? 'bg-rose-500'
+                          : dailyQuotaUsed / safeLimit > 0.75
+                          ? 'bg-amber-500'
+                          : 'bg-violet-600'
+                      }`}
+                      style={{ width: `${Math.min(100, (dailyQuotaUsed / safeLimit) * 100)}%` }}
+                    />
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
 
           {onOpenSubscription && (
             <button
@@ -576,13 +583,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={onOpenSubscription}
               className="w-full flex items-center justify-between p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/50 transition-colors text-left cursor-pointer"
             >
-              <div className="flex items-center gap-2">
-                <Crown className="w-4 h-4 text-amber-500" />
-                <span className="text-[11px] font-bold text-slate-900 dark:text-white capitalize">
-                  {userPlan} Plan
+              <div className="flex items-center gap-2 min-w-0">
+                <Crown className="w-4 h-4 text-amber-500 shrink-0" />
+                <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wider truncate">
+                  {userPlan} Tier
                 </span>
               </div>
-              <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+              <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
                 {userPlan === 'free' ? 'UPGRADE' : 'MANAGE'}
               </span>
             </button>

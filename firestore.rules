@@ -100,6 +100,8 @@ service cloud.firestore {
           'autoLanguageDetect',
           'autoPunctuation',
           'autoPlay',
+          'subtitlesEnabled',
+          'subtitleLanguage',
           'updatedAt'
         ])
         && data.userId is string
@@ -132,6 +134,8 @@ service cloud.firestore {
         && data.autoLanguageDetect is bool
         && data.autoPunctuation is bool
         && data.autoPlay is bool
+        && (!('subtitlesEnabled' in data) || data.subtitlesEnabled is bool)
+        && (!('subtitleLanguage' in data) || (data.subtitleLanguage is string && data.subtitleLanguage in ['english', 'hindi', 'hinglish', 'auto']))
         && data.updatedAt is timestamp;
     }
 
@@ -346,7 +350,8 @@ service cloud.firestore {
             && incoming().updatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'preferredVoiceId', 'preferredProvider', 'language', 'accent', 'gender', 'tone',
-              'speed', 'pitch', 'volume', 'autoLanguageDetect', 'autoPunctuation', 'autoPlay', 'updatedAt'
+              'speed', 'pitch', 'volume', 'autoLanguageDetect', 'autoPunctuation', 'autoPlay',
+              'subtitlesEnabled', 'subtitleLanguage', 'updatedAt'
             ])
           )
         );
@@ -480,6 +485,13 @@ service cloud.firestore {
         );
 
       allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 15. Daily Chat Usage Counters (Server-authoritative only)
+    match /daily_usage/{usageId} {
+      allow get: if isValidId(usageId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow write: if false; // Server-authoritative only
     }
   }
 }

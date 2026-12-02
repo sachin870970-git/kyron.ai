@@ -20,7 +20,7 @@ import { KyronLogo } from './components/KyronLogo';
 import { CosmicCometBackground } from './components/CosmicCometBackground';
 import { PerformanceMonitor, LiveStreamMetrics } from './components/PerformanceMonitor';
 import { useAuth } from './hooks/useAuth';
-import { useWebSpeech } from './hooks/useWebSpeech';
+import { useNeuralVoice } from './hooks/useNeuralVoice';
 import {
   ChatSession,
   Message,
@@ -37,10 +37,18 @@ import {
   AgentRunState,
   AgentStreamEvent,
   PendingMemoryCandidate,
+  DailyUsageSummary,
 } from './types';
 import { parseArtifacts, extractCitations, isImageGenerationRequest, extractImagePrompt } from './utils/ai-helpers';
 import { createDefaultCompassState, deriveContextCompass } from './utils/context-compass';
 import { buildAnswerTransparency } from './utils/answer-transparency';
+import {
+  parseSubtitleCommand,
+  persistSubtitlePreferences,
+  readStoredSubtitlePreferences,
+  SubtitleLanguagePref,
+} from './utils/subtitle-preferences';
+import { saveVoicePreferencesToFirestore } from './lib/firebase';
 import {
   MessageSquare,
   Image as ImageIcon,
@@ -75,7 +83,13 @@ const DEFAULT_SETTINGS: UserSettings = {
   customSystemPrompt: '',
   preferredModel: 'gemini-3.5-flash-lite',
   contextTurnLimit: 8,
+  subtitlesEnabled: false,
+  subtitleLanguage: 'english',
 };
+
+function getCurrentUtcDateKeyClient(): string {
+  return new Date().toISOString().slice(0, 10);
+}
 
 const DEFAULT_SUBSCRIPTION: SubscriptionState = {
   plan: 'free',
@@ -83,6 +97,8 @@ const DEFAULT_SUBSCRIPTION: SubscriptionState = {
   status: 'active',
   renewalDate: new Date(Date.now() + 30 * 86400 * 1000).toISOString().split('T')[0],
   dailyMessagesUsed: 0,
+  dailyMessagesDate: getCurrentUtcDateKeyClient(),
+  dailyMessageLimit: 50,
   imageGenerationsUsed: 0,
   videoGenerationsUsed: 0,
 };
@@ -97,11 +113,11 @@ const DEFAULT_CREDITS: CreditWallet = {
 };
 
 const DEFAULT_ADMIN_CONFIG: AdminConfig = {
-  freeDailyMessages: 20,
+  freeDailyMessages: 50,
   freeDailyImages: 5,
   proPriceMonthly: 9,
   proPriceYearly: 90,
-  proDailyMessages: 500,
+  proDailyMessages: 1000,
   proDailyImages: 100,
   ultraPriceMonthly: 29,
   ultraPriceYearly: 290,
@@ -260,7 +276,24 @@ export default function App() {
   const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
   const [conversationMode, setConversationMode] = useState<'chat' | 'voice'>('chat');
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const { speak: speakAiVoice } = useWebSpeech();
+  const {
+    speakCompletedResponse,
+    stop: stopSpeaking,
+    unlock: unlockSpeech,
+    loadSavedPreference: loadSavedVoicePreference,
+  } = useNeuralVoice();
+
+  const conversationModeRef = useRef(conversationMode);
+  const isVoiceModalOpenRef = useRef(isVoiceModalOpen);
+  useEffect(() => {
+    conversationModeRef.current = conversationMode;
+    if (conversationMode === 'chat') {
+      stopSpeaking();
+    }
+  }, [conversationMode, stopSpeaking]);
+  useEffect(() => {
+    isVoiceModalOpenRef.current = isVoiceModalOpen;
+  }, [isVoiceModalOpen]);
 
   // Authentication & Security state
   const {
@@ -290,16 +323,20 @@ export default function App() {
     setTimeout(() => setToastBanner(null), 4000);
   };
 
-  // Subscription state (Strict default: 'free'; never restore stale fake paid tier without server verification)
+  // Subscription state (Strict default: 'free'; reset daily counter automatically on UTC date change)
   const [subscription, setSubscription] = useState<SubscriptionState>(() => {
+    const todayUtc = getCurrentUtcDateKeyClient();
     try {
       const stored = localStorage.getItem(STORAGE_KEY_SUBSCRIPTION);
       if (stored) {
         const parsed = JSON.parse(stored);
+        const sameUtcDay = parsed?.dailyMessagesDate === todayUtc;
         return {
           ...DEFAULT_SUBSCRIPTION,
           ...parsed,
           plan: 'free',
+          dailyMessagesDate: todayUtc,
+          dailyMessagesUsed: sameUtcDay ? Math.max(0, Number(parsed?.dailyMessagesUsed) || 0) : 0,
         };
       }
     } catch {}
@@ -337,11 +374,27 @@ export default function App() {
   });
 
   const [settings, setSettings] = useState<UserSettings>(() => {
+    const storedSubs = readStoredSubtitlePreferences();
     try {
       const stored = localStorage.getItem(STORAGE_KEY_SETTINGS);
-      if (stored) return { ...DEFAULT_SETTINGS, ...JSON.parse(stored) };
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        return {
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          subtitlesEnabled:
+            typeof parsed.subtitlesEnabled === 'boolean'
+              ? parsed.subtitlesEnabled
+              : storedSubs.enabled,
+          subtitleLanguage: parsed.subtitleLanguage || storedSubs.language || 'english',
+        };
+      }
     } catch {}
-    return DEFAULT_SETTINGS;
+    return {
+      ...DEFAULT_SETTINGS,
+      subtitlesEnabled: storedSubs.enabled,
+      subtitleLanguage: storedSubs.language || 'english',
+    };
   });
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -453,7 +506,7 @@ export default function App() {
     }
   }, [adminConfig]);
 
-  // Sync real server subscription & credit wallet when authenticated with Firebase
+  // Sync real server subscription, authoritative daily usage & saved voice/subtitle prefs
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -463,6 +516,7 @@ export default function App() {
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (cancelled) return;
+        const serverUsage: DailyUsageSummary | undefined = data.dailyUsage;
         if (data.authenticated && data.subscription?.plan) {
           setSubscription((prev) => ({
             ...prev,
@@ -471,19 +525,49 @@ export default function App() {
             status: data.subscription.status || 'active',
             renewalDate: data.subscription.renewalDate || prev.renewalDate,
             expiryDateMs: data.subscription.expiryDateMs,
+            ...(serverUsage
+              ? {
+                  dailyMessagesUsed: serverUsage.used,
+                  dailyMessagesDate: serverUsage.utcDate,
+                  dailyMessageLimit: serverUsage.limit,
+                }
+              : {}),
           }));
         } else if (!isFirebaseSignedIn) {
-          setSubscription((prev) => ({ ...prev, plan: 'free', status: 'active' }));
+          setSubscription((prev) => ({
+            ...prev,
+            plan: 'free',
+            status: 'active',
+            ...(serverUsage
+              ? {
+                  dailyMessagesUsed: serverUsage.used,
+                  dailyMessagesDate: serverUsage.utcDate,
+                  dailyMessageLimit: serverUsage.limit,
+                }
+              : {}),
+          }));
         }
         if (data.credits) {
           setCredits(data.credits);
         }
       } catch {}
     })();
+    void loadSavedVoicePreference({
+      getAuthHeaders,
+      isFirebaseSignedIn,
+    }).then((pref) => {
+      if (!cancelled && pref && typeof pref.subtitlesEnabled === 'boolean') {
+        setSettings((prev) => ({
+          ...prev,
+          subtitlesEnabled: pref.subtitlesEnabled === true,
+          subtitleLanguage: pref.subtitleLanguage || prev.subtitleLanguage || 'english',
+        }));
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [isFirebaseSignedIn, authUser.id, getAuthHeaders]);
+  }, [isFirebaseSignedIn, authUser.id, getAuthHeaders, loadSavedVoicePreference]);
 
   // Handle redirect callback verification from Cashfree / PhonePe / Stripe
   useEffect(() => {
@@ -492,11 +576,21 @@ export default function App() {
     const orderId = params.get('order_id');
     const gatewayParam = params.get('payment_gateway');
     const sessionId = params.get('session_id');
+    const isCancelled = params.get('cancelled') === 'true';
     if (!orderId || !gatewayParam) return;
 
     (async () => {
       try {
         const headers = await getAuthHeaders();
+        if (isCancelled) {
+          await fetch('/api/payment/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({ orderId }),
+          }).catch(() => {});
+          showToast('Checkout was cancelled before payment. Your plan was not charged.', 'error');
+          return;
+        }
         const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
         const res = await fetch(`/api/payment/status/${encodeURIComponent(orderId)}${q}`, { headers });
         const data = await res.json();
@@ -512,7 +606,7 @@ export default function App() {
           }
           if (data.credits) setCredits(data.credits);
           showToast('Payment cryptographically verified! Your KYRON plan is now active.', 'success');
-        } else if (data.status === 'failed' || data.status === 'cancelled') {
+        } else if (data.status === 'failed' || data.status === 'cancelled' || data.status === 'refunded') {
           showToast(data.reason || `Payment ${data.status}. Plan was not charged.`, 'error');
         } else {
           showToast('Payment confirmation pending with gateway. Check Wallet & Invoices shortly.', 'error');
@@ -601,6 +695,7 @@ export default function App() {
     .find((m) => m.role === 'model' && !m.isStreaming);
 
   const handleSelectSession = (id: string) => {
+    stopSpeaking();
     setActiveSessionId(id);
     const target = sessions.find((s) => s.id === id);
     if (target?.mode) {
@@ -609,6 +704,7 @@ export default function App() {
   };
 
   const handleNewChat = (mode?: AIMode) => {
+    stopSpeaking();
     const newSession = createInitialSession(mode || currentMode);
     setSessions((prev) => [newSession, ...prev]);
     setActiveSessionId(newSession.id);
@@ -705,6 +801,17 @@ export default function App() {
     );
     if (isTerminal) {
       setIsLoading(false);
+      if (
+        run.status === 'completed' &&
+        conversationModeRef.current === 'voice' &&
+        !isVoiceModalOpenRef.current &&
+        reportMarkdown.trim()
+      ) {
+        speakCompletedResponse(target.messageId, reportMarkdown, {
+          voiceModeEnabled: conversationModeRef.current === 'voice',
+          getAuthHeaders: getAgentHeaders,
+        });
+      }
     }
   };
 
@@ -930,6 +1037,7 @@ export default function App() {
     ) {
       void handleCancelAgentRun(activeAgentRun.runId);
     }
+    stopSpeaking();
     setIsLoading(false);
   };
 
@@ -1061,6 +1169,13 @@ export default function App() {
           })
         );
         setIsLoading(false);
+        if (conversationModeRef.current === 'voice' && !isVoiceModalOpenRef.current) {
+          const spokenSummary = `Image generated for ${cleanPrompt}. ${imgData.description || ''}`.trim();
+          speakCompletedResponse(assistantPlaceholderId, spokenSummary, {
+            voiceModeEnabled: conversationModeRef.current === 'voice',
+            getAuthHeaders: getAgentHeaders,
+          });
+        }
         return;
       } catch (err: any) {
         setSessions((prev) =>
@@ -1117,6 +1232,7 @@ export default function App() {
       }));
 
       const memoryHeaders = await getAgentHeaders();
+      const subtitlesEnabledForChat = settings.subtitlesEnabled === true;
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: {
@@ -1134,6 +1250,10 @@ export default function App() {
           aspectRatio,
           sessionId: targetSessionId,
           skipMemory: Boolean(authUser.incognitoMode),
+          subtitlesEnabled: subtitlesEnabledForChat,
+          captionLanguage: subtitlesEnabledForChat
+            ? settings.subtitleLanguage || 'english'
+            : 'none',
         }),
         signal: controller.signal,
       });
@@ -1151,6 +1271,7 @@ export default function App() {
 
       const decoder = new TextDecoder();
       let buffer = '';
+      let receivedUsageFromServer = false;
 
       const processSseLine = (line: string) => {
         const trimmed = line.trim();
@@ -1217,6 +1338,15 @@ export default function App() {
           if (Array.isArray(parsed.pendingConsent) && parsed.pendingConsent.length > 0) {
             setPendingMemoryConsent(parsed.pendingConsent[0]);
           }
+        } else if (parsed.type === 'usage' && parsed.dailyUsage) {
+          receivedUsageFromServer = true;
+          const usage = parsed.dailyUsage as DailyUsageSummary;
+          setSubscription((prev) => ({
+            ...prev,
+            dailyMessagesUsed: usage.used,
+            dailyMessagesDate: usage.utcDate,
+            dailyMessageLimit: usage.limit,
+          }));
         } else if (parsed.type === 'done' && parsed.model) {
           activeModel = parsed.model;
         } else if (parsed.type === 'error') {
@@ -1246,6 +1376,16 @@ export default function App() {
 
       if (!accumulatedText.trim()) {
         throw new Error('Empty response received from AI engine. Please try again.');
+      }
+
+      if (!receivedUsageFromServer) {
+        const todayUtc = getCurrentUtcDateKeyClient();
+        setSubscription((prev) => ({
+          ...prev,
+          dailyMessagesDate: todayUtc,
+          dailyMessagesUsed:
+            prev.dailyMessagesDate === todayUtc ? prev.dailyMessagesUsed + 1 : 1,
+        }));
       }
 
       const totalRequestDurationMs = Math.max(1, Math.round(performance.now() - requestStartTime));
@@ -1311,15 +1451,15 @@ export default function App() {
         setActiveArtifact(extractedArtifacts[0]);
       }
 
-      if (conversationMode === 'voice' && !isVoiceModalOpen && accumulatedText) {
-        const cleanSpeech = accumulatedText
-          .replace(/```[\s\S]*?```/g, 'Code block output omitted.')
-          .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-          .replace(/[*#_`>]/g, '')
-          .trim();
-        if (cleanSpeech) {
-          speakAiVoice(assistantPlaceholderId, cleanSpeech.slice(0, 750));
-        }
+      if (
+        conversationModeRef.current === 'voice' &&
+        !isVoiceModalOpenRef.current &&
+        accumulatedText.trim()
+      ) {
+        speakCompletedResponse(assistantPlaceholderId, accumulatedText, {
+          voiceModeEnabled: conversationModeRef.current === 'voice',
+          getAuthHeaders: getAgentHeaders,
+        });
       }
     } catch (err: any) {
       setLiveMetrics((prev) => ({ ...prev, isStreaming: false }));
@@ -1372,6 +1512,53 @@ export default function App() {
     }
   };
 
+  const syncSubtitlePrefsAcrossClientsAndCloud = async (next: {
+    enabled: boolean;
+    language: SubtitleLanguagePref;
+  }) => {
+    persistSubtitlePreferences({
+      enabled: next.enabled,
+      language: next.language,
+      updatedAt: Date.now(),
+    });
+    setSettings((prev) => ({
+      ...prev,
+      subtitlesEnabled: next.enabled,
+      subtitleLanguage: next.language,
+    }));
+    if (isFirebaseSignedIn) {
+      try {
+        const hdrs = await getAgentHeaders();
+        const prefPayload = {
+          userId: authUser.id || 'current',
+          preferredVoiceId: settings.voice === 'Fenrir' ? 'gemini:Fenrir' : 'gemini:Kore',
+          preferredProvider: 'gemini' as const,
+          language: 'en-IN',
+          accent: 'Indian',
+          gender: settings.voice === 'Fenrir' ? ('male' as const) : ('female' as const),
+          tone: 'warm' as const,
+          speed: settings.speechSpeed || 1.0,
+          pitch: 1.0,
+          volume: 1.0,
+          autoLanguageDetect: true,
+          autoPunctuation: true,
+          autoPlay: settings.autoSpeak ?? true,
+          subtitlesEnabled: next.enabled,
+          subtitleLanguage: next.language,
+          updatedAt: Date.now(),
+        };
+        await Promise.allSettled([
+          fetch('/api/voice/preferences', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', ...hdrs },
+            body: JSON.stringify(prefPayload),
+          }),
+          saveVoicePreferencesToFirestore(prefPayload),
+        ]);
+      } catch {}
+    }
+  };
+
   const handleSendMessage = async (
     content: string,
     attachments: Attachment[] = [],
@@ -1381,16 +1568,67 @@ export default function App() {
     if (isLoading) return;
     if (!content.trim() && attachments.length === 0) return;
 
-    setSubscription((prev) => ({
-      ...prev,
-      dailyMessagesUsed: prev.dailyMessagesUsed + 1,
-    }));
+    stopSpeaking();
+    if (conversationModeRef.current === 'voice') {
+      unlockSpeech();
+    }
 
     let effectiveContent = content.trim();
     if (authUser.piiMasking && effectiveContent) {
       effectiveContent = effectiveContent
         .replace(/\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, '[REDACTED-PHONE]')
         .replace(/\b(?:\d{4}[-\s]?){3}\d{4}\b/g, '[REDACTED-CARD]');
+    }
+
+    // Explicit Subtitle Command Handling (without counting against AI chat quota or calling /api/chat)
+    if (attachments.length === 0) {
+      const subCmd = parseSubtitleCommand(effectiveContent);
+      if (subCmd.matched) {
+        const nextEnabled = Boolean(subCmd.enabled);
+        const nextLang: SubtitleLanguagePref =
+          subCmd.language || settings.subtitleLanguage || 'english';
+        await syncSubtitlePrefsAcrossClientsAndCloud({
+          enabled: nextEnabled,
+          language: nextLang,
+        });
+        const replyText =
+          subCmd.replyMessage ||
+          (nextEnabled ? 'Subtitles are now ON.' : 'Subtitles are now OFF.');
+        const userMessage: Message = {
+          id: `msg-${Date.now()}-user`,
+          role: 'user',
+          content: effectiveContent,
+          timestamp: Date.now(),
+          mode,
+        };
+        const confirmId = `msg-${Date.now() + 1}-model`;
+        const confirmMessage: Message = {
+          id: confirmId,
+          role: 'model',
+          content: replyText,
+          timestamp: Date.now() + 1,
+          mode,
+          isStreaming: false,
+        };
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSession.id
+              ? {
+                  ...s,
+                  updatedAt: Date.now(),
+                  messages: [...s.messages, userMessage, confirmMessage],
+                }
+              : s
+          )
+        );
+        if (conversationModeRef.current === 'voice' && !isVoiceModalOpenRef.current) {
+          speakCompletedResponse(confirmId, replyText, {
+            voiceModeEnabled: true,
+            getAuthHeaders: getAgentHeaders,
+          });
+        }
+        return;
+      }
     }
 
     const userMessage: Message = {
@@ -1554,7 +1792,8 @@ export default function App() {
       text: string;
       language: 'english' | 'hindi' | 'hinglish';
       promptLanguage?: 'english' | 'hinglish' | 'hindi';
-    }
+    },
+    dailyUsage?: DailyUsageSummary
   ) => {
     if (!userContent.trim()) return;
     const userMsg: Message = {
@@ -1576,13 +1815,17 @@ export default function App() {
       timestamp: Date.now() + 1,
       mode: currentMode,
       isStreaming: false,
-      caption: captionMeta,
+      caption: settings.subtitlesEnabled === true ? captionMeta : undefined,
       transparency,
     };
-    setSubscription((prev) => ({
-      ...prev,
-      dailyMessagesUsed: prev.dailyMessagesUsed + 1,
-    }));
+    if (dailyUsage) {
+      setSubscription((prev) => ({
+        ...prev,
+        dailyMessagesUsed: dailyUsage.used,
+        dailyMessagesDate: dailyUsage.utcDate,
+        dailyMessageLimit: dailyUsage.limit,
+      }));
+    }
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id === activeSession.id) {
@@ -1734,7 +1977,19 @@ export default function App() {
         onOpenSubscription={() => setIsSubscriptionOpen(true)}
         onOpenAdmin={() => setIsAdminOpen(true)}
         dailyQuotaUsed={subscription.dailyMessagesUsed}
-        dailyQuotaLimit={adminConfig.freeDailyMessages || 20}
+        dailyQuotaLimit={
+          typeof subscription.dailyMessageLimit === 'number'
+            ? subscription.dailyMessageLimit
+            : subscription.plan === 'basic'
+            ? 300
+            : subscription.plan === 'pro'
+            ? adminConfig.proDailyMessages || 1000
+            : subscription.plan === 'premium' || subscription.plan === 'ultra'
+            ? 5000
+            : subscription.plan === 'ultra-max' || subscription.plan === 'enterprise'
+            ? -1
+            : adminConfig.freeDailyMessages || 50
+        }
       />
 
       {/* Main Workspace Frame */}
@@ -1833,50 +2088,6 @@ export default function App() {
 
           {/* Right Header Controls */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Real Telemetry Status Pill */}
-            <button
-              type="button"
-              onClick={() => setIsPerfMonitorOpen((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-mono font-medium transition-all shadow-sm cursor-pointer tabular-nums ${
-                isPerfMonitorOpen
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
-                  : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-              }`}
-              title="Toggle Real-Time Telemetry Monitor"
-            >
-              <span className="hidden sm:inline font-semibold">Telemetry:</span>
-              <span className="text-emerald-600 dark:text-emerald-400 font-bold whitespace-nowrap">
-                {liveMetrics.isStreaming && liveMetrics.liveTokensPerSec > 0
-                  ? `${liveMetrics.liveTokensPerSec} t/s`
-                  : lastAssistantMessage?.latency?.tokensPerSec
-                  ? `${lastAssistantMessage.latency.tokensPerSec} t/s`
-                  : 'Ready'}
-              </span>
-              {(liveMetrics.isStreaming ? liveMetrics.ttftMs : lastAssistantMessage?.latency?.ttftMs) ? (
-                <>
-                  <span className="opacity-40 hidden md:inline">•</span>
-                  <span className="text-cyan-700 dark:text-cyan-300 text-[11px] hidden md:inline">
-                    {liveMetrics.isStreaming
-                      ? `${liveMetrics.ttftMs}ms`
-                      : `${lastAssistantMessage?.latency?.ttftMs}ms`}
-                  </span>
-                </>
-              ) : null}
-              <Activity className="w-3.5 h-3.5 hidden sm:inline" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsSubscriptionOpen(true)}
-              className="flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:border-amber-500/60 text-xs text-amber-700 dark:text-amber-300 font-semibold transition-all shrink-0 cursor-pointer"
-            >
-              <Crown className="w-3.5 h-3.5 text-amber-500" />
-              <span className="uppercase tracking-wider whitespace-nowrap">
-                {subscription.plan}
-                <span className="hidden sm:inline"> TIER</span>
-              </span>
-            </button>
-
             {authUser.incognitoMode && (
               <span className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30 text-[10px] font-mono font-bold">
                 <span>INCOGNITO</span>
@@ -2020,9 +2231,19 @@ export default function App() {
                 }}
                 sessionStats={sessionStats}
                 onOpenSubscription={() => setIsSubscriptionOpen(true)}
-                onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+                onOpenVoiceModal={() => {
+                  unlockSpeech();
+                  setIsVoiceModalOpen(true);
+                }}
                 conversationMode={conversationMode}
-                onToggleConversationMode={(m) => setConversationMode(m)}
+                onToggleConversationMode={(m) => {
+                  if (m === 'voice') {
+                    unlockSpeech();
+                  } else {
+                    stopSpeaking();
+                  }
+                  setConversationMode(m);
+                }}
                 onUpdateCompass={handleUpdateCompass}
                 onClearCompass={handleClearCompass}
                 activeAgentRun={activeAgentRun}
@@ -2033,6 +2254,8 @@ export default function App() {
                 onResolveAgentApproval={handleResolveAgentApproval}
                 onDismissAgentPanel={() => setActiveAgentRun(null)}
                 getAgentHeaders={getAgentHeaders}
+                isFirebaseSignedIn={isFirebaseSignedIn}
+                subtitlesEnabled={settings.subtitlesEnabled === true}
               />
 
               <ChatInput
@@ -2183,7 +2406,13 @@ export default function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={settings}
-        onSaveSettings={(newSettings) => setSettings(newSettings)}
+        onSaveSettings={(newSettings) => {
+          setSettings(newSettings);
+          void syncSubtitlePrefsAcrossClientsAndCloud({
+            enabled: newSettings.subtitlesEnabled === true,
+            language: newSettings.subtitleLanguage || 'english',
+          });
+        }}
         onClearAllChats={handleClearAllChats}
         onExportData={handleExportData}
         onImportData={handleImportData}
@@ -2201,7 +2430,15 @@ export default function App() {
       {/* Real-Time AI Voice Chat Modal */}
       <VoiceChatModal
         isOpen={isVoiceModalOpen}
-        onClose={() => setIsVoiceModalOpen(false)}
+        onClose={() => {
+          stopSpeaking();
+          setIsVoiceModalOpen(false);
+        }}
+        onSwitchToChatMode={() => {
+          stopSpeaking();
+          setConversationMode('chat');
+          setIsVoiceModalOpen(false);
+        }}
         onSendMessage={handleSendMessage}
         onAddVoiceTurn={handleAddVoiceTurn}
         sessionMessages={activeSession.messages}
@@ -2212,6 +2449,19 @@ export default function App() {
         creditBalance={credits.balance}
         onCreditsUpdated={(nextBal) => setCredits((prev) => ({ ...prev, balance: nextBal }))}
         isFirebaseSignedIn={isFirebaseSignedIn}
+        subtitlesEnabled={settings.subtitlesEnabled === true}
+        subtitleLanguage={settings.subtitleLanguage || 'english'}
+        onUpdateSubtitlePrefs={(next) => {
+          void syncSubtitlePrefsAcrossClientsAndCloud(next);
+        }}
+        onDailyUsageUpdated={(usage) => {
+          setSubscription((prev) => ({
+            ...prev,
+            dailyMessagesUsed: usage.used,
+            dailyMessagesDate: usage.utcDate,
+            dailyMessageLimit: usage.limit,
+          }));
+        }}
       />
 
       {/* Premium Subscription & Billing Modal */}

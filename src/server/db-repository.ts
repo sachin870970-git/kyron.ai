@@ -8,6 +8,7 @@ import {
 import type {
   BillingInterval,
   CreditWallet,
+  DailyUsageSummary,
   PaymentGatewayId,
   PaymentTxStatus,
   PlanCatalogEntry,
@@ -23,7 +24,7 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     id: 'free',
     name: 'Free Starter',
     badge: 'Starter',
-    description: 'Essential AI chat and starter voice synthesis credits',
+    description: 'Essential AI chat, free Aarav & Kavya Voice Mode, and starter studio credits',
     monthlyPriceINR: 0,
     yearlyPriceINR: 0,
     monthlyPriceUSD: 0,
@@ -31,12 +32,12 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 100,
     dailyMessageLimit: 50,
     maxResolution: '1080p',
-    voiceQuality: 'Standard Neural Voice (100 credits/mo)',
+    voiceQuality: 'Free Aarav & Kavya Voice Mode',
     features: [
-      '100 monthly voice & AI credits',
+      'Voice Mode (Aarav & Kavya) included 100% Free',
+      '100 monthly AI & creative studio credits',
       '50 daily chat requests',
-      'Hindi, Hinglish & English voice interaction',
-      'Standard response latency',
+      'Hindi, Hinglish & English multilingual interaction',
     ],
     isActive: true,
   },
@@ -44,7 +45,7 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     id: 'basic',
     name: 'Basic Explorer',
     badge: 'Value',
-    description: 'More daily messages and multi-provider Hindi voice synthesis',
+    description: 'More daily AI requests, 1,500 studio credits & 2K image creation',
     monthlyPriceINR: 399,
     yearlyPriceINR: 3990,
     monthlyPriceUSD: 5,
@@ -52,11 +53,11 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 1500,
     dailyMessageLimit: 300,
     maxResolution: '2K',
-    voiceQuality: 'Streaming Neural HD Voice (1,500 credits/mo)',
+    voiceQuality: 'Free Aarav & Kavya HD Streaming',
     features: [
-      '1,500 monthly voice & AI credits',
+      '1,500 monthly AI & creative studio credits',
       '300 daily requests',
-      'Low-latency streaming voice playback',
+      'Free Aarav & Kavya Voice Mode (no credit cost)',
       '2K Image Diffusion & Storyboards',
     ],
     isActive: true,
@@ -65,7 +66,7 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     id: 'pro',
     name: 'Pro Performance',
     badge: 'Popular',
-    description: 'High-capacity voice intelligence, reasoning & multi-studio suite',
+    description: 'High-capacity AI intelligence, deep reasoning & 4K studios',
     monthlyPriceINR: 999,
     yearlyPriceINR: 9990,
     monthlyPriceUSD: 19,
@@ -73,9 +74,9 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 6000,
     dailyMessageLimit: 1000,
     maxResolution: '4K',
-    voiceQuality: 'All Neural Providers + Auto Failover (6,000 credits/mo)',
+    voiceQuality: 'Free Aarav & Kavya + Multi-Provider Routing',
     features: [
-      '6,000 monthly voice & AI credits',
+      '6,000 monthly AI & creative studio credits',
       '1,000 daily high-speed requests',
       'Deep Reasoning & live Google Search grounding',
       '4K Image Studio, Video Studio & Invoice Receipts',
@@ -86,7 +87,7 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     id: 'premium',
     name: 'Premium Sovereign',
     badge: 'Best Value',
-    description: 'Studio-grade voice synthesis, maximum priority & priority support',
+    description: 'Maximum priority AI workloads, 8K studios & commercial receipts',
     monthlyPriceINR: 1999,
     yearlyPriceINR: 19990,
     monthlyPriceUSD: 29,
@@ -94,11 +95,11 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 18000,
     dailyMessageLimit: 5000,
     maxResolution: '8K',
-    voiceQuality: 'Ultra HD Streaming + Multi-Provider Priority (18,000 credits/mo)',
+    voiceQuality: 'Free Ultra HD Voice + Priority Engine',
     features: [
-      '18,000 monthly voice & AI credits',
+      '18,000 monthly AI & creative studio credits',
       '5,000 daily priority requests',
-      'Priority access to all configured voice providers',
+      'Priority routing across active AI & voice providers',
       'Full 8K Studio, Multiverse Council & Commercial GST Invoices',
     ],
     isActive: true,
@@ -115,9 +116,9 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 25000,
     dailyMessageLimit: 5000,
     maxResolution: '8K',
-    voiceQuality: 'Priority Multi-Provider Studio (25,000 credits/mo)',
+    voiceQuality: 'Free Aarav & Kavya Studio Included',
     features: [
-      '25,000 monthly voice & AI credits',
+      '25,000 monthly AI & creative studio credits',
       '5,000 daily high-speed requests',
       '4K/8K Image & Video Studio',
       'Multiverse Council & Priority routing',
@@ -136,9 +137,9 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 60000,
     dailyMessageLimit: -1,
     maxResolution: '8K Master',
-    voiceQuality: 'Dedicated Multi-Provider Priority (60,000 credits/mo)',
+    voiceQuality: 'Free Aarav & Kavya Studio Included',
     features: [
-      '60,000 monthly voice & AI credits',
+      '60,000 monthly AI & creative studio credits',
       'Unrestricted daily requests',
       'Master 8K Studio & Timeline Editor',
       'Commercial API rights & GST invoice',
@@ -157,9 +158,9 @@ export const DEFAULT_PLAN_CATALOG: Record<PlanTier, PlanCatalogEntry> = {
     monthlyCredits: 120000,
     dailyMessageLimit: -1,
     maxResolution: '8K Master',
-    voiceQuality: 'Dedicated SLA Audio Pipeline (120,000 credits/mo)',
+    voiceQuality: 'Free Dedicated SLA Audio Pipeline',
     features: [
-      '120,000 monthly voice & AI credits',
+      '120,000 monthly AI & creative studio credits',
       'Unlimited requests & dedicated priority',
       'Full team invoice & compliance logs',
       '24/7 Priority Architecture Support',
@@ -232,6 +233,7 @@ const memWebhooks = new Map<string, PersistedWebhookEvent>();
 const memVoicePrefs = new Map<string, VoicePreferences>();
 const memVoiceProviders = new Map<VoiceProviderId, PersistedVoiceProviderState>();
 const memVoiceHistory: VoiceUsageHistoryEntry[] = [];
+const memDailyUsage = new Map<string, { userId: string; utcDate: string; used: number; updatedAt: number }>();
 const memUsageLogs: Array<{
   logId: string;
   userId: string;
@@ -263,6 +265,10 @@ async function withFirestore<T>(
     const msg = err?.message || String(err);
     if (
       msg.includes('Could not load the default credentials') ||
+      msg.includes('default credentials') ||
+      msg.includes('Getting metadata from plugin failed') ||
+      msg.includes('Could not refresh access token') ||
+      msg.includes('MetadataLookup') ||
       msg.includes('UNAUTHENTICATED') ||
       msg.includes('PERMISSION_DENIED') ||
       msg.includes('Unable to detect a Project Id')
@@ -806,16 +812,49 @@ export async function finalizeVerifiedPaymentAtomically(params: {
       const credRef = db.collection('user_credits').doc(params.userId);
 
       return db.runTransaction(async (t) => {
-        const existingTx = await t.get(txRef);
-        const existingCred = await t.get(credRef);
-        if (existingTx.exists) {
+        const [existingTx, orderSnap, existingSub, existingCred] = await Promise.all([
+          t.get(txRef),
+          t.get(orderRef),
+          t.get(subRef),
+          t.get(credRef),
+        ]);
+
+        const orderData = orderSnap.exists ? (orderSnap.data() as any) : null;
+        if (orderData?.userId && orderData.userId !== params.userId) {
+          throw new Error('Order ownership mismatch during atomic finalization');
+        }
+        if (orderData?.status === 'refunded') {
+          throw new Error('Refunded order cannot be finalized or reactivated');
+        }
+
+        const isOrderAlreadyPaid = orderData?.status === 'paid';
+        if (existingTx.exists || isOrderAlreadyPaid) {
           const curCred = existingCred.exists
             ? (existingCred.data() as any)
             : { balance: grantedCredits, monthlyAllowance: planEntry.monthlyCredits, totalSpent: 0, voiceSecondsUsed: 0 };
+          const curSubData = existingSub.exists ? (existingSub.data() as any) : null;
+          const curSub: PersistedSubscription = curSubData
+            ? {
+                userId: params.userId,
+                userEmail: params.userEmail,
+                plan: curSubData.plan || params.planId,
+                status: curSubData.status || 'active',
+                interval: curSubData.interval || params.interval,
+                gateway: curSubData.gateway || params.gateway,
+                lastOrderId: curSubData.lastOrderId || params.orderId,
+                lastTransactionId: curSubData.lastTransactionId || safeTxId,
+                startDateMs: Number(curSubData.startDateMs) || now,
+                expiryDateMs: Number(curSubData.expiryDateMs) || expiryDateMs,
+                updatedAt: now,
+              }
+            : subRecord;
+          const existingTxRecord = existingTx.exists
+            ? (existingTx.data() as VerifiedTransactionRecord)
+            : txRecord;
           return {
             alreadyProcessed: true,
-            transaction: existingTx.data() as VerifiedTransactionRecord,
-            subscription: subRecord,
+            transaction: existingTxRecord,
+            subscription: curSub,
             credits: {
               userId: params.userId,
               balance: Number(curCred.balance) || grantedCredits,
@@ -921,7 +960,23 @@ export async function finalizeVerifiedPaymentAtomically(params: {
       });
     },
     () => {
-      if (memTransactions.has(safeTxId)) {
+      const ord = memOrders.get(params.orderId);
+      if (ord && ord.userId !== params.userId) {
+        throw new Error('Order ownership mismatch during atomic finalization');
+      }
+      if (ord?.status === 'refunded') {
+        throw new Error('Refunded order cannot be finalized or reactivated');
+      }
+      let existingOrderTx: VerifiedTransactionRecord | undefined = memTransactions.get(safeTxId);
+      if (!existingOrderTx) {
+        for (const tx of memTransactions.values()) {
+          if (tx.orderId === params.orderId && tx.status === 'paid') {
+            existingOrderTx = tx;
+            break;
+          }
+        }
+      }
+      if (existingOrderTx || ord?.status === 'paid') {
         const existingCred = memCredits.get(params.userId) || {
           userId: params.userId,
           balance: grantedCredits,
@@ -932,14 +987,13 @@ export async function finalizeVerifiedPaymentAtomically(params: {
         };
         return {
           alreadyProcessed: true,
-          transaction: memTransactions.get(safeTxId)!,
+          transaction: existingOrderTx || txRecord,
           subscription: memSubs.get(params.userId) || subRecord,
           credits: existingCred,
         };
       }
       memTransactions.set(safeTxId, txRecord);
       memSubs.set(params.userId, subRecord);
-      const ord = memOrders.get(params.orderId);
       if (ord) {
         ord.status = 'paid';
         ord.updatedAt = now;
@@ -1077,6 +1131,13 @@ export async function processRefundAtomically(params: {
         ) {
           tx.status = 'refunded';
           memTransactions.set(k, tx);
+          if (tx.orderId) {
+            const ord = memOrders.get(tx.orderId);
+            if (ord) {
+              ord.status = 'refunded';
+              ord.updatedAt = Date.now();
+            }
+          }
           const sub = memSubs.get(tx.userId);
           if (sub) {
             sub.plan = 'free';
@@ -1157,14 +1218,18 @@ export async function adminGrantOrRevokeSubscription(params: {
         };
 
   memSubs.set(params.targetUserId, sub);
-  const targetCredits =
+  const monthlyAllowance =
     params.action === 'revoke'
       ? DEFAULT_PLAN_CATALOG.free.monthlyCredits
       : planCatalogEntry.monthlyCredits;
+  const targetCredits =
+    params.action === 'revoke'
+      ? DEFAULT_PLAN_CATALOG.free.monthlyCredits
+      : planCatalogEntry.monthlyCredits * (params.interval === 'yearly' ? 12 : 1);
   memCredits.set(params.targetUserId, {
     userId: params.targetUserId,
     balance: targetCredits,
-    monthlyAllowance: targetCredits,
+    monthlyAllowance,
     totalSpent: memCredits.get(params.targetUserId)?.totalSpent || 0,
     voiceSecondsUsed: memCredits.get(params.targetUserId)?.voiceSecondsUsed || 0,
     updatedAt: now,
@@ -1186,7 +1251,7 @@ export async function adminGrantOrRevokeSubscription(params: {
         {
           userId: params.targetUserId,
           balance: targetCredits,
-          monthlyAllowance: targetCredits,
+          monthlyAllowance,
           updatedAt: Timestamp.now(),
         },
         { merge: true }
@@ -1333,27 +1398,49 @@ export function defaultVoicePreferences(userId: string): VoicePreferences {
     autoLanguageDetect: true,
     autoPunctuation: true,
     autoPlay: true,
+    subtitlesEnabled: false,
+    subtitleLanguage: 'english',
     updatedAt: Date.now(),
   };
 }
 
-export async function getUserVoicePreferences(userId: string): Promise<VoicePreferences> {
+export async function getUserVoicePreferencesWithMeta(
+  userId: string
+): Promise<{ preferences: VoicePreferences; isStored: boolean }> {
   return withFirestore(
     async (db) => {
       const snap = await db.collection('voice_preferences').doc(userId).get();
       if (!snap.exists) {
-        return memVoicePrefs.get(userId) || defaultVoicePreferences(userId);
+        const memPref = memVoicePrefs.get(userId);
+        return {
+          preferences: memPref || defaultVoicePreferences(userId),
+          isStored: Boolean(memPref),
+        };
       }
       const d = snap.data() as any;
       return {
-        ...defaultVoicePreferences(userId),
-        ...d,
-        userId,
-        updatedAt: d.updatedAt?.toMillis?.() || Date.now(),
+        preferences: {
+          ...defaultVoicePreferences(userId),
+          ...d,
+          userId,
+          updatedAt: d.updatedAt?.toMillis?.() || Date.now(),
+        },
+        isStored: true,
       };
     },
-    () => memVoicePrefs.get(userId) || defaultVoicePreferences(userId)
+    () => {
+      const memPref = memVoicePrefs.get(userId);
+      return {
+        preferences: memPref || defaultVoicePreferences(userId),
+        isStored: Boolean(memPref),
+      };
+    }
   );
+}
+
+export async function getUserVoicePreferences(userId: string): Promise<VoicePreferences> {
+  const { preferences } = await getUserVoicePreferencesWithMeta(userId);
+  return preferences;
 }
 
 export async function saveUserVoicePreferences(
@@ -1361,6 +1448,12 @@ export async function saveUserVoicePreferences(
   prefs: Partial<VoicePreferences>
 ): Promise<VoicePreferences> {
   const current = await getUserVoicePreferences(userId);
+  const rawSubLang = String(prefs.subtitleLanguage ?? current.subtitleLanguage ?? 'english').toLowerCase();
+  const normalizedSubLang: 'english' | 'hindi' | 'hinglish' | 'auto' =
+    rawSubLang === 'hindi' || rawSubLang === 'hinglish' || rawSubLang === 'auto'
+      ? rawSubLang
+      : 'english';
+
   const next: VoicePreferences = {
     ...current,
     preferredVoiceId: String(prefs.preferredVoiceId ?? current.preferredVoiceId).slice(0, 128),
@@ -1377,6 +1470,11 @@ export async function saveUserVoicePreferences(
     autoPunctuation:
       typeof prefs.autoPunctuation === 'boolean' ? prefs.autoPunctuation : current.autoPunctuation,
     autoPlay: typeof prefs.autoPlay === 'boolean' ? prefs.autoPlay : current.autoPlay,
+    subtitlesEnabled:
+      typeof prefs.subtitlesEnabled === 'boolean'
+        ? prefs.subtitlesEnabled
+        : Boolean(current.subtitlesEnabled),
+    subtitleLanguage: normalizedSubLang,
     updatedAt: Date.now(),
   };
   memVoicePrefs.set(userId, next);
@@ -1397,6 +1495,8 @@ export async function saveUserVoicePreferences(
         autoLanguageDetect: next.autoLanguageDetect,
         autoPunctuation: next.autoPunctuation,
         autoPlay: next.autoPlay,
+        subtitlesEnabled: Boolean(next.subtitlesEnabled),
+        subtitleLanguage: next.subtitleLanguage || 'english',
         updatedAt: Timestamp.now(),
       });
     },
@@ -1509,3 +1609,120 @@ export async function getVoiceUsageHistory(userId?: string, limitCount: number =
     }
   );
 }
+
+// ============================================================================
+// SERVER-AUTHORITATIVE UTC DAILY CHAT USAGE TRACKING
+// ============================================================================
+
+export function getCurrentUtcDateKey(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export function getNextUtcMidnightIso(date: Date = new Date()): string {
+  const next = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 0, 0, 0));
+  return next.toISOString();
+}
+
+export function sanitizeDailyUsageUserId(rawUserId: string): string {
+  const safe = String(rawUserId || 'guest')
+    .replace(/[^a-zA-Z0-9_\-]/g, '_')
+    .slice(0, 96);
+  return safe || 'guest';
+}
+
+function buildDailyUsageSummary(userId: string, utcDate: string, used: number, limit: number): DailyUsageSummary {
+  const cleanUsed = Math.max(0, Math.floor(Number(used) || 0));
+  const isUnlimited = limit <= 0;
+  return {
+    userId,
+    utcDate,
+    used: cleanUsed,
+    limit,
+    remaining: isUnlimited ? -1 : Math.max(0, limit - cleanUsed),
+    isUnlimited,
+    resetDateUtc: getNextUtcMidnightIso(),
+  };
+}
+
+export async function getDailyChatUsage(
+  rawUserId: string,
+  planId: PlanTier = 'free'
+): Promise<DailyUsageSummary> {
+  const safeUserId = sanitizeDailyUsageUserId(rawUserId);
+  const utcDate = getCurrentUtcDateKey();
+  const docId = `${safeUserId}_${utcDate}`;
+  const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
+  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
+
+  const used = await withFirestore(
+    async (db) => {
+      const snap = await db.collection('daily_usage').doc(docId).get();
+      if (!snap.exists) {
+        return memDailyUsage.get(docId)?.used ?? 0;
+      }
+      const data = snap.data() as any;
+      const serverUsed = Number(data?.used) || 0;
+      memDailyUsage.set(docId, {
+        userId: safeUserId,
+        utcDate,
+        used: serverUsed,
+        updatedAt: Date.now(),
+      });
+      return serverUsed;
+    },
+    () => memDailyUsage.get(docId)?.used ?? 0
+  );
+
+  return buildDailyUsageSummary(safeUserId, utcDate, used, limit);
+}
+
+export async function incrementDailyChatUsage(
+  rawUserId: string,
+  planId: PlanTier = 'free'
+): Promise<DailyUsageSummary> {
+  const safeUserId = sanitizeDailyUsageUserId(rawUserId);
+  const utcDate = getCurrentUtcDateKey();
+  const docId = `${safeUserId}_${utcDate}`;
+  const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
+  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
+
+  const nextUsed = await withFirestore(
+    async (db) => {
+      const docRef = db.collection('daily_usage').doc(docId);
+      const txUsed = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        const existingUsed = snap.exists ? Number((snap.data() as any)?.used) || 0 : 0;
+        const incremented = existingUsed + 1;
+        tx.set(docRef, {
+          usageId: docId,
+          userId: safeUserId,
+          utcDate,
+          used: incremented,
+          updatedAt: Timestamp.now(),
+        });
+        return incremented;
+      });
+      memDailyUsage.set(docId, {
+        userId: safeUserId,
+        utcDate,
+        used: txUsed,
+        updatedAt: Date.now(),
+      });
+      return txUsed;
+    },
+    () => {
+      const prev = memDailyUsage.get(docId)?.used ?? 0;
+      const incremented = prev + 1;
+      memDailyUsage.set(docId, {
+        userId: safeUserId,
+        utcDate,
+        used: incremented,
+        updatedAt: Date.now(),
+      });
+      return incremented;
+    }
+  );
+
+  return buildDailyUsageSummary(safeUserId, utcDate, nextUsed, limit);
+}
+

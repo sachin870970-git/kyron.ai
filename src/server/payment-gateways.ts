@@ -6,14 +6,26 @@ import type {
   PlanTier,
 } from '../types/index.ts';
 
+export function readEnvConfig(key: string): string {
+  const raw = (process.env[key] || '').trim();
+  if (!raw) return '';
+  if (
+    /^(MY_|YOUR_|REPLACE_|ENTER_|CHANGEME|PLACEHOLDER|TEST_PLACEHOLDER|XXX)/i.test(raw) ||
+    raw.toUpperCase().includes('PLACEHOLDER')
+  ) {
+    return '';
+  }
+  return raw;
+}
+
 export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
-  const rzpKey = process.env.RAZORPAY_KEY_ID || '';
-  const rzpSecret = process.env.RAZORPAY_KEY_SECRET || '';
-  const cfApp = process.env.CASHFREE_APP_ID || '';
-  const cfSecret = process.env.CASHFREE_SECRET_KEY || '';
-  const ppMerchant = process.env.PHONEPE_MERCHANT_ID || '';
-  const ppSalt = process.env.PHONEPE_SALT_KEY || '';
-  const stripeKey = process.env.STRIPE_SECRET_KEY || '';
+  const rzpKey = readEnvConfig('RAZORPAY_KEY_ID');
+  const rzpSecret = readEnvConfig('RAZORPAY_KEY_SECRET');
+  const cfApp = readEnvConfig('CASHFREE_APP_ID');
+  const cfSecret = readEnvConfig('CASHFREE_SECRET_KEY');
+  const ppMerchant = readEnvConfig('PHONEPE_MERCHANT_ID');
+  const ppSalt = readEnvConfig('PHONEPE_SALT_KEY');
+  const stripeKey = readEnvConfig('STRIPE_SECRET_KEY');
 
   return [
     {
@@ -35,7 +47,7 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
       region: 'India',
       methods: ['UPI QR', 'UPI Collect', 'Cards', 'NetBanking'],
       configured: Boolean(cfApp && cfSecret),
-      isLiveMode: process.env.CASHFREE_ENV === 'production',
+      isLiveMode: readEnvConfig('CASHFREE_ENV') === 'production',
       missingEnvVars: [
         ...(!cfApp ? ['CASHFREE_APP_ID'] : []),
         ...(!cfSecret ? ['CASHFREE_SECRET_KEY'] : []),
@@ -48,7 +60,7 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
       region: 'India',
       methods: ['UPI Intent', 'UPI QR', 'PhonePe Wallet', 'Cards'],
       configured: Boolean(ppMerchant && ppSalt),
-      isLiveMode: process.env.PHONEPE_ENV === 'production',
+      isLiveMode: readEnvConfig('PHONEPE_ENV') === 'production',
       missingEnvVars: [
         ...(!ppMerchant ? ['PHONEPE_MERCHANT_ID'] : []),
         ...(!ppSalt ? ['PHONEPE_SALT_KEY'] : []),
@@ -108,8 +120,8 @@ export async function createGatewayOrder(params: {
   const { gateway, orderId, userId, userEmail, planId, interval, amountMinor, currency, appOrigin } = params;
 
   if (gateway === 'razorpay') {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const keyId = readEnvConfig('RAZORPAY_KEY_ID');
+    const keySecret = readEnvConfig('RAZORPAY_KEY_SECRET');
     if (!keyId || !keySecret) {
       throw new Error('Razorpay credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the server.');
     }
@@ -152,12 +164,12 @@ export async function createGatewayOrder(params: {
   }
 
   if (gateway === 'cashfree') {
-    const appId = process.env.CASHFREE_APP_ID;
-    const secretKey = process.env.CASHFREE_SECRET_KEY;
+    const appId = readEnvConfig('CASHFREE_APP_ID');
+    const secretKey = readEnvConfig('CASHFREE_SECRET_KEY');
     if (!appId || !secretKey) {
       throw new Error('Cashfree credentials (CASHFREE_APP_ID / CASHFREE_SECRET_KEY) are not configured on the server.');
     }
-    const isProd = process.env.CASHFREE_ENV === 'production';
+    const isProd = readEnvConfig('CASHFREE_ENV') === 'production';
     const baseUrl = isProd ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg';
     const cfRes = await fetch(`${baseUrl}/orders`, {
       method: 'POST',
@@ -201,13 +213,13 @@ export async function createGatewayOrder(params: {
   }
 
   if (gateway === 'phonepe') {
-    const merchantId = process.env.PHONEPE_MERCHANT_ID;
-    const saltKey = process.env.PHONEPE_SALT_KEY;
-    const saltIndex = process.env.PHONEPE_SALT_INDEX || '1';
+    const merchantId = readEnvConfig('PHONEPE_MERCHANT_ID');
+    const saltKey = readEnvConfig('PHONEPE_SALT_KEY');
+    const saltIndex = readEnvConfig('PHONEPE_SALT_INDEX') || '1';
     if (!merchantId || !saltKey) {
       throw new Error('PhonePe credentials (PHONEPE_MERCHANT_ID / PHONEPE_SALT_KEY) are not configured on the server.');
     }
-    const isProd = process.env.PHONEPE_ENV === 'production';
+    const isProd = readEnvConfig('PHONEPE_ENV') === 'production';
     const baseUrl = isProd
       ? 'https://api.phonepe.com/apis/hermes'
       : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
@@ -253,7 +265,7 @@ export async function createGatewayOrder(params: {
   }
 
   if (gateway === 'stripe') {
-    const stripeSecret = process.env.STRIPE_SECRET_KEY;
+    const stripeSecret = readEnvConfig('STRIPE_SECRET_KEY');
     if (!stripeSecret) {
       throw new Error('Stripe credentials (STRIPE_SECRET_KEY) are not configured on the server.');
     }
@@ -327,8 +339,8 @@ export async function verifyPaymentWithGatewayServer(params: {
   const { gateway, orderId, expectedAmountMinor, expectedCurrency } = params;
 
   if (gateway === 'razorpay') {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const keyId = readEnvConfig('RAZORPAY_KEY_ID');
+    const keySecret = readEnvConfig('RAZORPAY_KEY_SECRET');
     if (!keyId || !keySecret) {
       return {
         verified: false,
@@ -417,8 +429,8 @@ export async function verifyPaymentWithGatewayServer(params: {
   }
 
   if (gateway === 'cashfree') {
-    const appId = process.env.CASHFREE_APP_ID;
-    const secretKey = process.env.CASHFREE_SECRET_KEY;
+    const appId = readEnvConfig('CASHFREE_APP_ID');
+    const secretKey = readEnvConfig('CASHFREE_SECRET_KEY');
     if (!appId || !secretKey) {
       return {
         verified: false,
@@ -430,7 +442,7 @@ export async function verifyPaymentWithGatewayServer(params: {
         reason: 'Cashfree credentials not configured on server',
       };
     }
-    const isProd = process.env.CASHFREE_ENV === 'production';
+    const isProd = readEnvConfig('CASHFREE_ENV') === 'production';
     const baseUrl = isProd ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg';
     const cfRes = await fetch(`${baseUrl}/orders/${encodeURIComponent(orderId)}/payments`, {
       headers: {
@@ -467,15 +479,16 @@ export async function verifyPaymentWithGatewayServer(params: {
       };
     }
     const paidMinor = Math.round(Number(paidTx.payment_amount || 0) * 100);
-    if (paidMinor !== expectedAmountMinor) {
+    const paidCurrency = String(paidTx.payment_currency || expectedCurrency).toUpperCase();
+    if (paidMinor !== expectedAmountMinor || paidCurrency !== expectedCurrency) {
       return {
         verified: false,
         status: 'failed',
         gatewayPaymentId: String(paidTx.cf_payment_id),
         method: 'cashfree',
         amountMinor: paidMinor,
-        currency: expectedCurrency,
-        reason: 'Paid amount mismatch with Cashfree order',
+        currency: (paidCurrency as 'INR' | 'USD') || expectedCurrency,
+        reason: 'Paid amount or currency mismatch with Cashfree order',
       };
     }
     return {
@@ -484,14 +497,14 @@ export async function verifyPaymentWithGatewayServer(params: {
       gatewayPaymentId: String(paidTx.cf_payment_id),
       method: `Cashfree (${paidTx.payment_group || 'UPI/Card'})`,
       amountMinor: paidMinor,
-      currency: (paidTx.payment_currency || expectedCurrency) as 'INR' | 'USD',
+      currency: paidCurrency as 'INR' | 'USD',
     };
   }
 
   if (gateway === 'phonepe') {
-    const merchantId = process.env.PHONEPE_MERCHANT_ID;
-    const saltKey = process.env.PHONEPE_SALT_KEY;
-    const saltIndex = process.env.PHONEPE_SALT_INDEX || '1';
+    const merchantId = readEnvConfig('PHONEPE_MERCHANT_ID');
+    const saltKey = readEnvConfig('PHONEPE_SALT_KEY');
+    const saltIndex = readEnvConfig('PHONEPE_SALT_INDEX') || '1';
     if (!merchantId || !saltKey) {
       return {
         verified: false,
@@ -503,7 +516,7 @@ export async function verifyPaymentWithGatewayServer(params: {
         reason: 'PhonePe credentials not configured on server',
       };
     }
-    const isProd = process.env.PHONEPE_ENV === 'production';
+    const isProd = readEnvConfig('PHONEPE_ENV') === 'production';
     const baseUrl = isProd
       ? 'https://api.phonepe.com/apis/hermes'
       : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
@@ -519,7 +532,7 @@ export async function verifyPaymentWithGatewayServer(params: {
     const ppData = (await ppRes.json().catch(() => ({}))) as any;
     const state = ppData?.code;
     const amount = Number(ppData?.data?.amount || 0);
-    if (ppData?.success && state === 'PAYMENT_SUCCESS' && amount === expectedAmountMinor) {
+    if (ppData?.success && state === 'PAYMENT_SUCCESS' && amount === expectedAmountMinor && expectedCurrency === 'INR') {
       return {
         verified: true,
         status: 'paid',
@@ -541,7 +554,7 @@ export async function verifyPaymentWithGatewayServer(params: {
   }
 
   if (gateway === 'stripe') {
-    const stripeSecret = process.env.STRIPE_SECRET_KEY;
+    const stripeSecret = readEnvConfig('STRIPE_SECRET_KEY');
     const sessionId = params.stripeSessionId;
     if (!stripeSecret || !sessionId) {
       return {
@@ -572,15 +585,17 @@ export async function verifyPaymentWithGatewayServer(params: {
     const paid = session.payment_status === 'paid';
     const amountMatches = Number(session.amount_total) === expectedAmountMinor;
     const orderMatches = session.metadata?.orderId === orderId;
-    if (!paid || !amountMatches || !orderMatches) {
+    const sessionCurrency = String(session.currency || '').toUpperCase();
+    const currencyMatches = sessionCurrency === expectedCurrency;
+    if (!paid || !amountMatches || !orderMatches || !currencyMatches) {
       return {
         verified: false,
         status: session.payment_status === 'unpaid' ? 'pending' : 'failed',
         gatewayPaymentId: session.payment_intent || session.id,
         method: 'stripe',
         amountMinor: Number(session.amount_total) || 0,
-        currency: (String(session.currency || expectedCurrency).toUpperCase() as 'INR' | 'USD'),
-        reason: 'Stripe payment status or metadata mismatch',
+        currency: ((sessionCurrency || expectedCurrency) as 'INR' | 'USD'),
+        reason: 'Stripe payment status, currency, amount, or metadata mismatch',
       };
     }
     return {
@@ -589,7 +604,7 @@ export async function verifyPaymentWithGatewayServer(params: {
       gatewayPaymentId: String(session.payment_intent || session.id),
       method: 'Stripe Card',
       amountMinor: Number(session.amount_total),
-      currency: (String(session.currency).toUpperCase() as 'INR' | 'USD'),
+      currency: sessionCurrency as 'INR' | 'USD',
     };
   }
 
@@ -605,14 +620,14 @@ export async function verifyPaymentWithGatewayServer(params: {
 }
 
 export function verifyRazorpayWebhookSignature(rawBody: string, signatureHeader?: string): boolean {
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const secret = readEnvConfig('RAZORPAY_WEBHOOK_SECRET');
   if (!secret || !signatureHeader) return false;
   const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
   return safeTimingEqualHexOrUtf8(signatureHeader, expected);
 }
 
 export function verifyStripeWebhookSignature(rawBody: string, stripeSignatureHeader?: string): boolean {
-  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  const secret = readEnvConfig('STRIPE_WEBHOOK_SECRET');
   if (!secret || !stripeSignatureHeader) return false;
   const parts = Object.fromEntries(
     stripeSignatureHeader.split(',').map((kv) => {
@@ -634,8 +649,15 @@ export function verifyCashfreeWebhookSignature(
   signatureHeader?: string,
   timestampHeader?: string
 ): boolean {
-  const secret = process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY;
+  const secret = readEnvConfig('CASHFREE_WEBHOOK_SECRET') || readEnvConfig('CASHFREE_SECRET_KEY');
   if (!secret || !signatureHeader || !timestampHeader) return false;
+  const parsedTs = Number(timestampHeader);
+  if (Number.isFinite(parsedTs) && parsedTs > 0) {
+    // Cashfree sends x-webhook-timestamp in milliseconds (13 digits) or seconds (10 digits)
+    const tsSec = parsedTs > 1e12 ? parsedTs / 1000 : parsedTs;
+    const ageSec = Math.abs(Math.floor(Date.now() / 1000) - tsSec);
+    if (!Number.isFinite(ageSec) || ageSec > 300) return false;
+  }
   const expected = crypto
     .createHmac('sha256', secret)
     .update(`${timestampHeader}${rawBody}`)
@@ -644,8 +666,8 @@ export function verifyCashfreeWebhookSignature(
 }
 
 export function verifyPhonePeWebhookSignature(base64Response: string, xVerifyHeader?: string): boolean {
-  const saltKey = process.env.PHONEPE_SALT_KEY;
-  const saltIndex = process.env.PHONEPE_SALT_INDEX || '1';
+  const saltKey = readEnvConfig('PHONEPE_SALT_KEY');
+  const saltIndex = readEnvConfig('PHONEPE_SALT_INDEX') || '1';
   if (!saltKey || !xVerifyHeader || !base64Response) return false;
   const expected = `${crypto.createHash('sha256').update(`${base64Response}${saltKey}`).digest('hex')}###${saltIndex}`;
   return safeTimingEqualHexOrUtf8(xVerifyHeader, expected);
@@ -666,8 +688,8 @@ export async function issueGatewayRefund(params: {
     };
   }
   if (gateway === 'razorpay') {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const keyId = readEnvConfig('RAZORPAY_KEY_ID');
+    const keySecret = readEnvConfig('RAZORPAY_KEY_SECRET');
     if (!keyId || !keySecret) throw new Error('Razorpay credentials missing');
     const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
     const res = await fetch(
@@ -687,7 +709,7 @@ export async function issueGatewayRefund(params: {
     };
   }
   if (gateway === 'stripe') {
-    const stripeSecret = process.env.STRIPE_SECRET_KEY;
+    const stripeSecret = readEnvConfig('STRIPE_SECRET_KEY');
     if (!stripeSecret) throw new Error('STRIPE_SECRET_KEY missing');
     const form = new URLSearchParams();
     form.set('payment_intent', gatewayPaymentId);
@@ -708,10 +730,10 @@ export async function issueGatewayRefund(params: {
     };
   }
   if (gateway === 'cashfree') {
-    const appId = process.env.CASHFREE_APP_ID;
-    const secretKey = process.env.CASHFREE_SECRET_KEY;
+    const appId = readEnvConfig('CASHFREE_APP_ID');
+    const secretKey = readEnvConfig('CASHFREE_SECRET_KEY');
     if (!appId || !secretKey) throw new Error('Cashfree credentials missing');
-    const isProd = process.env.CASHFREE_ENV === 'production';
+    const isProd = readEnvConfig('CASHFREE_ENV') === 'production';
     const baseUrl = isProd ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg';
     const res = await fetch(`${baseUrl}/orders/${encodeURIComponent(orderId)}/refunds`, {
       method: 'POST',

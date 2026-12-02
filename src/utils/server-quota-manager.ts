@@ -10,9 +10,39 @@
 export interface QuotaClassification {
   is429: boolean;
   isDailyQuota: boolean;
+  isAuthError?: boolean;
+  isModelNotFound?: boolean;
   retryDelayMs: number;
   friendlyMessage: string;
+  userDiagnostic?: string;
   originalError: string;
+}
+
+export type TtsErrorCategory =
+  | 'none'
+  | 'daily_quota_exhausted'
+  | 'rate_limit'
+  | 'auth_error'
+  | 'model_not_found'
+  | 'provider_error'
+  | 'all_providers_unavailable';
+
+export interface TtsQuotaMetrics {
+  totalRequests: number;
+  successes: number;
+  cacheHits: number;
+  failures: number;
+  quota429Errors: number;
+  dailyQuotaExhaustedErrors: number;
+  fallbackActivations: number;
+  lastModelUsed: string | null;
+  lastProviderUsed: string | null;
+  lastErrorCategory: TtsErrorCategory;
+  lastErrorMessage: string | null;
+  lastUpstreamError: string | null;
+  lastUpstreamStatus: number | null;
+  lastErrorAt: number | null;
+  modelCooldowns: Record<string, { isDailyExhausted: boolean; retryUntilIso: string }>;
 }
 
 export interface ServerApiMetrics {
@@ -31,6 +61,23 @@ export interface ServerApiMetrics {
   estimatedTokens: number;
   dailyQuotaLimit: number;
   activeProvider: string;
+  tts?: TtsQuotaMetrics;
+}
+
+export function sanitizeErrorForMonitoring(raw: unknown): string {
+  const msg = raw instanceof Error ? raw.message : String(raw || '');
+  return msg
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/\bsk-[0-9A-Za-z_-]{12,}/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:key|api_key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/("?(?:api[_-]?key|x-goog-api-key|xi-api-key|authorization)"?\s*[:=]\s*"?)[^"\s,}]+/gi, '$1[REDACTED]');
+}
+
+export function computeExponentialBackoffMs(attemptIndex: number, retryDelayHintMs = 0): number {
+  const base = Math.min(4000, 450 * Math.pow(2, Math.max(0, attemptIndex)));
+  const hinted = retryDelayHintMs > 0 && retryDelayHintMs <= 5000 ? retryDelayHintMs : 0;
+  return Math.max(base, hinted);
 }
 
 class ServerQuotaManager {
@@ -52,6 +99,24 @@ class ServerQuotaManager {
     activeProvider: 'google-gemini',
   };
   private recentLatencies: number[] = [];
+
+  private ttsMetrics: TtsQuotaMetrics = {
+    totalRequests: 0,
+    successes: 0,
+    cacheHits: 0,
+    failures: 0,
+    quota429Errors: 0,
+    dailyQuotaExhaustedErrors: 0,
+    fallbackActivations: 0,
+    lastModelUsed: null,
+    lastProviderUsed: null,
+    lastErrorCategory: 'none',
+    lastErrorMessage: null,
+    lastUpstreamError: null,
+    lastUpstreamStatus: null,
+    lastErrorAt: null,
+    modelCooldowns: {},
+  };
 
   // Model status: records when a model has hit daily quota or temporary rate limit
   private modelStatus: Map<string, { isDailyExhausted: boolean; exhaustedAt: number; retryUntil: number }> = new Map();
@@ -83,6 +148,9 @@ class ServerQuotaManager {
       this.metrics.todayRequests = 0;
       this.metrics.lastResetTimestamp = Date.now();
       this.modelStatus.clear();
+      this.ttsMetrics.dailyQuotaExhaustedErrors = 0;
+      this.ttsMetrics.quota429Errors = 0;
+      this.ttsMetrics.modelCooldowns = {};
       console.log('[QuotaManager] Daily quota cycle reset at Midnight UTC');
     }
   }
@@ -128,37 +196,41 @@ class ServerQuotaManager {
    * Classify API error and extract retry information
    */
   public classifyError(err: any): QuotaClassification {
-    const message = (err?.message || '').toLowerCase();
-    const status = err?.status || err?.code || 0;
+    const rawMsg = sanitizeErrorForMonitoring(err?.message || err || '');
+    const message = rawMsg.toLowerCase();
+    const status = Number(err?.status || err?.code || 0);
 
     const is429 =
       status === 429 ||
       message.includes('429') ||
       message.includes('resource_exhausted') ||
       message.includes('quota') ||
-      message.includes('rate limit');
+      message.includes('rate limit') ||
+      message.includes('too many requests');
 
-    // Daily quota exhaustion detection
+    // Daily quota exhaustion detection (Free Tier daily limits or zero-quota billing required)
     const isDailyQuota =
       message.includes('daily request limit exceeded') ||
       message.includes('per day limit exceeded') ||
       message.includes('generaterequestsperday') ||
       message.includes('generate_content_free_tier_requests') ||
+      message.includes('free_tier_requests') ||
+      message.includes('limit: 0') ||
       message.includes('per-day') ||
       message.includes('daily limit');
 
     // Extract retry delay if available from headers or error details
     let retryDelayMs = 10000; // default 10s
     if (err?.details) {
-      const detailsStr = JSON.stringify(err.details);
+      const detailsStr = sanitizeErrorForMonitoring(JSON.stringify(err.details));
       const match = detailsStr.match(/"retryDelay":\s*"(\d+)s"/i);
       if (match) {
-        retryDelayMs = parseInt(match[1]) * 1000;
+        retryDelayMs = parseInt(match[1], 10) * 1000;
       }
     }
-    const matchSeconds = message.match(/retry in\s+(\d+)\s*s/i) || message.match(/after\s+(\d+)\s*s/i);
+    const matchSeconds = message.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i) || message.match(/after\s+(\d+)\s*s/i);
     if (matchSeconds) {
-      retryDelayMs = parseInt(matchSeconds[1]) * 1000;
+      retryDelayMs = Math.ceil(parseFloat(matchSeconds[1]) * 1000);
     }
 
     if (is429) {
@@ -169,7 +241,7 @@ class ServerQuotaManager {
       }
     }
 
-    let cleanError = err?.message || 'AI engine communication error';
+    let cleanError = rawMsg || 'AI engine communication error';
     try {
       if (cleanError.includes('{') && cleanError.includes('}')) {
         const jsonMatch = cleanError.match(/\{[\s\S]*\}/);
@@ -188,6 +260,8 @@ class ServerQuotaManager {
         }
       }
     } catch {}
+
+    cleanError = sanitizeErrorForMonitoring(cleanError);
 
     if (cleanError.includes('high demand') || cleanError.includes('503') || cleanError.includes('UNAVAILABLE')) {
       cleanError = 'The AI model is currently experiencing high traffic. Please retry in a few seconds.';
@@ -209,17 +283,288 @@ class ServerQuotaManager {
   }
 
   /**
+   * Dedicated TTS error classifier (sanitizes keys & produces exact user-facing diagnostics)
+   */
+  public classifyTtsError(err: any): QuotaClassification {
+    const cls = this.classifyError(err);
+    const lower = cls.originalError.toLowerCase();
+    const status = Number(err?.status || err?.code || 0);
+
+    const isQuotaExceeded =
+      cls.is429 ||
+      lower.includes('exceeded your current quota') ||
+      lower.includes('billing') ||
+      lower.includes('quota exhausted');
+
+    const isDailyQuota =
+      Boolean(err?.isDailyQuota) ||
+      cls.isDailyQuota ||
+      (isQuotaExceeded &&
+        (lower.includes('cooldown active until reset') ||
+          lower.includes('daily free-tier') ||
+          lower.includes('daily quota') ||
+          lower.includes('enable billing')));
+
+    const isAuthError =
+      status === 401 ||
+      status === 403 ||
+      lower.includes('permission_denied') ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('api key not valid') ||
+      lower.includes('access_token_scope_insufficient');
+
+    const isModelNotFound =
+      status === 404 ||
+      lower.includes('not_found') ||
+      lower.includes('is not found for api version') ||
+      lower.includes('not supported for generatecontent');
+
+    const userDiagnostic = isDailyQuota
+      ? 'Premium voice quota exhausted. Text conversation is still available. Gemini TTS daily free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Enable billing or configure a key/secondary TTS provider with available quota.'
+      : isQuotaExceeded
+      ? `Premium voice rate limit reached (429). Text conversation is still available. Retry in ${Math.max(1, Math.round(cls.retryDelayMs / 1000))}s.`
+      : isAuthError
+      ? 'Gemini API key permission or configuration error (403/401). Check active API key scopes and project billing.'
+      : isModelNotFound
+      ? 'Requested Gemini TTS model was unavailable (404). Using supported fallback voice engine.'
+      : cls.originalError || 'TTS speech generation error.';
+
+    return {
+      ...cls,
+      is429: isQuotaExceeded,
+      isDailyQuota,
+      isAuthError,
+      isModelNotFound,
+      userDiagnostic,
+    };
+  }
+
+  public recordTtsRequest(): void {
+    this.ttsMetrics.totalRequests++;
+  }
+
+  public recordTtsSuccess(
+    provider: string,
+    model: string | null,
+    options: { cached?: boolean; fallbackUsed?: boolean } = {}
+  ): void {
+    this.ttsMetrics.successes++;
+    if (options.cached) this.ttsMetrics.cacheHits++;
+    if (options.fallbackUsed) this.ttsMetrics.fallbackActivations++;
+    this.ttsMetrics.lastProviderUsed = provider;
+    if (model) {
+      this.ttsMetrics.lastModelUsed = model;
+      if (!options.cached) {
+        this.modelStatus.delete(model);
+      }
+    }
+    this.ttsMetrics.lastErrorCategory = 'none';
+    this.ttsMetrics.lastErrorMessage = null;
+    this.ttsMetrics.lastUpstreamError = null;
+    this.ttsMetrics.lastUpstreamStatus = null;
+  }
+
+  public recordTtsModelError(model: string, err: any): QuotaClassification {
+    const cls = this.classifyTtsError(err);
+    const errLower = String(err?.message || '').toLowerCase();
+    const isLocalSummary =
+      errLower.includes('cooldown active until reset') ||
+      errLower.includes('gemini tts daily free-tier quota exhausted') ||
+      errLower.includes('gemini tts rate limit reached');
+
+    if (cls.is429) {
+      this.ttsMetrics.quota429Errors++;
+      if (cls.isDailyQuota) {
+        this.ttsMetrics.dailyQuotaExhaustedErrors++;
+      }
+      if (!isLocalSummary) {
+        this.markModelExhausted(model, cls.isDailyQuota, cls.retryDelayMs);
+      }
+    }
+
+    this.ttsMetrics.lastErrorCategory = cls.isDailyQuota
+      ? 'daily_quota_exhausted'
+      : cls.is429
+      ? 'rate_limit'
+      : cls.isAuthError
+      ? 'auth_error'
+      : cls.isModelNotFound
+      ? 'model_not_found'
+      : 'provider_error';
+    this.ttsMetrics.lastErrorMessage = sanitizeErrorForMonitoring(cls.userDiagnostic || cls.originalError).slice(0, 260);
+    if (!isLocalSummary) {
+      this.ttsMetrics.lastUpstreamError = sanitizeErrorForMonitoring(cls.originalError).slice(0, 320);
+      this.ttsMetrics.lastUpstreamStatus = Number(err?.status || err?.code || (cls.is429 ? 429 : 500));
+    }
+    this.ttsMetrics.lastErrorAt = Date.now();
+    return cls;
+  }
+
+  public recordTtsTotalFailure(err: any): QuotaClassification {
+    const cls = this.classifyTtsError(err);
+    const errLower = String(err?.message || '').toLowerCase();
+    const isLocalSummary =
+      errLower.includes('cooldown active until reset') ||
+      errLower.includes('gemini tts daily free-tier quota exhausted') ||
+      errLower.includes('gemini tts rate limit reached');
+
+    this.ttsMetrics.failures++;
+    this.ttsMetrics.lastErrorCategory = cls.isDailyQuota
+      ? 'daily_quota_exhausted'
+      : cls.isAuthError
+      ? 'auth_error'
+      : cls.isModelNotFound
+      ? 'model_not_found'
+      : cls.is429
+      ? 'all_providers_unavailable'
+      : 'provider_error';
+
+    // Preserve real upstream error reason even if subsequent request hit local cooldown sentinel
+    const diagnosticMsg = cls.userDiagnostic || cls.originalError;
+
+    this.ttsMetrics.lastErrorMessage = sanitizeErrorForMonitoring(diagnosticMsg).slice(0, 320);
+    if (!isLocalSummary) {
+      this.ttsMetrics.lastUpstreamError = sanitizeErrorForMonitoring(cls.originalError).slice(0, 320);
+      this.ttsMetrics.lastUpstreamStatus = Number(err?.status || err?.code || (cls.is429 ? 429 : 500));
+    }
+    this.ttsMetrics.lastErrorAt = Date.now();
+    return {
+      ...cls,
+      userDiagnostic: this.ttsMetrics.lastErrorMessage,
+    };
+  }
+
+  public getTtsStatus(): TtsQuotaMetrics {
+    this.checkDailyReset();
+    const cooldowns: Record<string, { isDailyExhausted: boolean; retryUntilIso: string }> = {};
+    const now = Date.now();
+    for (const [model, st] of this.modelStatus.entries()) {
+      if (model.includes('tts') && st.retryUntil > now) {
+        cooldowns[model] = {
+          isDailyExhausted: st.isDailyExhausted,
+          retryUntilIso: new Date(st.retryUntil).toISOString(),
+        };
+      }
+    }
+    return {
+      ...this.ttsMetrics,
+      modelCooldowns: cooldowns,
+    };
+  }
+
+  public getTtsHealthSnapshot(hasGeminiKey: boolean): {
+    healthy: boolean;
+    status: 'healthy' | 'rate_limited' | 'daily_quota_exhausted' | 'auth_error' | 'unconfigured' | 'degraded';
+    primaryModel: string;
+    fallbackModel: string;
+    availableModels: string[];
+    reason: string;
+    upstreamError: string | null;
+    billingOrNewKeyRequired: boolean;
+    resetEstimate: string;
+    retryUntilIso: string | null;
+    retryAfterMs: number;
+    cooldowns: Record<string, { isDailyExhausted: boolean; retryUntilIso: string }>;
+  } {
+    const ttsStatus = this.getTtsStatus();
+    if (!hasGeminiKey) {
+      return {
+        healthy: false,
+        status: 'unconfigured',
+        primaryModel: 'gemini-3.8-flash-lite-tts',
+        fallbackModel: 'gemini-3.8-flash-tts',
+        availableModels: [],
+        reason: 'GEMINI_API_KEY is not configured on the server.',
+        upstreamError: null,
+        billingOrNewKeyRequired: false,
+        resetEstimate: this.getResetEstimate(),
+        retryUntilIso: null,
+        retryAfterMs: 0,
+        cooldowns: ttsStatus.modelCooldowns,
+      };
+    }
+
+    const candidates = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+    const availableModels = candidates.filter((m) => this.isModelAvailable(m));
+
+    if (availableModels.length === 0) {
+      const anyDaily = candidates.some((m) => ttsStatus.modelCooldowns[m]?.isDailyExhausted);
+      const retryTimes = candidates
+        .map((m) => {
+          const iso = ttsStatus.modelCooldowns[m]?.retryUntilIso;
+          return iso ? Date.parse(iso) : 0;
+        })
+        .filter((t) => t > Date.now());
+      const nextRetryMs = retryTimes.length > 0 ? Math.min(...retryTimes) : 0;
+      return {
+        healthy: false,
+        status: anyDaily ? 'daily_quota_exhausted' : 'rate_limited',
+        primaryModel: 'gemini-3.8-flash-lite-tts',
+        fallbackModel: 'gemini-3.8-flash-tts',
+        availableModels: [],
+        reason:
+          ttsStatus.lastErrorMessage ||
+          'Premium voice quota exhausted. Text conversation is still available.',
+        upstreamError: ttsStatus.lastUpstreamError,
+        billingOrNewKeyRequired: anyDaily,
+        resetEstimate: this.getResetEstimate(),
+        retryUntilIso: nextRetryMs > 0 ? new Date(nextRetryMs).toISOString() : null,
+        retryAfterMs: nextRetryMs > 0 ? Math.max(0, nextRetryMs - Date.now()) : 0,
+        cooldowns: ttsStatus.modelCooldowns,
+      };
+    }
+
+    if (ttsStatus.lastErrorCategory === 'auth_error') {
+      return {
+        healthy: false,
+        status: 'auth_error',
+        primaryModel: availableModels[0],
+        fallbackModel: availableModels[1] || 'gemini-3.8-flash-tts',
+        availableModels,
+        reason: ttsStatus.lastErrorMessage || 'Gemini API key permission error.',
+        upstreamError: ttsStatus.lastUpstreamError,
+        billingOrNewKeyRequired: false,
+        resetEstimate: this.getResetEstimate(),
+        retryUntilIso: null,
+        retryAfterMs: 0,
+        cooldowns: ttsStatus.modelCooldowns,
+      };
+    }
+
+    return {
+      healthy: true,
+      status: availableModels.length < candidates.length ? 'degraded' : 'healthy',
+      primaryModel: availableModels[0],
+      fallbackModel: availableModels[1] || 'gemini-3.8-flash-tts',
+      availableModels,
+      reason:
+        availableModels.length < candidates.length
+          ? `Using ${availableModels[0]} (${candidates.find((c) => !availableModels.includes(c))} in cooldown).`
+          : 'Gemini TTS ready.',
+      upstreamError: ttsStatus.lastUpstreamError,
+      billingOrNewKeyRequired: false,
+      resetEstimate: this.getResetEstimate(),
+      retryUntilIso: null,
+      retryAfterMs: 0,
+      cooldowns: ttsStatus.modelCooldowns,
+    };
+  }
+
+  /**
    * Mark a model as exhausted so subsequent calls don't pointlessly hammer it
    */
   public markModelExhausted(model: string, isDaily: boolean, retryDelayMs = 15000): void {
     const now = Date.now();
-    const duration = isDaily ? 6 * 3600 * 1000 : retryDelayMs + 2000;
+    const nextMidnight = new Date();
+    nextMidnight.setUTCHours(24, 0, 0, 0);
+    const untilMidnightMs = Math.max(60 * 1000, nextMidnight.getTime() - now);
+    const duration = isDaily ? untilMidnightMs : retryDelayMs + 2000;
     this.modelStatus.set(model, {
       isDailyExhausted: isDaily,
       exhaustedAt: now,
       retryUntil: now + duration,
     });
-    console.warn(`[QuotaManager] Model ${model} marked as ${isDaily ? 'DAILY EXHAUSTED' : 'TEMPORARILY RATE-LIMITED'} until ${new Date(now + duration).toLocaleTimeString()}`);
+    console.warn(`[QuotaManager] Model ${model} marked as ${isDaily ? 'DAILY EXHAUSTED' : 'TEMPORARILY RATE-LIMITED'} until ${new Date(now + duration).toISOString()}`);
   }
 
   /**
@@ -335,7 +680,10 @@ class ServerQuotaManager {
    */
   public getMetrics(): ServerApiMetrics {
     this.checkDailyReset();
-    return { ...this.metrics };
+    return {
+      ...this.metrics,
+      tts: this.getTtsStatus(),
+    };
   }
 
   /**

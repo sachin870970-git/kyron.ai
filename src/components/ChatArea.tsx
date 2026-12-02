@@ -14,7 +14,6 @@ import {
   FileCode,
   ChevronRight,
   Info,
-  Zap,
   ShieldAlert,
   Crown,
   RefreshCw,
@@ -25,6 +24,11 @@ import {
   GraduationCap,
   ChevronDown,
   Bot,
+  Pause,
+  Play,
+  Square,
+  X,
+  Loader2,
 } from 'lucide-react';
 import {
   ChatSession,
@@ -37,10 +41,9 @@ import {
 } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { formatTimestamp, estimateReadingTime } from '../utils/ai-helpers';
-import { useWebSpeech } from '../hooks/useWebSpeech';
+import { useNeuralVoice, KYRON_VOICE_PROFILES } from '../hooks/useNeuralVoice';
 import { LiveStreamMetrics } from './PerformanceMonitor';
 import { KyronLogo, KyronLoader } from './KyronLogo';
-import { ContextCompass } from './ContextCompass';
 import { AnswerTransparency } from './AnswerTransparency';
 import { AgentExecutionPanel } from './AgentExecutionPanel';
 import {
@@ -88,6 +91,8 @@ interface ChatAreaProps {
   onResolveAgentApproval?: (runId: string, approvalId: string, approved: boolean) => void;
   onDismissAgentPanel?: () => void;
   getAgentHeaders?: () => Promise<Record<string, string>>;
+  isFirebaseSignedIn?: boolean;
+  subtitlesEnabled?: boolean;
 }
 
 interface ChatMessageItemProps {
@@ -98,14 +103,20 @@ interface ChatMessageItemProps {
   onCopy: (content: string, id: string) => void;
   onEditMessage: (messageId: string, newContent: string) => void;
   onOpenArtifact: (artifact: Artifact) => void;
+  isLoadingThis: boolean;
   isSpeakingThis: boolean;
+  isPausedThis: boolean;
   onSpeak: (id: string, content: string) => void;
+  onPause: () => void;
+  onResume: () => void;
+  onStop: () => void;
   rate: number;
   onSetRate: (r: number) => void;
   isArtifactPanelOpen: boolean;
   onToggleArtifactPanel: () => void;
   onRegenerate?: () => void;
   onOpenSubscription?: () => void;
+  subtitlesEnabled?: boolean;
 }
 
 const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
@@ -117,14 +128,20 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
     onCopy,
     onEditMessage,
     onOpenArtifact,
+    isLoadingThis,
     isSpeakingThis,
+    isPausedThis,
     onSpeak,
+    onPause,
+    onResume,
+    onStop,
     rate,
     onSetRate,
     isArtifactPanelOpen,
     onToggleArtifactPanel,
     onRegenerate,
     onOpenSubscription,
+    subtitlesEnabled = false,
   }) => {
     const isUser = message.role === 'user';
     const readingTime = estimateReadingTime(message.content);
@@ -351,8 +368,8 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
               />
             )}
 
-            {/* Voice Mode Captions */}
-            {message.caption && (
+            {/* Voice Mode Captions — strictly OFF unless explicitly enabled by user */}
+            {subtitlesEnabled && message.caption && (
               <div className="mt-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800/70 flex flex-col sm:flex-row items-start sm:items-center gap-2 text-xs">
                 <div className="flex items-center gap-1.5 shrink-0 px-2 py-0.5 rounded-md bg-violet-500/12 text-violet-700 dark:text-cyan-300 border border-violet-500/30 text-[10px] font-mono font-semibold">
                   <span>CC • {subtitleLabel}</span>
@@ -457,34 +474,6 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
               <span>•</span>
               <span>{readingTime.words} words</span>
 
-              {message.modelUsed && (
-                <>
-                  <span>•</span>
-                  <span className="font-mono text-[10px] text-violet-600 dark:text-cyan-400">
-                    {message.modelUsed}
-                  </span>
-                </>
-              )}
-
-              {message.latency && (
-                <>
-                  <span>•</span>
-                  <span
-                    className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 tabular-nums"
-                    title={`TTFT: ${message.latency.ttftMs}ms | Total: ${message.latency.totalMs}ms | Speed: ${message.latency.tokensPerSec || 'N/A'} t/s`}
-                  >
-                    <Zap className="w-2.5 h-2.5 text-emerald-500 dark:text-emerald-400" />
-                    <span>{message.latency.ttftMs}ms TTFT</span>
-                    {message.latency.tokensPerSec ? (
-                      <>
-                        <span className="opacity-40">|</span>
-                        <span>{message.latency.tokensPerSec} t/s</span>
-                      </>
-                    ) : null}
-                  </span>
-                </>
-              )}
-
               <span>•</span>
 
               {/* Copy */}
@@ -521,7 +510,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 </button>
               )}
 
-              {/* Read Aloud */}
+              {/* Read Aloud / Playback Controls */}
               <button
                 type="button"
                 onClick={() => onSpeak(message.id, message.content)}
@@ -529,15 +518,26 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 className={`transition-all flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium ${
                   !message.content.trim()
                     ? 'opacity-40 cursor-not-allowed text-slate-400'
-                    : isSpeakingThis
-                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 ring-1 ring-violet-500/40'
+                    : isLoadingThis || isSpeakingThis || isPausedThis
+                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 ring-1 ring-violet-500/40 cursor-pointer'
                     : 'hover:text-violet-600 dark:hover:text-cyan-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 cursor-pointer'
                 }`}
-                aria-label={isSpeakingThis ? 'Stop reading aloud' : 'Read aloud'}
+                aria-label={
+                  isLoadingThis
+                    ? 'Cancel loading audio'
+                    : isSpeakingThis || isPausedThis
+                    ? 'Stop reading aloud'
+                    : 'Read aloud'
+                }
               >
-                {isSpeakingThis ? (
+                {isLoadingThis ? (
                   <>
-                    <VolumeX className="w-3.5 h-3.5" />
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Generating...</span>
+                  </>
+                ) : isSpeakingThis || isPausedThis ? (
+                  <>
+                    <Square className="w-3 h-3 fill-current" />
                     <span>Stop</span>
                   </>
                 ) : (
@@ -548,22 +548,50 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 )}
               </button>
 
-              {isSpeakingThis && (
-                <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-slate-900 px-1 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px]">
-                  {[1.0, 1.25, 1.5].map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => onSetRate(s)}
-                      className={`px-1 rounded cursor-pointer ${
-                        rate === s
-                          ? 'bg-violet-600 text-white font-bold'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {s}x
-                    </button>
-                  ))}
+              {(isSpeakingThis || isPausedThis) && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => (isPausedThis ? onResume() : onPause())}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 text-[11px] font-medium cursor-pointer"
+                    aria-label={isPausedThis ? 'Resume speech' : 'Pause speech'}
+                  >
+                    {isPausedThis ? (
+                      <>
+                        <Play className="w-3 h-3 fill-current text-emerald-500" />
+                        <span>Resume</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3 fill-current text-amber-500" />
+                        <span>Pause</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 text-[11px] font-medium cursor-pointer"
+                    aria-label="Stop speech"
+                  >
+                    <VolumeX className="w-3 h-3" />
+                  </button>
+                  <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-slate-900 px-1 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px]">
+                    {[1.0, 1.25, 1.5].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => onSetRate(s)}
+                        className={`px-1 rounded cursor-pointer ${
+                          rate === s
+                            ? 'bg-violet-600 text-white font-bold'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {s}x
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -616,12 +644,42 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onResolveAgentApproval,
   onDismissAgentPanel,
   getAgentHeaders,
+  isFirebaseSignedIn = false,
+  subtitlesEnabled = false,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [isExportOpen, setIsExportOpen] = useState(false);
 
-  const { isSpeaking, currentMessageId, speak, stop, rate, setRate } = useWebSpeech();
+  const {
+    voiceGender,
+    voiceOutputMode,
+    isLoadingAudio,
+    isSpeaking,
+    isPaused,
+    isMuted,
+    isPreviewing,
+    currentMessageId,
+    activeLanguage,
+    activeTier,
+    ttsError,
+    fallbackNotice,
+    canRetryAudio,
+    speak,
+    previewVoice,
+    setVoiceGender,
+    setVoiceOutputMode,
+    dismissFallbackPrompt,
+    retryAudio,
+    pause,
+    resume,
+    stop,
+    toggleMute,
+    unlock,
+    clearError,
+    rate,
+    setRate,
+  } = useNeuralVoice();
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const sessionMessages = session?.messages || [];
@@ -678,7 +736,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               {session.title || 'New Workspace Session'}
             </h2>
             <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-              <span className="capitalize font-mono">{session.mode || 'immediate'} mode</span>
+              <span className="capitalize font-mono">
+                {!session.mode || session.mode === 'immediate' || session.mode === 'standard'
+                  ? 'Chat mode'
+                  : `${session.mode} mode`}
+              </span>
               <span>•</span>
               <span>{session.messages.length} messages</span>
             </div>
@@ -705,6 +767,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <button
               type="button"
               onClick={() => {
+                unlock();
                 onToggleConversationMode?.('voice');
                 onOpenVoiceModal?.();
               }}
@@ -719,26 +782,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               <span className="hidden sm:inline">Voice</span>
             </button>
           </div>
-
-          {/* Telemetry HUD toggle */}
-          <button
-            type="button"
-            onClick={onTogglePerfMonitor}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-mono font-medium transition-all cursor-pointer whitespace-nowrap ${
-              isPerfMonitorOpen
-                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40'
-                : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-200 dark:hover:bg-slate-800'
-            }`}
-            title="Toggle Live Performance Monitor"
-          >
-            <Zap className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
-            <span className="hidden sm:inline font-sans font-semibold">Telemetry</span>
-            {lastMetrics?.ttftMs ? (
-              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold hidden md:inline tabular-nums">
-                {lastMetrics.ttftMs}ms
-              </span>
-            ) : null}
-          </button>
 
           {hasArtifacts && (
             <button
@@ -813,15 +856,253 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         </div>
       </div>
 
-      {/* KYRON CONTEXT COMPASS */}
-      {sessionMessages.length > 0 && session.compass && (
-        <ContextCompass
-          compass={session.compass}
-          onUpdateCompass={onUpdateCompass}
-          onApplyNextStep={(prompt) => onSendMessage(prompt, [], session.mode || currentMode)}
-          onClearContext={onClearCompass}
-          isLoading={isLoading}
-        />
+      {/* Neural Voice Mode Controls Bar (Male / Female Selector, Previews, Mute, Pause, Resume, Stop) */}
+      {(conversationMode === 'voice' ||
+        isLoadingAudio ||
+        isSpeaking ||
+        isPaused ||
+        isPreviewing !== null ||
+        fallbackNotice ||
+        ttsError) && (
+        <div className="border-b border-slate-200 dark:border-slate-800/80 px-3 sm:px-4 py-2 bg-cyan-50/70 dark:bg-slate-900/90 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 z-10">
+          <div className="flex items-center gap-2 min-w-0">
+            {isLoadingAudio ? (
+              <Loader2 className="w-3.5 h-3.5 shrink-0 text-cyan-500 animate-spin" />
+            ) : (
+              <Radio
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isSpeaking
+                    ? 'text-cyan-500 animate-pulse'
+                    : isPaused
+                    ? 'text-amber-500'
+                    : isMuted
+                    ? 'text-slate-400'
+                    : 'text-emerald-500'
+                }`}
+              />
+            )}
+            <span
+              className={`font-semibold ${
+                ttsError
+                  ? 'text-amber-700 dark:text-amber-300 leading-snug'
+                  : 'text-slate-800 dark:text-slate-100 truncate'
+              }`}
+            >
+              {ttsError
+                ? ttsError
+                : isPreviewing
+                ? isLoadingAudio
+                  ? `Loading ${KYRON_VOICE_PROFILES[isPreviewing].label} preview...`
+                  : `Playing ${KYRON_VOICE_PROFILES[isPreviewing].label} (${KYRON_VOICE_PROFILES[isPreviewing].personaName})`
+                : isLoadingAudio
+                ? `Generating natural ${KYRON_VOICE_PROFILES[voiceGender].label}...`
+                : isSpeaking
+                ? `Speaking (${KYRON_VOICE_PROFILES[voiceGender].personaName}${
+                    activeLanguage === 'hindi'
+                      ? ' • Hindi'
+                      : activeLanguage === 'hinglish'
+                      ? ' • Hinglish'
+                      : activeLanguage === 'english'
+                      ? ' • English'
+                      : ''
+                  })`
+                : isPaused
+                ? 'Speech paused'
+                : isMuted
+                ? 'Voice output muted'
+                : voiceOutputMode === 'text_only'
+                ? 'Voice output: Text Only (audio disabled)'
+                : voiceOutputMode === 'browser' || activeTier === 'tertiary_browser_local'
+                ? 'Browser Voice (Free) active'
+                : `Voice Mode (${KYRON_VOICE_PROFILES[voiceGender].personaName}) — free voice active`}
+            </span>
+            {(activeTier === 'tertiary_browser_local' || voiceOutputMode === 'browser') && !ttsError && (
+              <span
+                className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 shrink-0"
+                title={fallbackNotice || 'Built-in free browser voice active'}
+              >
+                {fallbackNotice ? 'Free Browser Fallback' : 'Browser Voice (Free)'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {canRetryAudio && activeTier === 'text_only_fallback' && (
+              <button
+                type="button"
+                onClick={() => retryAudio()}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry Voice</span>
+              </button>
+            )}
+
+            {/* Compact Voice Output Mode Switcher */}
+            <div className="flex items-center bg-white dark:bg-slate-950/90 p-0.5 rounded-xl border border-slate-200 dark:border-slate-800 text-[10px]">
+              {(
+                [
+                  { id: 'premium', label: 'Neural Voice' },
+                  { id: 'browser', label: 'Browser Voice (Free)' },
+                  { id: 'text_only', label: 'Text Only' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setVoiceOutputMode(m.id)}
+                  className={`px-2 py-1 rounded-lg font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    voiceOutputMode === m.id
+                      ? m.id === 'premium'
+                        ? 'bg-violet-600 text-white'
+                        : m.id === 'browser'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-700 text-white'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                  title={
+                    m.id === 'browser'
+                      ? 'Browser Voice (Free)'
+                      : m.id === 'text_only'
+                      ? 'Disable spoken voice output cleanly'
+                      : 'Natural Neural Voice (with automatic Free Browser Voice fallback)'
+                  }
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Instant Male / Female Voice Selector + Preview */}
+            <div className="flex items-center gap-1 bg-white dark:bg-slate-950/90 p-0.5 rounded-xl border border-slate-200 dark:border-slate-800">
+              {(['male', 'female'] as const).map((g) => {
+                const profile = KYRON_VOICE_PROFILES[g];
+                const isSelected = voiceGender === g;
+                const isPrevThis = isPreviewing === g;
+                return (
+                  <div key={g} className="flex items-center rounded-lg overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlock();
+                        setVoiceGender(g, {
+                          getAuthHeaders: getAgentHeaders,
+                          isFirebaseSignedIn,
+                        });
+                      }}
+                      className={`px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                        isSelected
+                          ? g === 'female'
+                            ? 'bg-violet-600 text-white'
+                            : 'bg-cyan-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                      title={`${profile.label} (${profile.personaName}): ${profile.tagline}`}
+                    >
+                      {g === 'male' ? 'Male' : 'Female'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => previewVoice(g)}
+                      className={`px-1.5 py-1 text-[10px] font-medium border-l transition-colors cursor-pointer flex items-center gap-0.5 ${
+                        isPrevThis
+                          ? 'bg-rose-600 text-white border-rose-500'
+                          : isSelected
+                          ? g === 'female'
+                            ? 'bg-violet-700 text-violet-100 border-violet-500/40 hover:bg-violet-500'
+                            : 'bg-cyan-700 text-cyan-100 border-cyan-500/40 hover:bg-cyan-500'
+                          : 'text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                      title={`Preview ${profile.label} (${profile.personaName})`}
+                      aria-label={`Preview ${profile.label}`}
+                    >
+                      {isPrevThis && isLoadingAudio ? (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      ) : isPrevThis ? (
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                      ) : (
+                        <Play className="w-2.5 h-2.5 fill-current" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleMute}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                isMuted
+                  ? 'bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300'
+                  : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+              title={isMuted ? 'Unmute voice output' : 'Mute voice output'}
+            >
+              {isMuted ? (
+                <>
+                  <VolumeX className="w-3.5 h-3.5" />
+                  <span>Unmute</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="w-3.5 h-3.5 text-cyan-500" />
+                  <span>Mute</span>
+                </>
+              )}
+            </button>
+
+            {isSpeaking && !isPaused && (
+              <button
+                type="button"
+                onClick={pause}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 font-medium cursor-pointer"
+                title="Pause speech"
+              >
+                <Pause className="w-3.5 h-3.5 text-amber-500" />
+                <span>Pause</span>
+              </button>
+            )}
+
+            {isPaused && (
+              <button
+                type="button"
+                onClick={resume}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer"
+                title="Resume speech"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Resume</span>
+              </button>
+            )}
+
+            {(isLoadingAudio || isSpeaking || isPaused || isPreviewing !== null) && (
+              <button
+                type="button"
+                onClick={stop}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium cursor-pointer"
+                title="Stop speech"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>Stop</span>
+              </button>
+            )}
+
+            {ttsError && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearError();
+                  dismissFallbackPrompt();
+                }}
+                className="p-1 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                title="Dismiss voice alert"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* KYRON 3.0 AUTONOMOUS AGENT MONITOR */}
@@ -850,7 +1131,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               KYRON AI
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 max-w-lg mb-8 leading-relaxed">
-              Fast, multilingual intelligence for direct answers, live web research, deep mathematical reasoning, software engineering, creative drafting, and document analysis.
+              Multilingual intelligence for direct answers, live web research, deep mathematical reasoning, software engineering, creative drafting, and document analysis.
             </p>
 
             {/* Starter Cards for genuinely supported modes */}
@@ -886,12 +1167,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   title: 'Creative Writing',
                   prompt: 'Write a concise sci-fi opening scene set inside an orbital telescope station.',
                 },
-                {
-                  mode: 'immediate' as AIMode,
-                  icon: <Zap className="w-4 h-4 text-sky-500" />,
-                  title: 'Instant Answers',
-                  prompt: 'Compare REST vs GraphQL vs tRPC in a crisp comparison table.',
-                },
               ].map((card, idx) => (
                 <button
                   key={idx}
@@ -925,10 +1200,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     'agent'
                   )
                 }
-                className="sm:col-span-2 group p-3.5 rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/20 hover:border-indigo-400 dark:hover:border-indigo-400/60 transition-all text-left flex items-center justify-between gap-3 shadow-sm cursor-pointer"
+                className="group p-3.5 rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/20 hover:border-indigo-400 dark:hover:border-indigo-400/60 transition-all text-left flex flex-col justify-between shadow-sm cursor-pointer"
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 mb-1">
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center gap-2">
                     <div className="p-1.5 rounded-lg bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
                       <Bot className="w-4 h-4" />
                     </div>
@@ -939,11 +1214,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       KYRON 3.0
                     </span>
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-1">
-                    Decompose multi-step goals, execute tools safely with pause/resume/approval controls, and verify completion.
-                  </p>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-indigo-500 shrink-0 transition-colors" />
                 </div>
-                <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-indigo-500 shrink-0 transition-colors" />
+                <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                  Decompose multi-step goals, execute tools safely with pause/resume/approval controls, and verify completion.
+                </p>
               </button>
             </div>
           </div>
@@ -958,17 +1233,23 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               onCopy={handleCopy}
               onEditMessage={onEditMessage}
               onOpenArtifact={onOpenArtifact}
+              isLoadingThis={isLoadingAudio && currentMessageId === message.id}
               isSpeakingThis={isSpeaking && currentMessageId === message.id}
-              onSpeak={speak}
+              isPausedThis={isPaused && currentMessageId === message.id}
+              onSpeak={(id, content) => speak(id, content, { getAuthHeaders: getAgentHeaders })}
+              onPause={pause}
+              onResume={resume}
+              onStop={stop}
               rate={rate}
               onSetRate={(r) => {
                 setRate(r);
-                speak(message.id, message.content);
+                speak(message.id, message.content, { speed: r, getAuthHeaders: getAgentHeaders });
               }}
               isArtifactPanelOpen={isArtifactPanelOpen}
               onToggleArtifactPanel={onToggleArtifactPanel}
               onRegenerate={onRegenerate}
               onOpenSubscription={onOpenSubscription}
+              subtitlesEnabled={subtitlesEnabled}
             />
           ))
         )}

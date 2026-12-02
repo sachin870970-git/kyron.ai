@@ -3,6 +3,7 @@ import {
   Mic,
   MicOff,
   Volume2,
+  VolumeX,
   Pause,
   X,
   Settings2,
@@ -22,12 +23,14 @@ import {
   Search,
   Save,
   Sliders,
-  Coins,
   Square,
+  Loader2,
+  User,
 } from 'lucide-react';
 import {
   AIMode,
   Attachment,
+  DailyUsageSummary,
   VoiceEmotionTone,
   VoiceGender,
   VoiceModelInfo,
@@ -35,7 +38,7 @@ import {
   VoiceProviderStatus,
 } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
-import { useWebSpeech } from '../hooks/useWebSpeech';
+import { useNeuralVoice, KYRON_VOICE_PROFILES } from '../hooks/useNeuralVoice';
 import { KyronLogo } from './KyronLogo';
 import {
   detectPromptLanguage,
@@ -44,10 +47,17 @@ import {
   SubtitleLanguage,
 } from '../utils/language-detector';
 import { saveVoicePreferencesToFirestore } from '../lib/firebase';
+import {
+  parseSubtitleCommand,
+  persistSubtitlePreferences,
+  readStoredSubtitlePreferences,
+  SubtitleLanguagePref,
+} from '../utils/subtitle-preferences';
 
 interface VoiceChatModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onSwitchToChatMode?: () => void;
   onSendMessage?: (content: string, attachments: Attachment[], mode: AIMode) => Promise<void> | void;
   onAddVoiceTurn?: (
     userContent: string,
@@ -56,7 +66,8 @@ interface VoiceChatModalProps {
       text: string;
       language: SubtitleLanguage;
       promptLanguage?: PromptLanguage;
-    }
+    },
+    dailyUsage?: DailyUsageSummary
   ) => void;
   sessionMessages?: any[];
   currentMode: AIMode;
@@ -66,6 +77,10 @@ interface VoiceChatModalProps {
   creditBalance?: number;
   onCreditsUpdated?: (newBalance: number) => void;
   isFirebaseSignedIn?: boolean;
+  subtitlesEnabled?: boolean;
+  subtitleLanguage?: SubtitleLanguagePref;
+  onUpdateSubtitlePrefs?: (next: { enabled: boolean; language: SubtitleLanguagePref }) => void;
+  onDailyUsageUpdated?: (usage: DailyUsageSummary) => void;
 }
 
 const SUPPORTED_LANGUAGES = [
@@ -123,6 +138,7 @@ interface ConversationTurn {
 export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   isOpen,
   onClose,
+  onSwitchToChatMode,
   onSendMessage,
   onAddVoiceTurn,
   sessionMessages = [],
@@ -133,19 +149,58 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   creditBalance,
   onCreditsUpdated,
   isFirebaseSignedIn = false,
+  subtitlesEnabled,
+  subtitleLanguage,
+  onUpdateSubtitlePrefs,
+  onDailyUsageUpdated,
 }) => {
+  const {
+    voiceGender,
+    voiceId: sharedVoiceId,
+    provider: sharedProvider,
+    voiceOutputMode,
+    isLoadingAudio,
+    isSpeaking,
+    isPaused: isSpeechPaused,
+    isMuted: isSpeechMuted,
+    isPreviewing: sharedPreviewingGender,
+    activeProviderUsed: sharedProviderUsed,
+    activeModelUsed: sharedModelUsed,
+    activeTier,
+    ttsError,
+    fallbackNotice,
+    canRetryAudio,
+    quotaResetEstimate,
+    playbackProgress,
+    speak: speakNeural,
+    previewVoice: previewNeural,
+    setVoiceGender: setSharedVoiceGender,
+    setCustomVoiceProfile,
+    pause: pauseSpeech,
+    resume: resumeSpeech,
+    stop: stopNeuralSpeech,
+    toggleMute: toggleSpeechMute,
+    setVoiceOutputMode,
+    dismissFallbackPrompt,
+    retryAudio,
+    syncHealthSnapshot,
+    unlock: unlockSpeech,
+    clearError: clearSpeechError,
+    setRate,
+  } = useNeuralVoice();
+
   // Voice Catalog & Provider State (Strictly genuinely active providers only)
   const [voiceModels, setVoiceModels] = useState<VoiceModelInfo[]>([]);
   const [voiceProviders, setVoiceProviders] = useState<VoiceProviderStatus[]>([]);
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(
-    defaultVoice.includes(':') ? defaultVoice : `gemini:${defaultVoice}`
-  );
-  const [selectedProvider, setSelectedProvider] = useState<VoiceProviderId>('gemini');
+  const [voiceHealth, setVoiceHealth] = useState<any>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(sharedVoiceId || 'gemini:Kore');
+  const [selectedProvider, setSelectedProvider] = useState<VoiceProviderId>(sharedProvider || 'gemini');
 
   // Voice Settings State
   const [selectedLang, setSelectedLang] = useState('en-IN');
   const [selectedAccent, setSelectedAccent] = useState('Indian');
-  const [selectedGender, setSelectedGender] = useState<VoiceGender>('female');
+  const [selectedGender, setSelectedGender] = useState<VoiceGender>(voiceGender || 'female');
   const [selectedTone, setSelectedTone] = useState<VoiceEmotionTone>('warm');
   const [speechSpeed, setSpeechSpeed] = useState(1.0);
   const [speechPitch, setSpeechPitch] = useState(1.0);
@@ -154,7 +209,6 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   const [autoPunctuation, setAutoPunctuation] = useState(true);
   const [isAutoSpeakEnabled, setIsAutoSpeakEnabled] = useState(true);
   const [handsFreeLoop, setHandsFreeLoop] = useState(true);
-  const [voiceEngineMode, setVoiceEngineMode] = useState<'instant' | 'neural'>('neural');
   const [silenceTimeoutMs, setSilenceTimeoutMs] = useState<number>(1300);
 
   // Panels & Filters
@@ -176,10 +230,15 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   // Multi-Turn Spoken Conversation History
   const [conversationTurns, setConversationTurns] = useState<ConversationTurn[]>([]);
 
-  // Real-time Subtitle & Caption Engine States
-  const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(true);
+  // Real-time Subtitle & Caption Engine States (Strictly OFF by default unless user explicitly enables)
+  const storedSubPrefs = useMemo(() => readStoredSubtitlePreferences(), []);
+  const [isCaptionsEnabled, setIsCaptionsEnabled] = useState<boolean>(
+    typeof subtitlesEnabled === 'boolean' ? subtitlesEnabled : storedSubPrefs.enabled
+  );
   const [captionFontSize, setCaptionFontSize] = useState<'sm' | 'md' | 'lg'>('md');
-  const [captionMode, setCaptionMode] = useState<SubtitleLanguage | 'auto'>('auto');
+  const [captionMode, setCaptionMode] = useState<SubtitleLanguage | 'auto'>(
+    subtitleLanguage || storedSubPrefs.language || 'english'
+  );
   const [detectedPromptLang, setDetectedPromptLang] = useState<PromptLanguage>('english');
   const [activeCaptionLang, setActiveCaptionLang] = useState<SubtitleLanguage>('english');
   const [liveCaptionText, setLiveCaptionText] = useState<string>('');
@@ -187,18 +246,72 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
   const wasOpenRef = useRef(false);
 
-  // Load genuine voice catalog & saved preferences on open
+  useEffect(() => {
+    if (typeof subtitlesEnabled === 'boolean') {
+      setIsCaptionsEnabled(subtitlesEnabled);
+    }
+  }, [subtitlesEnabled]);
+
+  useEffect(() => {
+    if (subtitleLanguage) {
+      setCaptionMode(subtitleLanguage);
+    }
+  }, [subtitleLanguage]);
+
+  // Keep modal gender/voice synced cleanly with global neural voice state
+  useEffect(() => {
+    setSelectedGender(voiceGender);
+    if (sharedVoiceId) setSelectedVoiceId(sharedVoiceId);
+    if (sharedProvider) setSelectedProvider(sharedProvider);
+  }, [voiceGender, sharedVoiceId, sharedProvider]);
+
+  useEffect(() => {
+    if (sharedProviderUsed) {
+      setActiveProviderUsed(sharedProviderUsed);
+    }
+  }, [sharedProviderUsed]);
+
+  useEffect(() => {
+    if (!isLoadingAudio && !isSpeaking && !sharedPreviewingGender) {
+      setPreviewingVoiceId(null);
+    }
+  }, [isLoadingAudio, isSpeaking, sharedPreviewingGender]);
+
+  const loadVoiceHealth = useCallback(async (probe = false) => {
+    setIsCheckingHealth(true);
+    try {
+      const res = await fetch(`/api/voice/health${probe ? '?probe=true' : ''}`);
+      if (res.ok) {
+        const data = await res.json();
+        setVoiceHealth(data);
+        syncHealthSnapshot(data, { probed: probe });
+      }
+    } catch {}
+    finally {
+      setIsCheckingHealth(false);
+    }
+  }, [syncHealthSnapshot]);
+
+  // Load genuine voice catalog, health status & saved preferences on open
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
 
     const loadVoiceCatalogAndPrefs = async () => {
       try {
-        const res = await fetch('/api/voice/models');
-        if (res.ok && !cancelled) {
-          const data = await res.json();
+        const [modelsRes, healthRes] = await Promise.all([
+          fetch('/api/voice/models'),
+          fetch('/api/voice/health'),
+        ]);
+        if (modelsRes.ok && !cancelled) {
+          const data = await modelsRes.json();
           if (Array.isArray(data.models)) setVoiceModels(data.models);
           if (Array.isArray(data.providers)) setVoiceProviders(data.providers);
+        }
+        if (healthRes.ok && !cancelled) {
+          const hData = await healthRes.json();
+          setVoiceHealth(hData);
+          syncHealthSnapshot(hData, { probed: false });
         }
       } catch {}
 
@@ -209,11 +322,8 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           const prefData = await prefRes.json();
           const p = prefData.preferences;
           if (p) {
-            if (p.preferredVoiceId) setSelectedVoiceId(p.preferredVoiceId);
-            if (p.preferredProvider) setSelectedProvider(p.preferredProvider);
             if (p.language) setSelectedLang(p.language);
             if (p.accent) setSelectedAccent(p.accent);
-            if (p.gender) setSelectedGender(p.gender);
             if (p.tone) setSelectedTone(p.tone);
             if (typeof p.speed === 'number') setSpeechSpeed(p.speed);
             if (typeof p.pitch === 'number') setSpeechPitch(p.pitch);
@@ -221,6 +331,22 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             if (typeof p.autoLanguageDetect === 'boolean') setAutoLanguageDetect(p.autoLanguageDetect);
             if (typeof p.autoPunctuation === 'boolean') setAutoPunctuation(p.autoPunctuation);
             if (typeof p.autoPlay === 'boolean') setIsAutoSpeakEnabled(p.autoPlay);
+            if (typeof p.subtitlesEnabled === 'boolean') {
+              setIsCaptionsEnabled(p.subtitlesEnabled);
+              const subLang: SubtitleLanguagePref =
+                p.subtitleLanguage === 'hindi' ||
+                p.subtitleLanguage === 'hinglish' ||
+                p.subtitleLanguage === 'english' ||
+                p.subtitleLanguage === 'auto'
+                  ? p.subtitleLanguage
+                  : 'english';
+              setCaptionMode(subLang);
+              persistSubtitlePreferences({
+                enabled: p.subtitlesEnabled,
+                language: subLang,
+                updatedAt: p.updatedAt || Date.now(),
+              });
+            }
           }
         }
       } catch {}
@@ -230,7 +356,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, getAuthHeaders]);
+  }, [isOpen, getAuthHeaders, syncHealthSnapshot]);
 
   // Synchronize conversation context from active session ONLY when modal opens
   useEffect(() => {
@@ -268,16 +394,8 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
 
-  // Streaming & HTML5 single-active-audio control
-  const playbackCtxRef = useRef<AudioContext | null>(null);
-  const playbackGainRef = useRef<GainNode | null>(null);
-  const activePcmSourcesRef = useRef<AudioBufferSourceNode[]>([]);
-  const nextPlayTimeRef = useRef<number>(0);
-  const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  const ttsAbortRef = useRef<AbortController | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const isSubmittingRef = useRef<boolean>(false);
-  const playbackSessionIdRef = useRef<string | null>(null);
   const isAudioPlayingRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -293,20 +411,9 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     return true;
   };
 
-  const { isSupported: isSynthSupported, isSpeaking, speak, stop: stopSpeaking, setRate } = useWebSpeech();
-
   useEffect(() => {
-    isAudioPlayingRef.current = isSpeaking || currentStatus === 'speaking';
-  }, [isSpeaking, currentStatus]);
-
-  useEffect(() => {
-    if (playbackGainRef.current) {
-      playbackGainRef.current.gain.value = speechVolume;
-    }
-    if (audioElementRef.current) {
-      audioElementRef.current.volume = speechVolume;
-    }
-  }, [speechVolume]);
+    isAudioPlayingRef.current = isSpeaking || isLoadingAudio || currentStatus === 'speaking';
+  }, [isSpeaking, isLoadingAudio, currentStatus]);
 
   const {
     isListening,
@@ -330,9 +437,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       }
     },
     onFinalTranscript: (text) => {
-      const isHtmlAudioPlaying =
-        audioElementRef.current && !audioElementRef.current.paused && !audioElementRef.current.ended;
-      if (isAudioPlayingRef.current || isHtmlAudioPlaying || isAiStreaming || isSubmittingRef.current) {
+      if (isAudioPlayingRef.current || isAiStreaming || isSubmittingRef.current) {
         return;
       }
       if (isValidUserSpeech(text)) {
@@ -496,41 +601,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
   }, [isOpen, isListening, isSpeaking, isMuted, isAiStreaming, currentStatus]);
 
   const stopAllAudioPlayback = useCallback(() => {
-    playbackSessionIdRef.current = null;
     isAudioPlayingRef.current = false;
     setPreviewingVoiceId(null);
-
-    if (ttsAbortRef.current) {
-      ttsAbortRef.current.abort();
-      ttsAbortRef.current = null;
-    }
-
-    // Stop any queued Web Audio streaming PCM nodes
-    if (activePcmSourcesRef.current.length > 0) {
-      for (const src of activePcmSourcesRef.current) {
-        try {
-          src.onended = null;
-          src.stop();
-          src.disconnect();
-        } catch {}
-      }
-      activePcmSourcesRef.current = [];
-    }
-    nextPlayTimeRef.current = 0;
-
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-      audioElementRef.current.onended = null;
-      audioElementRef.current.onerror = null;
-      audioElementRef.current.src = '';
-      audioElementRef.current = null;
-    }
-
-    stopSpeaking();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-  }, [stopSpeaking]);
+    stopNeuralSpeech();
+  }, [stopNeuralSpeech]);
 
   const startListeningRef = useRef(startListening);
   const stopListeningRef = useRef(stopListening);
@@ -573,247 +647,97 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     }
   }, [isOpen]);
 
-  const schedulePcmBase64Chunk = useCallback(
-    (base64Pcm: string, sampleRate: number, sessionId: string) => {
-      if (playbackSessionIdRef.current !== sessionId) return;
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
-        playbackCtxRef.current = new AudioCtx({ sampleRate });
-        const gain = playbackCtxRef.current.createGain();
-        gain.gain.value = speechVolume;
-        gain.connect(playbackCtxRef.current.destination);
-        playbackGainRef.current = gain;
-        nextPlayTimeRef.current = playbackCtxRef.current.currentTime + 0.04;
-      }
-      const ctx = playbackCtxRef.current;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-
-      const bin = atob(base64Pcm);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) {
-        bytes[i] = bin.charCodeAt(i);
-      }
-      const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
-      if (int16.length === 0) return;
-
-      const float32 = new Float32Array(int16.length);
-      for (let i = 0; i < int16.length; i++) {
-        float32[i] = int16[i] / 32768;
-      }
-
-      const audioBuffer = ctx.createBuffer(1, float32.length, sampleRate);
-      audioBuffer.copyToChannel(float32, 0);
-
-      const src = ctx.createBufferSource();
-      src.buffer = audioBuffer;
-      src.playbackRate.value = speechSpeed;
-      if (typeof src.detune !== 'undefined') {
-        src.detune.value = (speechPitch - 1.0) * 600;
-      }
-      src.connect(playbackGainRef.current!);
-
-      const startAt = Math.max(ctx.currentTime + 0.015, nextPlayTimeRef.current);
-      src.start(startAt);
-      const effectiveDuration = audioBuffer.duration / Math.max(0.5, speechSpeed);
-      nextPlayTimeRef.current = startAt + effectiveDuration;
-      activePcmSourcesRef.current.push(src);
-    },
-    [speechPitch, speechSpeed, speechVolume]
-  );
-
-  // Progressive Streaming PCM + Multi-Provider Playback Engine
+  // Real Neural Streaming PCM / WAV Playback Engine (No Browser SpeechSynthesis Simulation)
   const playAudioSpeech = useCallback(
     async (rawText: string, langToUse: string, onEnd?: () => void) => {
       stopAllAudioPlayback();
       setVoiceError(null);
-      const sessionId = `playback-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      playbackSessionIdRef.current = sessionId;
       isAudioPlayingRef.current = true;
       stopListening();
 
-      const cleanSpeech = rawText
-        .replace(/```[\s\S]*?```/g, 'Code block omitted.')
-        .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-        .replace(/[*#_`>]/g, '')
-        .trim();
-
-      if (!cleanSpeech) {
-        if (playbackSessionIdRef.current === sessionId) {
-          playbackSessionIdRef.current = null;
-          isAudioPlayingRef.current = false;
-          setCurrentStatus('idle');
-          onEnd?.();
-        }
-        return;
-      }
-
-      const hasDevanagari = /[\u0900-\u097F]/.test(cleanSpeech);
+      const hasDevanagari = /[\u0900-\u097F]/.test(rawText);
       const isHindi = hasDevanagari || langToUse.startsWith('hi');
       const resolvedLang = isHindi ? 'hi-IN' : langToUse;
 
-      const finishPlayback = () => {
-        if (playbackSessionIdRef.current !== sessionId) return;
-        playbackSessionIdRef.current = null;
+      if (!rawText.trim() || isSpeechMuted) {
         isAudioPlayingRef.current = false;
         setCurrentStatus('idle');
-        setTimeout(() => {
-          onEnd?.();
-        }, 250);
-      };
-
-      // Mode 1: Instant Browser-Native Voice
-      if (voiceEngineMode === 'instant' && isSynthSupported) {
-        setActiveProviderUsed('Browser Web Speech');
-        speak(sessionId, cleanSpeech.slice(0, 900), resolvedLang, finishPlayback);
+        onEnd?.();
         return;
       }
 
-      // Mode 2: Server Streaming / Multi-Provider Neural TTS
-      const ttsController = new AbortController();
-      ttsAbortRef.current = ttsController;
-
-      try {
-        const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
-        const resp = await fetch('/api/tts/stream', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...authHeaders,
-          },
-          body: JSON.stringify({
-            text: cleanSpeech.slice(0, 1500),
-            voiceId: selectedVoiceId,
-            provider: selectedProvider,
-            lang: resolvedLang,
-            accent: selectedAccent,
-            gender: selectedGender,
-            tone: selectedTone,
-            speed: speechSpeed,
-            pitch: speechPitch,
-            autoPunctuation,
-          }),
-          signal: ttsController.signal,
-        });
-
-        if (!resp.ok) {
-          const errJson = await resp.json().catch(() => ({}));
-          throw new Error(errJson.error || `Voice synthesis failed (HTTP ${resp.status})`);
-        }
-
-        const reader = resp.body?.getReader();
-        if (!reader) throw new Error('No TTS audio stream available');
-
-        const decoder = new TextDecoder();
-        let sseBuf = '';
-        let sampleRate = 24000;
-        let receivedPcm = false;
-        let receivedAudioUrl = false;
-
-        const handleSseObj = async (evt: any) => {
-          if (playbackSessionIdRef.current !== sessionId) return;
-          if (evt.type === 'meta') {
-            sampleRate = evt.sampleRate || 24000;
-            if (evt.providerUsed) setActiveProviderUsed(evt.providerUsed);
-          } else if (evt.type === 'pcm' && evt.data) {
-            receivedPcm = true;
-            schedulePcmBase64Chunk(evt.data, sampleRate, sessionId);
-          } else if (evt.type === 'audio' && evt.audioUrl) {
-            receivedAudioUrl = true;
-            if (evt.providerUsed) setActiveProviderUsed(evt.providerUsed);
-            if (typeof evt.remainingCredits === 'number' && onCreditsUpdated) {
-              onCreditsUpdated(evt.remainingCredits);
-            }
-            const audio = new Audio(evt.audioUrl);
-            audio.playbackRate = speechSpeed;
-            audio.volume = speechVolume;
-            audioElementRef.current = audio;
-            audio.onended = () => {
-              if (playbackSessionIdRef.current !== sessionId) return;
-              audioElementRef.current = null;
-              finishPlayback();
-            };
-            audio.onerror = () => {
-              if (playbackSessionIdRef.current !== sessionId) return;
-              audioElementRef.current = null;
-              setVoiceError('Audio playback failed on device output.');
-              finishPlayback();
-            };
-            await audio.play();
-          } else if (evt.type === 'done') {
-            if (evt.providerUsed) setActiveProviderUsed(evt.providerUsed);
-            if (typeof evt.remainingCredits === 'number' && onCreditsUpdated) {
-              onCreditsUpdated(evt.remainingCredits);
-            }
-          } else if (evt.type === 'error') {
-            throw new Error(evt.error || 'Voice streaming error');
-          }
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseBuf += decoder.decode(value, { stream: true });
-          const lines = sseBuf.split('\n');
-          sseBuf = lines.pop() || '';
-          for (const line of lines) {
-            const t = line.trim();
-            if (!t.startsWith('data: ')) continue;
-            try {
-              const parsed = JSON.parse(t.slice(6));
-              await handleSseObj(parsed);
-            } catch (innerErr: any) {
-              if (innerErr?.message && innerErr.message.includes('Voice')) throw innerErr;
-            }
-          }
-        }
-
-        if (playbackSessionIdRef.current !== sessionId) return;
-
-        if (receivedPcm) {
-          const lastSrc = activePcmSourcesRef.current[activePcmSourcesRef.current.length - 1];
-          if (lastSrc) {
-            lastSrc.onended = () => {
-              if (playbackSessionIdRef.current === sessionId) {
-                finishPlayback();
-              }
-            };
-          } else {
-            finishPlayback();
-          }
-          return;
-        }
-
-        if (!receivedAudioUrl) {
-          throw new Error('Speech synthesis returned empty audio payload.');
-        }
-      } catch (err: any) {
-        if (err?.name === 'AbortError') return;
-        setVoiceError(err?.message || 'Unable to generate neural voice audio.');
-        setCurrentStatus('idle');
-        playbackSessionIdRef.current = null;
-        isAudioPlayingRef.current = false;
-      }
+      speakNeural(`voice-${Date.now()}`, rawText, {
+        lang: resolvedLang,
+        tone: selectedTone,
+        speed: speechSpeed,
+        pitch: speechPitch,
+        volume: speechVolume,
+        accent: selectedAccent,
+        autoPunctuation,
+        voiceIdOverride: selectedVoiceId,
+        providerOverride: selectedProvider,
+        genderOverride: selectedGender,
+        getAuthHeaders,
+        onCreditsUpdated,
+        onProviderUsed: (providerName) => {
+          setActiveProviderUsed(providerName);
+        },
+        onStart: () => {
+          setCurrentStatus('speaking');
+        },
+        onEnd: () => {
+          isAudioPlayingRef.current = false;
+          setCurrentStatus('idle');
+          onEnd?.();
+        },
+        onError: (errMsg) => {
+          isAudioPlayingRef.current = false;
+          setCurrentStatus('idle');
+          setVoiceError(errMsg);
+        },
+      });
     },
     [
       autoPunctuation,
       getAuthHeaders,
-      isSynthSupported,
+      isSpeechMuted,
       onCreditsUpdated,
-      schedulePcmBase64Chunk,
       selectedAccent,
       selectedGender,
       selectedProvider,
       selectedTone,
       selectedVoiceId,
-      speak,
+      speakNeural,
       speechPitch,
       speechSpeed,
       speechVolume,
       stopAllAudioPlayback,
       stopListening,
-      voiceEngineMode,
+    ]
+  );
+
+  const handleSwitchGender = useCallback(
+    (gender: VoiceGender) => {
+      unlockSpeech();
+      const profile = KYRON_VOICE_PROFILES[gender];
+      setSelectedGender(gender);
+      setSelectedVoiceId(profile.voiceId);
+      setSelectedProvider(profile.provider);
+      setVoiceError(null);
+      setSharedVoiceGender(gender, {
+        getAuthHeaders,
+        isFirebaseSignedIn,
+        tone: selectedTone,
+        speed: speechSpeed,
+      });
+    },
+    [
+      getAuthHeaders,
+      isFirebaseSignedIn,
+      selectedTone,
+      setSharedVoiceGender,
+      speechSpeed,
+      unlockSpeech,
     ]
   );
 
@@ -823,59 +747,34 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       stopAllAudioPlayback();
       return;
     }
-    stopAllAudioPlayback();
     setVoiceError(null);
     setPreviewingVoiceId(model.id);
-
-    const sessionId = `preview-${Date.now()}`;
-    playbackSessionIdRef.current = sessionId;
-
-    try {
-      const res = await fetch('/api/voice/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          voiceId: model.id,
-          provider: model.provider,
-          lang: model.languageCode,
-          tone: selectedTone,
-          speed: speechSpeed,
-          pitch: speechPitch,
-          accent: model.accent || selectedAccent,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.audioUrl) {
-        throw new Error(data.error || 'Voice preview failed');
-      }
-      if (playbackSessionIdRef.current !== sessionId) return;
-
-      const audio = new Audio(data.audioUrl);
-      audio.playbackRate = speechSpeed;
-      audio.volume = speechVolume;
-      audioElementRef.current = audio;
-      audio.onended = () => {
-        if (playbackSessionIdRef.current === sessionId) {
-          setPreviewingVoiceId(null);
-          audioElementRef.current = null;
-        }
-      };
-      audio.onerror = () => {
-        setPreviewingVoiceId(null);
-        audioElementRef.current = null;
-      };
-      await audio.play();
-    } catch (err: any) {
-      setPreviewingVoiceId(null);
-      setVoiceError(err?.message || 'Preview failed');
-    }
+    previewNeural(model.gender, {
+      tone: selectedTone,
+      speed: speechSpeed,
+      volume: speechVolume,
+      voiceIdOverride: model.id,
+    });
   };
 
   // Persist user's preferred voice and settings to backend API & Firestore
   const handleSavePreferences = async (
     overrideVoiceId?: string,
-    overrideProvider?: VoiceProviderId
+    overrideProvider?: VoiceProviderId,
+    overrideSubEnabled?: boolean,
+    overrideSubLang?: SubtitleLanguagePref
   ) => {
+    const resolvedSubEnabled =
+      typeof overrideSubEnabled === 'boolean' ? overrideSubEnabled : isCaptionsEnabled;
+    const resolvedSubLang: SubtitleLanguagePref =
+      overrideSubLang || (captionMode === 'auto' ? 'auto' : captionMode) || 'english';
+
+    persistSubtitlePreferences({
+      enabled: resolvedSubEnabled,
+      language: resolvedSubLang,
+      updatedAt: Date.now(),
+    });
+
     const payload = {
       userId: 'current',
       preferredVoiceId: overrideVoiceId || selectedVoiceId,
@@ -890,6 +789,8 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       autoLanguageDetect,
       autoPunctuation,
       autoPlay: isAutoSpeakEnabled,
+      subtitlesEnabled: resolvedSubEnabled,
+      subtitleLanguage: resolvedSubLang,
       updatedAt: Date.now(),
     };
 
@@ -919,6 +820,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     setSelectedVoiceId(model.id);
     setSelectedProvider(model.provider);
     setSelectedGender(model.gender);
+    setCustomVoiceProfile(model.id, model.provider, model.gender);
     if (model.accent) setSelectedAccent(model.accent);
     await handleSavePreferences(model.id, model.provider);
   };
@@ -927,6 +829,49 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     async (textToSend: string, overrideLangCode?: string, overrideSubMode?: SubtitleLanguage | 'auto') => {
       const query = textToSend.trim();
       if (!query || isSubmittingRef.current) return;
+
+      // Explicit voice/text subtitle command check (e.g., "Subtitles on", "Turn off subtitles", "Subtitles on in Hinglish")
+      const subCmd = parseSubtitleCommand(query);
+      if (subCmd.matched) {
+        const nextEnabled = Boolean(subCmd.enabled);
+        const nextLang: SubtitleLanguagePref =
+          subCmd.language || (captionMode === 'auto' ? 'english' : captionMode) || 'english';
+        const replyText =
+          subCmd.replyMessage ||
+          (nextEnabled ? 'Subtitles are now ON.' : 'Subtitles are now OFF.');
+        setIsCaptionsEnabled(nextEnabled);
+        setCaptionMode(nextLang);
+        persistSubtitlePreferences({
+          enabled: nextEnabled,
+          language: nextLang,
+          updatedAt: Date.now(),
+        });
+        onUpdateSubtitlePrefs?.({ enabled: nextEnabled, language: nextLang });
+        void handleSavePreferences(undefined, undefined, nextEnabled, nextLang);
+
+        const turnId = `voice-${Date.now()}`;
+        setLastUserSpeech(query);
+        setLiveTranscript('');
+        setLiveCaptionText('');
+        setLastAiResponse(replyText);
+        setConversationTurns((prev) => [
+          ...prev,
+          { id: `${turnId}-u`, role: 'user', content: query, promptLang: 'english' },
+          {
+            id: `${turnId}-m`,
+            role: 'model',
+            content: replyText,
+            promptLang: 'english',
+          },
+        ]);
+        onAddVoiceTurn?.(query, replyText, undefined);
+        if (isAutoSpeakEnabled) {
+          setCurrentStatus('speaking');
+          void playAudioSpeech(replyText, 'en-IN', () => setCurrentStatus('idle'));
+        }
+        return;
+      }
+
       isSubmittingRef.current = true;
       setVoiceError(null);
 
@@ -940,11 +885,17 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       stopListening();
 
       const langUsed = overrideLangCode || selectedLang;
-      const capModeUsed = overrideSubMode ?? captionMode;
+      const effectiveSubtitlesOn = isCaptionsEnabled === true;
+      const capModeUsed = effectiveSubtitlesOn ? (overrideSubMode ?? captionMode) : 'none';
 
       const detection = detectPromptLanguage(query, langUsed);
       const promptLang = detection.detectedLanguage;
-      const targetSubLang = capModeUsed === 'auto' ? detection.targetSubtitleLanguage : capModeUsed;
+      const targetSubLang =
+        capModeUsed === 'auto'
+          ? detection.targetSubtitleLanguage
+          : capModeUsed === 'none'
+          ? 'english'
+          : capModeUsed;
 
       setDetectedPromptLang(promptLang);
       setActiveCaptionLang(targetSubLang);
@@ -995,6 +946,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             messages: outboundMessages,
             mode: currentMode,
             isVoice: true,
+            subtitlesEnabled: effectiveSubtitlesOn,
             captionLanguage: capModeUsed,
             sessionId: `voice-${voiceSessionHdr}`,
           }),
@@ -1013,6 +965,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         let buffer = '';
         let accumulated = '';
         let receivedServerCaption = '';
+        let latestDailyUsage: DailyUsageSummary | undefined;
 
         const processVoiceSseLine = (line: string) => {
           const trimmed = line.trim();
@@ -1035,16 +988,19 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             accumulated += parsed.text;
             setLastAiResponse(accumulated);
 
-            if (targetSubLang === 'hindi' || targetSubLang === 'hinglish' || promptLang === 'english') {
+            if (effectiveSubtitlesOn) {
               setLiveCaptionText(accumulated);
             }
           } else if (parsed.type === 'caption') {
-            if (parsed.text) {
+            if (effectiveSubtitlesOn && parsed.text) {
               receivedServerCaption = parsed.text;
               setLiveCaptionText(parsed.text);
               if (parsed.captionLanguage) setActiveCaptionLang(parsed.captionLanguage);
               if (parsed.detectedLanguage) setDetectedPromptLang(parsed.detectedLanguage);
             }
+          } else if (parsed.type === 'usage' && parsed.dailyUsage) {
+            latestDailyUsage = parsed.dailyUsage;
+            onDailyUsageUpdated?.(parsed.dailyUsage);
           } else if (parsed.type === 'error') {
             throw new Error(parsed.error || 'Voice stream failed');
           }
@@ -1076,37 +1032,40 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         const totalMs = firstTokenMs ?? Math.round(performance.now() - reqStart);
         setLastResponseLatencyMs(totalMs);
 
-        let finalCaptionText = receivedServerCaption;
-        const needsSubtitleConversion =
-          !finalCaptionText &&
-          ((targetSubLang === 'hinglish' && /[\u0900-\u097F]/.test(accumulated)) ||
-            (targetSubLang === 'hindi' && !/[\u0900-\u097F]/.test(accumulated)) ||
-            (targetSubLang === 'english' && detectPromptLanguage(accumulated).detectedLanguage !== 'english'));
+        let finalCaptionText = '';
+        if (effectiveSubtitlesOn) {
+          finalCaptionText = receivedServerCaption;
+          const needsSubtitleConversion =
+            !finalCaptionText &&
+            ((targetSubLang === 'hinglish' && /[\u0900-\u097F]/.test(accumulated)) ||
+              (targetSubLang === 'hindi' && !/[\u0900-\u097F]/.test(accumulated)) ||
+              (targetSubLang === 'english' && detectPromptLanguage(accumulated).detectedLanguage !== 'english'));
 
-        if (needsSubtitleConversion) {
-          try {
-            const subRes = await fetch('/api/voice-subtitle', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                spokenText: accumulated,
-                userPrompt: query,
-                targetLanguage: targetSubLang,
-              }),
-            });
-            if (subRes.ok) {
-              const subData = await subRes.json();
-              if (subData.captionText) {
-                finalCaptionText = subData.captionText;
-                setLiveCaptionText(subData.captionText);
+          if (needsSubtitleConversion) {
+            try {
+              const subRes = await fetch('/api/voice-subtitle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  spokenText: accumulated,
+                  userPrompt: query,
+                  targetLanguage: targetSubLang,
+                }),
+              });
+              if (subRes.ok) {
+                const subData = await subRes.json();
+                if (subData.captionText) {
+                  finalCaptionText = subData.captionText;
+                  setLiveCaptionText(subData.captionText);
+                }
               }
-            }
-          } catch {}
-        }
+            } catch {}
+          }
 
-        if (!finalCaptionText) {
-          finalCaptionText = accumulated;
-          setLiveCaptionText(accumulated);
+          if (!finalCaptionText) {
+            finalCaptionText = accumulated;
+            setLiveCaptionText(accumulated);
+          }
         }
 
         const turnId = `voice-${Date.now()}`;
@@ -1117,19 +1076,26 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             id: `${turnId}-m`,
             role: 'model',
             content: accumulated,
-            captionText: finalCaptionText,
-            captionLang: targetSubLang,
+            captionText: effectiveSubtitlesOn ? finalCaptionText : undefined,
+            captionLang: effectiveSubtitlesOn ? targetSubLang : undefined,
             promptLang,
             latencyMs: totalMs,
           },
         ]);
 
         if (onAddVoiceTurn) {
-          onAddVoiceTurn(query, accumulated, {
-            text: finalCaptionText,
-            language: targetSubLang,
-            promptLanguage: promptLang,
-          });
+          onAddVoiceTurn(
+            query,
+            accumulated,
+            effectiveSubtitlesOn
+              ? {
+                  text: finalCaptionText,
+                  language: targetSubLang,
+                  promptLanguage: promptLang,
+                }
+              : undefined,
+            latestDailyUsage
+          );
         } else if (onSendMessage) {
           onSendMessage(query, [], currentMode);
         }
@@ -1167,10 +1133,13 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
       currentMode,
       handsFreeLoop,
       isAutoSpeakEnabled,
+      isCaptionsEnabled,
       isMuted,
       isOpen,
       onAddVoiceTurn,
+      onDailyUsageUpdated,
       onSendMessage,
+      onUpdateSubtitlePrefs,
       playAudioSpeech,
       selectedLang,
       startListening,
@@ -1186,8 +1155,14 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     startListening('');
   }, [stopAllAudioPlayback, startListening]);
 
+  const handleStopVoiceOutput = useCallback(() => {
+    stopAllAudioPlayback();
+    setCurrentStatus('idle');
+  }, [stopAllAudioPlayback]);
+
   const handleReplay = useCallback(
     (textToReplay?: string, langHint?: string) => {
+      unlockSpeech();
       const targetText = textToReplay || lastAiResponse;
       if (targetText) {
         setCurrentStatus('speaking');
@@ -1201,10 +1176,11 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         });
       }
     },
-    [lastAiResponse, selectedLang, playAudioSpeech, isOpen, isMuted, handsFreeLoop, startListening]
+    [unlockSpeech, lastAiResponse, selectedLang, playAudioSpeech, isOpen, isMuted, handsFreeLoop, startListening]
   );
 
   const toggleMic = useCallback(async () => {
+    unlockSpeech();
     if (isListening) {
       stopListening();
       setIsMuted(true);
@@ -1222,7 +1198,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         setCurrentStatus('listening');
       }
     }
-  }, [isListening, stopListening, requestPermission, hasMicStream, initAudioAnalyser, startListening]);
+  }, [unlockSpeech, isListening, stopListening, requestPermission, hasMicStream, initAudioAnalyser, startListening]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1268,6 +1244,13 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     [voiceModels, selectedVoiceId]
   );
 
+  const displaySubtitleText = liveCaptionText || lastAiResponse;
+  const captionSentences = useMemo(() => {
+    if (!displaySubtitleText) return [];
+    const matched = displaySubtitleText.match(/[^.!?।\u0964\u0965\n]+[.!?।\u0964\u0965\n]*/g);
+    return (matched && matched.length > 0 ? matched : [displaySubtitleText]).map((s) => s.trim()).filter(Boolean);
+  }, [displaySubtitleText]);
+
   if (!isOpen) return null;
 
   const badgeConfig = getSubtitleBadgeConfig({
@@ -1277,7 +1260,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
     reason: '',
   });
 
-  const displaySubtitleText = liveCaptionText || lastAiResponse;
+  const activeCaptionIdx =
+    isSpeaking && captionSentences.length > 1
+      ? Math.min(captionSentences.length - 1, Math.floor(playbackProgress * captionSentences.length))
+      : -1;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-2xl flex flex-col items-center justify-between p-3 sm:p-5 text-slate-100 select-none animate-in fade-in duration-200">
@@ -1286,7 +1272,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         <div className="flex items-center gap-3 min-w-0">
           <KyronLogo size={36} animated={true} />
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm sm:text-base font-bold text-white tracking-tight font-display truncate">
                 KYRON Voice Studio
               </h2>
@@ -1294,24 +1280,29 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               <span className="text-xs text-cyan-300 font-medium hidden sm:inline truncate">
                 {activeVoiceModel ? activeVoiceModel.name.split('—')[0].trim() : 'Neural HD'}
               </span>
-              {typeof creditBalance === 'number' && (
-                <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono text-amber-300">
-                  <Coins className="w-3 h-3" />
-                  <span>{creditBalance} cr</span>
+              {voiceOutputMode === 'text_only' ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-[10px] font-medium text-slate-300">
+                  Text Only
+                </span>
+              ) : (voiceOutputMode === 'browser' || activeTier === 'tertiary_browser_local') && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-medium text-emerald-300">
+                  Browser Voice (Free)
                 </span>
               )}
-              {lastResponseLatencyMs !== null && (
-                <span className="text-xs font-mono tabular-nums text-emerald-400 hidden lg:inline">
-                  {lastResponseLatencyMs}ms
-                </span>
-              )}
+              <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+                <span>Free Voice Mode</span>
+              </span>
             </div>
             <p className="text-xs text-slate-400 truncate">
-              {activeSessionTitle
-                ? `Synced to ${activeSessionTitle}`
+              {voiceOutputMode === 'text_only'
+                ? 'Text Only mode active — spoken audio output disabled'
+                : activeTier === 'tertiary_browser_local' || voiceOutputMode === 'browser'
+                ? `Active Output: Browser Voice (Free)${sharedModelUsed ? ` • ${sharedModelUsed}` : ''}`
                 : activeProviderUsed
-                ? `Active Voice Engine: ${activeProviderUsed}`
-                : 'Low-latency multilingual Hindi, Hinglish & English voice'}
+                ? `Active Voice Engine: ${activeProviderUsed}${sharedModelUsed ? ` (${sharedModelUsed})` : ''}`
+                : activeSessionTitle
+                ? `Synced to ${activeSessionTitle}`
+                : 'Low-latency multilingual Hindi, Hinglish & English neural voice'}
             </p>
           </div>
         </div>
@@ -1332,37 +1323,30 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             <span className="hidden sm:inline">Voices ({voiceModels.length})</span>
           </button>
 
-          {/* Engine Mode Toggle */}
           <button
             type="button"
-            onClick={() => setVoiceEngineMode((prev) => (prev === 'neural' ? 'instant' : 'neural'))}
-            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              voiceEngineMode === 'instant'
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
-            }`}
-            title={
-              voiceEngineMode === 'instant'
-                ? 'Browser Speech (<50ms, 0 credits) — Click for Streaming Neural HD'
-                : 'Streaming Neural HD Voice — Click for Instant Browser Speech'
-            }
-          >
-            <Zap className="w-3.5 h-3.5 text-amber-400" />
-            <span className="hidden sm:inline">{voiceEngineMode === 'instant' ? 'Browser' : 'Neural HD'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsCaptionsEnabled(!isCaptionsEnabled)}
+            onClick={() => {
+              const nextEnabled = !isCaptionsEnabled;
+              const nextLang: SubtitleLanguagePref =
+                captionMode === 'auto' ? 'english' : captionMode;
+              setIsCaptionsEnabled(nextEnabled);
+              persistSubtitlePreferences({
+                enabled: nextEnabled,
+                language: nextLang,
+                updatedAt: Date.now(),
+              });
+              onUpdateSubtitlePrefs?.({ enabled: nextEnabled, language: nextLang });
+              void handleSavePreferences(undefined, undefined, nextEnabled, nextLang);
+            }}
             className={`px-2 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer ${
               isCaptionsEnabled
                 ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
                 : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
             }`}
-            title="Toggle Live Captions"
+            title={isCaptionsEnabled ? 'Turn Subtitles OFF' : 'Turn Subtitles ON'}
           >
             <Subtitles className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">CC</span>
+            <span className="hidden sm:inline">{isCaptionsEnabled ? 'CC ON' : 'CC OFF'}</span>
           </button>
 
           <button
@@ -1539,11 +1523,51 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             })}
           </div>
 
-          {/* Transparent Status of External Providers */}
-          <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/80 text-[11px]">
-            <p className="font-semibold text-slate-300 mb-1.5">
-              Configured Voice Providers Status (Automatic Failover Chain)
-            </p>
+          {/* 3-Tier TTS Architecture & Health Diagnostics */}
+          <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-semibold text-slate-200">
+                3-Tier Speech Engine &amp; Health Status
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadVoiceHealth(true)}
+                disabled={isCheckingHealth}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingHealth ? 'animate-spin' : ''}`} />
+                <span>{isCheckingHealth ? 'Probing...' : 'Check Connection'}</span>
+              </button>
+            </div>
+
+            {voiceHealth?.tier1Primary && (
+              <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800/90 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-200 font-semibold">
+                    Tier 1 (Primary): Gemini TTS ({voiceHealth.tier1Primary.primaryModel})
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] ${
+                      voiceHealth.tier1Primary.status === 'healthy'
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                    }`}
+                  >
+                    {voiceHealth.tier1Primary.status === 'healthy'
+                      ? 'HEALTHY'
+                      : String(voiceHealth.tier1Primary.status || 'UNKNOWN')
+                          .replace(/_/g, ' ')
+                          .toUpperCase()}
+                  </span>
+                </div>
+                {(voiceHealth.tier1Primary.diagnosticMessage || voiceHealth.tier1Primary.reason) && (
+                  <p className="text-[10px] text-amber-300/95 leading-snug">
+                    {voiceHealth.tier1Primary.diagnosticMessage || voiceHealth.tier1Primary.reason}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               {voiceProviders.map((prov) => (
                 <div key={prov.id} className="flex items-center justify-between gap-2 text-slate-400">
@@ -1559,6 +1583,41 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                   )}
                 </div>
               ))}
+            </div>
+
+            <div className="pt-2 border-t border-slate-800/80 space-y-2">
+              <div>
+                <p className="font-semibold text-slate-200">Voice Output Mode (Always Free)</p>
+                <p className="text-[10px] text-slate-400">
+                  Voice Mode is permanently free. If cloud TTS hits a quota limit, KYRON automatically uses Free Browser Voice:
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'premium', label: 'Neural Voice (Auto Free Fallback)' },
+                    { id: 'browser', label: 'Browser Voice (Free)' },
+                    { id: 'text_only', label: 'Text Only' },
+                  ] as const
+                ).map((modeOpt) => (
+                  <button
+                    key={modeOpt.id}
+                    type="button"
+                    onClick={() => setVoiceOutputMode(modeOpt.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[10px] font-semibold border cursor-pointer text-left transition-colors ${
+                      voiceOutputMode === modeOpt.id
+                        ? modeOpt.id === 'premium'
+                          ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                          : modeOpt.id === 'browser'
+                          ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
+                          : 'bg-slate-700 border-slate-500 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {modeOpt.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -1743,13 +1802,22 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               <label className="text-[11px] font-semibold text-slate-300 mb-1 block">Subtitle Language</label>
               <select
                 value={captionMode}
-                onChange={(e) => setCaptionMode(e.target.value as SubtitleLanguage | 'auto')}
+                onChange={(e) => {
+                  const nextLang = e.target.value as SubtitleLanguage | 'auto';
+                  setCaptionMode(nextLang);
+                  persistSubtitlePreferences({
+                    enabled: isCaptionsEnabled,
+                    language: nextLang,
+                    updatedAt: Date.now(),
+                  });
+                  onUpdateSubtitlePrefs?.({ enabled: isCaptionsEnabled, language: nextLang });
+                }}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs text-slate-200 focus:outline-none focus:border-cyan-500"
               >
-                <option value="auto">Auto Match (1:1)</option>
-                <option value="hinglish">Hinglish (Latin)</option>
-                <option value="hindi">हिन्दी (Devanagari)</option>
                 <option value="english">English</option>
+                <option value="hindi">हिन्दी (Devanagari)</option>
+                <option value="hinglish">Hinglish (Latin)</option>
+                <option value="auto">Auto Match (1:1)</option>
               </select>
             </div>
           </div>
@@ -1793,69 +1861,86 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               <span>Hands-Free Mic Loop</span>
             </label>
           </div>
+
+          <div className="pt-2 border-t border-slate-800 space-y-1.5">
+            <span className="text-[11px] font-semibold text-slate-300 block">Voice Output Mode</span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'premium', label: 'Neural Voice (Auto Free Fallback)' },
+                  { id: 'browser', label: 'Browser Voice (Free)' },
+                  { id: 'text_only', label: 'Text Only' },
+                ] as const
+              ).map((modeOpt) => (
+                <button
+                  key={modeOpt.id}
+                  type="button"
+                  onClick={() => setVoiceOutputMode(modeOpt.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border cursor-pointer text-left transition-colors ${
+                    voiceOutputMode === modeOpt.id
+                      ? modeOpt.id === 'premium'
+                        ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
+                        : modeOpt.id === 'browser'
+                        ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
+                        : 'bg-slate-700 border-slate-500 text-white'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {modeOpt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Live TTS Configuration & Diagnostic Status */}
+          <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 text-[11px] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-200">Active TTS Configuration &amp; Health</span>
+                {voiceHealth?.tier1Primary && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                      voiceHealth.tier1Primary.status === 'healthy'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {voiceHealth.tier1Primary.primaryModel}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadVoiceHealth(true)}
+                disabled={isCheckingHealth}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${isCheckingHealth ? 'animate-spin' : ''}`} />
+                <span>{isCheckingHealth ? 'Testing TTS...' : 'Check Connection'}</span>
+              </button>
+            </div>
+            {(voiceHealth?.tier1Primary?.diagnosticMessage || voiceHealth?.tier1Primary?.reason) && (
+              <p className="text-[11px] text-amber-300/95 leading-snug">
+                {voiceHealth.tier1Primary.diagnosticMessage || voiceHealth.tier1Primary.reason}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-slate-400">
+              <span>
+                Male: <strong className="text-slate-200">Aarav</strong> ({voiceHealth?.tier1Primary?.voices?.aarav || 'gemini:Fenrir'})
+              </span>
+              <span>
+                Female: <strong className="text-slate-200">Kavya</strong> ({voiceHealth?.tier1Primary?.voices?.kavya || 'gemini:Kore'})
+              </span>
+              <span>
+                Quota Reset: <strong className="text-slate-200">{voiceHealth?.tier1Primary?.resetEstimate || 'Midnight UTC'}</strong>
+              </span>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Main Center Stage */}
       <main className="w-full max-w-3xl flex-1 min-h-0 flex flex-col items-center justify-between py-2 gap-2 overflow-hidden">
-        {/* 1-Click Spoken Language Switcher */}
-        <div className="flex items-center justify-center gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedLang('en-IN');
-              setCaptionMode('hinglish');
-              if (isListening) {
-                stopListening();
-                setTimeout(() => startListening(''), 180);
-              }
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-              selectedLang === 'en-IN'
-                ? 'bg-cyan-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Hinglish (Latin)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedLang('hi-IN');
-              setCaptionMode('hindi');
-              if (isListening) {
-                stopListening();
-                setTimeout(() => startListening(''), 180);
-              }
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-              selectedLang === 'hi-IN'
-                ? 'bg-amber-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            हिन्दी (Devanagari)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedLang('en-US');
-              setCaptionMode('english');
-              if (isListening) {
-                stopListening();
-                setTimeout(() => startListening(''), 180);
-              }
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-              selectedLang === 'en-US'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            English
-          </button>
-        </div>
-
         {/* Central Visualizer Core + Spectrum */}
         <div className="flex flex-col items-center shrink-0">
           <div className="relative flex items-center justify-center my-1">
@@ -1905,11 +1990,98 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-medium mt-1">
-            {isSpeaking || currentStatus === 'speaking' ? (
+          {/* Instant Male / Female Voice Selector + Previews (switches live without clearing conversation) */}
+          <div className="flex flex-wrap items-center justify-center gap-2 mt-2">
+            {(['male', 'female'] as const).map((g) => {
+              const profile = KYRON_VOICE_PROFILES[g];
+              const isSelected = selectedGender === g;
+              const isPrevThis = sharedPreviewingGender === g;
+              return (
+                <div
+                  key={g}
+                  className={`flex items-center rounded-xl border transition-all overflow-hidden ${
+                    isSelected
+                      ? g === 'female'
+                        ? 'bg-violet-600/20 border-violet-400/70 shadow-sm'
+                        : 'bg-cyan-600/20 border-cyan-400/70 shadow-sm'
+                      : 'bg-slate-900/90 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchGender(g)}
+                    className="px-3 py-1.5 flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
+                    title={profile.tagline}
+                  >
+                    <User
+                      className={`w-3.5 h-3.5 ${
+                        isSelected
+                          ? g === 'female'
+                            ? 'text-violet-300'
+                            : 'text-cyan-300'
+                          : 'text-slate-400'
+                      }`}
+                    />
+                    <span className={isSelected ? 'text-white' : 'text-slate-300'}>
+                      {g === 'male' ? 'Male (Aarav)' : 'Female (Kavya)'}
+                    </span>
+                    {isSelected && <Check className="w-3 h-3 text-emerald-400" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceError(null);
+                      previewNeural(g, {
+                        tone: selectedTone,
+                        speed: speechSpeed,
+                        volume: speechVolume,
+                      });
+                    }}
+                    className={`px-2.5 py-1.5 border-l text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+                      isPrevThis
+                        ? 'bg-rose-600 text-white border-rose-500'
+                        : 'bg-slate-950/60 hover:bg-slate-800 text-slate-300 border-slate-800'
+                    }`}
+                    title={`Preview ${profile.label}`}
+                    aria-label={`Preview ${profile.label}`}
+                  >
+                    {isPrevThis && isLoadingAudio ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : isPrevThis ? (
+                      <Square className="w-3 h-3 fill-current" />
+                    ) : (
+                      <Play className="w-3 h-3 fill-current text-cyan-400" />
+                    )}
+                    <span>{isPrevThis ? 'Stop' : 'Preview'}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 text-xs font-medium mt-2">
+            {isSpeechPaused ? (
+              <span className="text-amber-300 flex items-center gap-1.5">
+                <Pause className="w-3.5 h-3.5 text-amber-400" />
+                <span>KYRON AI voice paused</span>
+              </span>
+            ) : isLoadingAudio ? (
+              <span className="text-cyan-300 flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+                <span>
+                  {sharedPreviewingGender
+                    ? `Loading ${KYRON_VOICE_PROFILES[sharedPreviewingGender].personaName} preview...`
+                    : `Generating natural ${KYRON_VOICE_PROFILES[selectedGender].personaName} voice...`}
+                </span>
+              </span>
+            ) : isSpeaking || currentStatus === 'speaking' ? (
               <span className="text-indigo-300 flex items-center gap-1.5">
                 <Radio className="w-3.5 h-3.5 text-indigo-400 animate-pulse" />
-                <span>KYRON AI is speaking</span>
+                <span>
+                  {sharedPreviewingGender
+                    ? `Previewing ${KYRON_VOICE_PROFILES[sharedPreviewingGender].personaName}`
+                    : `KYRON AI (${KYRON_VOICE_PROFILES[selectedGender].personaName}) is speaking`}
+                </span>
               </span>
             ) : isListening && !isMuted ? (
               <span className="text-cyan-300 flex items-center gap-1.5">
@@ -1939,6 +2111,68 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
           <canvas ref={canvasRef} width={520} height={48} className="w-full max-w-md h-10 mt-1" />
         </div>
+
+        {fallbackNotice && !voiceError && !ttsError && (
+          <div className="w-full max-w-xl bg-emerald-950/60 border border-emerald-700/60 rounded-xl px-3.5 py-2 text-xs text-emerald-100 flex items-center justify-between gap-2 shrink-0">
+            <span className="truncate">{fallbackNotice}</span>
+            <button
+              type="button"
+              onClick={() => {
+                clearSpeechError();
+                dismissFallbackPrompt();
+              }}
+              className="text-emerald-300 hover:text-white cursor-pointer shrink-0"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {(voiceError || ttsError) && (
+          <div className="w-full max-w-xl bg-amber-950/75 border border-amber-700/70 rounded-xl px-3.5 py-2.5 text-xs text-amber-100 space-y-2 shrink-0">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="leading-relaxed font-medium">{voiceError || ttsError}</p>
+                  {quotaResetEstimate && !(voiceError || ttsError || '').includes(quotaResetEstimate) && (
+                    <p className="text-[11px] text-amber-300/90">
+                      Estimated daily reset: {quotaResetEstimate}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {canRetryAudio && activeTier === 'text_only_fallback' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceError(null);
+                      retryAudio();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoiceError(null);
+                    clearSpeechError();
+                    dismissFallbackPrompt();
+                  }}
+                  className="text-amber-300 hover:text-white cursor-pointer shrink-0"
+                  title="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Genuine Error Alerts (Mic or Voice Synthesis/Quota) */}
         {(micError || recognitionError) && (
@@ -1970,28 +2204,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           </div>
         )}
 
-        {voiceError && (
-          <div className="w-full max-w-xl bg-amber-950/60 border border-amber-700/70 rounded-xl p-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
-              <span className="truncate">{voiceError}</span>
-            </div>
-            {voiceEngineMode === 'neural' && isSynthSupported && (
-              <button
-                type="button"
-                onClick={() => {
-                  setVoiceEngineMode('instant');
-                  setVoiceError(null);
-                }}
-                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-              >
-                Use Browser Voice
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Live Closed-Captions Stage */}
+        {/* Live Closed-Captions Stage (Audio-Synchronized Progress & Active Clause Highlight) */}
         {isCaptionsEnabled && (
           <div className="w-full max-w-2xl bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shrink-0 shadow-lg">
             <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800/80 text-xs">
@@ -2019,10 +2232,19 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               </div>
             </div>
 
+            {(isSpeaking || isSpeechPaused) && playbackProgress > 0 && (
+              <div className="w-full h-0.5 bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 via-indigo-400 to-violet-400 transition-all duration-150"
+                  style={{ width: `${Math.round(playbackProgress * 100)}%` }}
+                />
+              </div>
+            )}
+
             <div className="px-4 py-2.5 text-center min-h-[48px] flex items-center justify-center bg-slate-950/60">
               {displaySubtitleText ? (
                 <p
-                  className={`font-medium text-white select-text leading-relaxed ${
+                  className={`font-medium select-text leading-relaxed ${
                     captionFontSize === 'sm'
                       ? 'text-xs'
                       : captionFontSize === 'lg'
@@ -2030,7 +2252,22 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                       : 'text-sm sm:text-base'
                   }`}
                 >
-                  {displaySubtitleText}
+                  {activeCaptionIdx >= 0
+                    ? captionSentences.map((sentence, idx) => (
+                        <span
+                          key={idx}
+                          className={
+                            idx === activeCaptionIdx
+                              ? 'text-cyan-200 bg-cyan-500/15 px-1 rounded transition-colors'
+                              : idx < activeCaptionIdx
+                              ? 'text-slate-400'
+                              : 'text-slate-200'
+                          }
+                        >
+                          {sentence}{' '}
+                        </span>
+                      ))
+                    : <span className="text-white">{displaySubtitleText}</span>}
                 </p>
               ) : (
                 <p className="text-xs text-slate-500">
@@ -2054,9 +2291,9 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                     key={item.label}
                     type="button"
                     onClick={() => {
+                      unlockSpeech();
                       setSelectedLang(item.langCode);
-                      setCaptionMode(item.subMode);
-                      void handleSendSpokenPrompt(item.prompt, item.langCode, item.subMode);
+                      void handleSendSpokenPrompt(item.prompt, item.langCode);
                     }}
                     className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
@@ -2085,9 +2322,6 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                         {turn.role === 'user' ? 'You' : 'KYRON AI'}
                       </span>
                       <div className="flex items-center gap-2">
-                        {turn.latencyMs && (
-                          <span className="font-mono tabular-nums text-emerald-400">{turn.latencyMs}ms</span>
-                        )}
                         {turn.role === 'model' && (
                           <button
                             type="button"
@@ -2102,7 +2336,9 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                       </div>
                     </div>
                     <p className="leading-relaxed">
-                      {turn.role === 'model' && turn.captionText ? turn.captionText : turn.content}
+                      {isCaptionsEnabled && turn.role === 'model' && turn.captionText
+                        ? turn.captionText
+                        : turn.content}
                     </p>
                   </div>
                 </div>
@@ -2135,7 +2371,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
         {liveTranscript.trim() && (
           <button
             type="button"
-            onClick={() => liveTranscript.trim() && void handleSendSpokenPrompt(liveTranscript)}
+            onClick={() => {
+              unlockSpeech();
+              if (liveTranscript.trim()) void handleSendSpokenPrompt(liveTranscript);
+            }}
             className="flex items-center gap-2 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-lg transition-all cursor-pointer"
           >
             <Send className="w-3.5 h-3.5" />
@@ -2147,6 +2386,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              unlockSpeech();
               if (typedPrompt.trim()) {
                 const t = typedPrompt.trim();
                 setTypedPrompt('');
@@ -2188,18 +2428,71 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             <span>{isListening && !isMuted ? 'Listening' : 'Start Mic'}</span>
           </button>
 
-          {currentStatus === 'speaking' && (
+          {/* Voice Output Mute / Unmute */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!isSpeechMuted && (isSpeaking || isSpeechPaused || currentStatus === 'speaking')) {
+                handleStopVoiceOutput();
+              }
+              toggleSpeechMute();
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+              isSpeechMuted
+                ? 'bg-amber-600/25 border border-amber-500/40 text-amber-200'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+            }`}
+            title={isSpeechMuted ? 'Unmute AI voice playback' : 'Mute AI voice playback'}
+          >
+            {isSpeechMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5 text-cyan-400" />}
+            <span>{isSpeechMuted ? 'Unmute' : 'Mute'}</span>
+          </button>
+
+          {/* Pause / Resume Voice Output */}
+          {isSpeaking && !isSpeechPaused && (
             <button
               type="button"
-              onClick={handleInterrupt}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+              onClick={() => {
+                pauseSpeech();
+                setCurrentStatus('idle');
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+              title="Pause AI voice playback"
             >
               <Pause className="w-3.5 h-3.5" />
-              <span>Stop / Interrupt</span>
+              <span>Pause</span>
             </button>
           )}
 
-          {lastAiResponse && currentStatus !== 'speaking' && (
+          {isSpeechPaused && (
+            <button
+              type="button"
+              onClick={() => {
+                resumeSpeech();
+                setCurrentStatus('speaking');
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+              title="Resume AI voice playback"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Resume</span>
+            </button>
+          )}
+
+          {/* Stop Voice Output */}
+          {(isLoadingAudio || isSpeaking || isSpeechPaused || currentStatus === 'speaking') && (
+            <button
+              type="button"
+              onClick={handleStopVoiceOutput}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+              title="Stop AI voice playback"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              <span>Stop</span>
+            </button>
+          )}
+
+          {lastAiResponse && !isLoadingAudio && !isSpeaking && !isSpeechPaused && currentStatus !== 'speaking' && (
             <button
               type="button"
               onClick={() => handleReplay()}
@@ -2241,7 +2534,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => (onSwitchToChatMode ? onSwitchToChatMode() : onClose())}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
           >
             <MessageSquare className="w-3.5 h-3.5 text-slate-400" />

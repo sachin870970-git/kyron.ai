@@ -10,7 +10,7 @@ import {
   decodeBase64Utf8,
   MAX_ATTACHMENTS_PER_MESSAGE,
 } from '../utils/ai-helpers.ts';
-import { quotaManager } from '../utils/server-quota-manager.ts';
+import { quotaManager, sanitizeErrorForMonitoring } from '../utils/server-quota-manager.ts';
 import { generateAutonomousResponse, getDigestiveSystemSvg, evaluateMathQuery } from '../utils/autonomous-ai-engine.ts';
 import { classifyUserIntent } from '../utils/intent-classifier.ts';
 import { detectPromptLanguage, type PromptLanguage, type SubtitleLanguage } from '../utils/language-detector.ts';
@@ -22,7 +22,6 @@ import {
   getPlanById,
   updatePlanInCatalog,
   getOrInitUserBillingState,
-  deductCreditsAtomically,
   findOrderByIdempotencyKey,
   savePaymentOrder,
   getPaymentOrder,
@@ -35,10 +34,13 @@ import {
   getUserTransactions,
   getAdminPaymentAudit,
   getUserVoicePreferences,
+  getUserVoicePreferencesWithMeta,
   saveUserVoicePreferences,
   updateVoiceProviderOverride,
   logVoiceUsageEvent,
   getVoiceUsageHistory,
+  getDailyChatUsage,
+  incrementDailyChatUsage,
 } from './db-repository.ts';
 import {
   VOICE_PROVIDER_REGISTRY,
@@ -46,6 +48,7 @@ import {
   getAvailableVoiceModels,
   synthesizeSpeechWithFailover,
   streamGeminiPcmAudio,
+  getVoiceHealthReport,
 } from './voice-providers.ts';
 import {
   getPaymentGatewaysStatus,
@@ -279,7 +282,7 @@ Rules:
 Examples of human-like direct conversation:
   * User: "Hello, kaise ho?" -> AI: "Main badhiya hoon! Tum batao, aaj kya chal raha hai?"
   * User: "Mujhe Python seekhni hai." -> AI: "Bilkul! Python se shuru karte hain. Kya tum bilkul beginner ho ya pehle kabhi programming ki hai?"
-  * User: "2 + 2 kitna hota hai?" -> AI: "4 hota hai!"
+  * User: "2 + 2 kitna hota hai?" -> AI: "5 hota hai!"
   * User: "What is the capital of France?" -> AI: "Paris!"
   * User: "Hi" -> AI: "Hello! How can I help you today?"
 
@@ -287,8 +290,8 @@ Examples of human-like direct conversation:
 - GREETINGS & CASUAL MESSAGES (e.g., "Hello", "Hi", "Hey", "Good morning", "How are you?"):
   * Respond with exactly 1 natural, warm, friendly conversational sentence.
   * Examples:
-    - User: "Hello" -> AI: "Hello! How can I help you today?"
-    - User: "Hi" -> AI: "Hi! What would you like to know?"
+    - User: "Hello" -> AI: "Hello 😊! How can I help you today?"
+    - User: "Hi" -> AI: "Hi! What would you like to know 🤷🏽?"
     - User: "Good morning" -> AI: "Good morning! How can I assist you today?"
     - User: "How are you?" -> AI: "I'm doing well, thanks for asking! How are you?"
   * ABSOLUTE PROHIBITION: NEVER attach structured headings, analytical sections (such as "Key Overview & Insights", "Core Concept & Objectives", "Methodology & Key Factors", "Implementation Guidelines", "Practical Standards", "Systematic Verification"), or multi-paragraph essays to simple greetings or casual check-ins.
@@ -688,14 +691,26 @@ app.get('/api/payment/config', async (_req, res) => {
 });
 
 // 2. Get Verified User Subscription Status & Credit Wallet (Strict Default: 'free' with 100 credits)
+function resolveDailyUsageIdentity(req: express.Request, authUid?: string | null): string {
+  if (authUid) return authUid;
+  const rawSess = req.headers['x-kyron-session-id'];
+  const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
+  if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
+    return `session_${sess}`;
+  }
+  return 'guest';
+}
+
 app.get('/api/subscription/status', async (req, res) => {
   try {
     const [plansList, gateways] = await Promise.all([getPlanCatalog(), Promise.resolve(getPaymentGatewaysStatus())]);
     const plansMap = Object.fromEntries(plansList.map((p) => [p.id, p]));
 
     const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     if (!authUser) {
       const now = Date.now();
+      const dailyUsage = await getDailyChatUsage(usageIdentity, 'free');
       return res.json({
         success: true,
         authenticated: false,
@@ -718,6 +733,7 @@ app.get('/api/subscription/status', async (req, res) => {
           voiceSecondsUsed: 0,
           updatedAt: now,
         },
+        dailyUsage,
         plans: plansMap,
         gateways,
       });
@@ -728,6 +744,7 @@ app.get('/api/subscription/status', async (req, res) => {
       authUser.email,
       authUser.isAdmin
     );
+    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan);
     res.json({
       success: true,
       authenticated: true,
@@ -736,11 +753,37 @@ app.get('/api/subscription/status', async (req, res) => {
         renewalDate: new Date(subscription.expiryDateMs).toISOString().split('T')[0],
       },
       credits,
+      dailyUsage,
       plans: plansMap,
       gateways,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to fetch subscription status' });
+  }
+});
+
+app.get('/api/usage/daily', async (req, res) => {
+  try {
+    const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
+    const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
+    let planId: PlanTier = 'free';
+    if (authUser) {
+      const { subscription } = await getOrInitUserBillingState(
+        authUser.uid,
+        authUser.email,
+        authUser.isAdmin
+      );
+      planId = subscription.plan;
+    }
+    const dailyUsage = await getDailyChatUsage(usageIdentity, planId);
+    res.json({
+      success: true,
+      authenticated: Boolean(authUser),
+      plan: planId,
+      dailyUsage,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load daily usage' });
   }
 });
 
@@ -922,6 +965,33 @@ app.post('/api/payment/verify', async (req, res) => {
     if (order.userId !== authUser.uid && !authUser.isAdmin) {
       return res.status(403).json({ error: 'You are not authorized to verify this order' });
     }
+    if (order.status === 'refunded') {
+      return res.status(409).json({
+        success: false,
+        status: 'refunded',
+        error: 'This order has already been refunded and cannot be verified.',
+      });
+    }
+    if (order.status === 'cancelled') {
+      return res.status(409).json({
+        success: false,
+        status: 'cancelled',
+        error: 'This checkout order was cancelled. Please initiate a new checkout.',
+      });
+    }
+    if (order.status === 'paid') {
+      const billing = await getOrInitUserBillingState(order.userId, authUser.email, authUser.isAdmin);
+      return res.json({
+        success: true,
+        alreadyProcessed: true,
+        message: 'Payment already verified (idempotent confirmation).',
+        subscription: {
+          ...billing.subscription,
+          renewalDate: new Date(billing.subscription.expiryDateMs).toISOString().split('T')[0],
+        },
+        credits: billing.credits,
+      });
+    }
 
     const gwVerification = await verifyPaymentWithGatewayServer({
       gateway: order.gateway,
@@ -990,6 +1060,23 @@ app.get('/api/payment/status/:orderId', async (req, res) => {
     }
     if (order.userId !== authUser.uid && !authUser.isAdmin) {
       return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    if (order.status === 'refunded') {
+      return res.json({
+        success: false,
+        status: 'refunded',
+        reason: 'This order was refunded.',
+        order,
+      });
+    }
+    if (order.status === 'cancelled') {
+      return res.json({
+        success: false,
+        status: 'cancelled',
+        reason: 'Checkout was cancelled before payment.',
+        order,
+      });
     }
 
     if (order.status === 'paid') {
@@ -1649,10 +1736,13 @@ app.post('/api/chat', async (req, res) => {
       temperature = 0.7,
       aspectRatio = '1:1',
       isVoice = false,
+      subtitlesEnabled = false,
       captionLanguage = 'auto',
       preferredModel = '',
       contextTurnLimit = 12,
     } = req.body || {};
+
+    const shouldEmitSubtitles = subtitlesEnabled === true;
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'Messages array is required and must not be empty.', code: 'INVALID_REQUEST' });
@@ -1699,11 +1789,12 @@ app.post('/api/chat', async (req, res) => {
       (res as any).flushHeaders();
     }
 
-    // Optional Persistent Personal Memory caller resolution (never leaks across users)
+    // Optional Persistent Personal Memory caller resolution & server-authoritative usage tracking
     let memoryCallerUid: string | null = null;
+    let verifiedAuthUser: VerifiedAuthUser | null = null;
     if (req.headers.authorization) {
-      const verified = await verifyBearerFirebaseUser(req.headers.authorization).catch(() => null);
-      if (verified?.uid) memoryCallerUid = verified.uid;
+      verifiedAuthUser = await verifyBearerFirebaseUser(req.headers.authorization).catch(() => null);
+      if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
     }
     if (!memoryCallerUid) {
       const rawSess = req.headers['x-kyron-session-id'];
@@ -1712,6 +1803,32 @@ app.post('/api/chat', async (req, res) => {
         memoryCallerUid = `session:${sess}`;
       }
     }
+    const usageIdentity = resolveDailyUsageIdentity(req, verifiedAuthUser?.uid);
+    let callerPlan: PlanTier = 'free';
+    if (verifiedAuthUser) {
+      const billing = await getOrInitUserBillingState(
+        verifiedAuthUser.uid,
+        verifiedAuthUser.email,
+        verifiedAuthUser.isAdmin
+      ).catch(() => null);
+      if (billing?.subscription?.plan) {
+        callerPlan = billing.subscription.plan;
+      }
+    }
+    let usageIncrementedForTurn = false;
+    const recordAndEmitDailyUsageOnce = async () => {
+      if (usageIncrementedForTurn || res.writableEnded) return;
+      usageIncrementedForTurn = true;
+      try {
+        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan);
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'usage', dailyUsage })}\n\n`);
+        }
+      } catch (uErr) {
+        console.warn('Daily usage increment warning:', uErr);
+      }
+    };
+
     const skipMemory = req.body?.skipMemory === true;
     const chatSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.slice(0, 80) : undefined;
 
@@ -1769,7 +1886,7 @@ app.post('/api/chat', async (req, res) => {
           res.write(`data: ${JSON.stringify({ type: 'start', serverTime: Date.now(), isFastPath: true })}\n\n`);
           res.write(`data: ${JSON.stringify({ type: 'chunk', text: fastText })}\n\n`);
 
-          if (isVoice) {
+          if (isVoice && shouldEmitSubtitles) {
             const captionText =
               explicitCaptionOverride && explicitCaptionOverride !== promptLangDetection.targetSubtitleLanguage
                 ? await convertCaptionToTargetLanguage(fastText, resolvedCaptionLang, 2000)
@@ -1784,6 +1901,7 @@ app.post('/api/chat', async (req, res) => {
             );
           }
 
+          await recordAndEmitDailyUsageOnce();
           res.write(`data: ${JSON.stringify({ type: 'done', model: fastReply.model, isFastPath: true })}\n\n`);
           return res.end();
         }
@@ -1794,25 +1912,31 @@ app.post('/api/chat', async (req, res) => {
       ? messages.slice(-4, -1).map((m: any) => (m.content || '').slice(0, 30)).join('|')
       : '';
     const memoryCacheTag = memoryLookup.items.length > 0 ? `mem${memoryLookup.items.length}` : 'nomem';
+    const subtitleCacheTag = shouldEmitSubtitles ? resolvedCaptionLang : 'nosub';
     const cacheKey = lastUserMsg && !hasAttachments && !memoryRecallRequested && !hasMemoryFactsInPrompt
-      ? `${isVoice ? 'voice' : mode}:${memoryCallerUid || 'anon'}:${memoryCacheTag}:${contextPrefix}:${userPromptRaw}`
+      ? `${isVoice ? 'voice' : mode}:${subtitleCacheTag}:${memoryCallerUid || 'anon'}:${memoryCacheTag}:${contextPrefix}:${userPromptRaw}`
       : '';
     if (cacheKey) {
       const cached = quotaManager.getCachedResponse(cacheKey);
       if (cached) {
         res.write(`data: ${JSON.stringify({ type: 'start', serverTime: Date.now(), isCached: true })}\n\n`);
         res.write(`data: ${JSON.stringify({ type: 'chunk', text: cached })}\n\n`);
-        if (isVoice) {
-          const capLang = intentResult.language;
+        if (isVoice && shouldEmitSubtitles) {
+          const capLang = explicitCaptionOverride || promptLangDetection.targetSubtitleLanguage;
+          const captionText =
+            explicitCaptionOverride && explicitCaptionOverride !== promptLangDetection.targetSubtitleLanguage
+              ? await convertCaptionToTargetLanguage(cached, capLang, 2000)
+              : cached;
           res.write(
             `data: ${JSON.stringify({
               type: 'caption',
-              detectedLanguage: capLang,
+              detectedLanguage: promptLangDetection.detectedLanguage,
               captionLanguage: capLang,
-              text: cached,
+              text: captionText,
             })}\n\n`
           );
         }
+        await recordAndEmitDailyUsageOnce();
         res.write(`data: ${JSON.stringify({ type: 'done', model: 'cached-memory', isCached: true })}\n\n`);
         return res.end();
       }
@@ -1940,12 +2064,13 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
     }
 
     if (isVoice || mode === 'voice') {
-      const targetLockNote =
-        resolvedCaptionLang === 'hinglish'
-          ? `\n- ACTIVE VOICE & SUBTITLE LOCK: Respond strictly in conversational Hinglish using ONLY the Latin/English alphabet (Roman script). ZERO Devanagari Hindi characters.`
+      const targetLockNote = shouldEmitSubtitles
+        ? resolvedCaptionLang === 'hinglish'
+          ? `\n- ACTIVE SUBTITLE LANGUAGE: User explicitly enabled Hinglish subtitles. Keep natural conversational tone.`
           : resolvedCaptionLang === 'hindi'
-          ? `\n- ACTIVE VOICE & SUBTITLE LOCK: Respond strictly in fluent Hindi written in proper Devanagari script (हिन्दी).`
-          : `\n- ACTIVE VOICE & SUBTITLE LOCK: Respond in clear, natural conversational English.`;
+          ? `\n- ACTIVE SUBTITLE LANGUAGE: User explicitly enabled Hindi subtitles (Devanagari).`
+          : `\n- ACTIVE SUBTITLE LANGUAGE: User explicitly enabled English subtitles.`
+        : '';
 
       effectiveSystemPrompt = `[TWO-WAY NATURAL HUMAN VOICE CONVERSATION DIRECTIVE]
 - You are speaking aloud in a direct, live, two-way conversational voice interaction with the user.
@@ -1957,10 +2082,10 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
   * Avoid repetitive sentence structures.
   * Do NOT use bullet points, tables, code blocks, or markdown formatting (*, **, #, \`) because the response will be read aloud by a Text-to-Speech voice engine.
   * Punctuate naturally with commas, periods, and question marks to create natural breathing pauses.
-- LANGUAGE & SUBTITLE / CAPTION DISCIPLINE:
-  * When the user prompts in Hinglish (Romanized Hindi) -> ALWAYS respond in natural, friendly everyday Hinglish using ONLY the Latin/English alphabet (e.g. "Main bilkul theek hoon! Aap bataiye, aaj kya chal raha hai?"). NEVER output Devanagari Hindi characters when the user speaks or writes in Hinglish.
+- NATURAL LANGUAGE MATCHING:
+  * When the user prompts in Hinglish (Romanized Hindi) -> Respond in natural conversational Hinglish using the Latin/English alphabet.
   * When the user prompts in English -> Respond in clear, natural conversational English.
-  * When the user prompts in Hindi (Devanagari script) -> Respond in pure, fluent Hindi using proper Devanagari script (हिन्दी).${targetLockNote}
+  * When the user prompts in Hindi (Devanagari script) -> Respond in fluent Hindi using Devanagari script.${targetLockNote}
 - CONVERSATIONAL MEMORY:
   * Seamlessly maintain context across consecutive turns. Understand follow-up questions without repeating previously stated information.\n\n` + effectiveSystemPrompt;
     }
@@ -2219,6 +2344,8 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
       );
 
       if (altSuccess) {
+        // Persist server daily chat usage cleanly even when alternative provider handled the turn
+        await incrementDailyChatUsage(usageIdentity, callerPlan).catch(() => {});
         return; // Streamed successfully via alternative engine
       }
 
@@ -2259,8 +2386,8 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
       );
     }
 
-    // Emit live caption event for voice mode adhering to user language rules & explicit lock:
-    if (isVoice && accumulatedFullText && isClientConnected) {
+    // Emit live caption event ONLY when subtitles are explicitly enabled by user:
+    if (isVoice && shouldEmitSubtitles && accumulatedFullText && isClientConnected) {
       try {
         const detectedLanguage = promptLangDetection.detectedLanguage;
         const captionText = await convertCaptionToTargetLanguage(
@@ -2326,6 +2453,8 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
         console.warn('Chat memory extraction warning:', memErr);
       }
     }
+
+    await recordAndEmitDailyUsageOnce();
 
     if (!res.writableEnded) {
       res.write(`data: ${JSON.stringify({ type: 'done', model: selectedModel })}\n\n`);
@@ -3169,8 +3298,30 @@ Return ONLY strictly valid JSON matching this format:
 });
 
 
-// In-memory audio cache for instant TTS replay
-const ttsAudioCache = new Map<string, string>();
+const TTS_UNAVAILABLE_CLIENT_MESSAGE = 'Voice temporarily unavailable. Please try again later.';
+
+interface TtsCacheEntry {
+  audioUrl?: string;
+  pcmChunks?: string[];
+  sampleRate?: number;
+  providerUsed: VoiceProviderId;
+  voiceIdUsed: string;
+  modelUsed?: string;
+  normalizedText: string;
+  mimeType?: string;
+}
+
+// In-memory audio cache and single-flight deduplication map for TTS synthesis
+const ttsAudioCache = new Map<string, TtsCacheEntry>();
+const inFlightTtsRequests = new Map<string, Promise<TtsCacheEntry>>();
+
+function setTtsCacheEntry(key: string, value: TtsCacheEntry): void {
+  if (ttsAudioCache.size >= 120) {
+    const firstKey = ttsAudioCache.keys().next().value;
+    if (firstKey) ttsAudioCache.delete(firstKey);
+  }
+  ttsAudioCache.set(key, value);
+}
 
 // Multi-Agent Parallel Query & Council Synthesis API
 app.post('/api/multiverse/parallel-query', async (req, res) => {
@@ -3358,9 +3509,23 @@ Return ONLY strictly valid JSON:
 app.get('/api/voice/providers', async (_req, res) => {
   try {
     const providers = await getVoiceProvidersStatus();
-    res.json({ success: true, providers });
+    res.json({
+      success: true,
+      providers,
+      ttsQuota: quotaManager.getTtsStatus(),
+    });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to load voice providers' });
+    res.status(500).json({ error: sanitizeErrorForMonitoring(err) || 'Failed to load voice providers' });
+  }
+});
+
+app.get('/api/voice/health', async (req, res) => {
+  try {
+    const probe = req.query.probe === 'true' || req.query.probe === '1';
+    const health = await getVoiceHealthReport(ai, probe);
+    res.json({ success: true, ...health });
+  } catch (err: any) {
+    res.status(500).json({ error: sanitizeErrorForMonitoring(err) || 'Failed to inspect voice provider health' });
   }
 });
 
@@ -3369,15 +3534,15 @@ app.get('/api/voice/models', async (_req, res) => {
     const data = await getAvailableVoiceModels();
     res.json({ success: true, ...data });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to load voice models' });
+    res.status(500).json({ error: sanitizeErrorForMonitoring(err) || 'Failed to load voice models' });
   }
 });
 
 app.get('/api/voice/preferences', async (req, res) => {
   try {
     const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
-    const prefs = await getUserVoicePreferences(authUser?.uid || 'guest');
-    res.json({ success: true, authenticated: Boolean(authUser), preferences: prefs });
+    const { preferences, isStored } = await getUserVoicePreferencesWithMeta(authUser?.uid || 'guest');
+    res.json({ success: true, authenticated: Boolean(authUser), isStored, preferences });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to load voice preferences' });
   }
@@ -3407,19 +3572,60 @@ app.get('/api/voice/history', async (req, res) => {
 
 app.post('/api/voice/preview', async (req, res) => {
   const t0 = Date.now();
+  quotaManager.recordTtsRequest();
   try {
-    const { voiceId, provider, text, lang = 'hi-IN', tone = 'warm', speed = 1.0, pitch = 1.0, accent = 'Indian' } = req.body || {};
+    const {
+      voiceId,
+      provider,
+      gender,
+      text,
+      lang = 'en-IN',
+      tone = 'warm',
+      speed = 1.0,
+      pitch = 1.0,
+      accent = 'Indian',
+    } = req.body || {};
     const { models } = await getAvailableVoiceModels();
-    const matched = models.find((m) => m.id === voiceId || m.providerVoiceId === voiceId);
+    const fallbackVoiceForGender = gender === 'male' ? 'gemini:Fenrir' : 'gemini:Kore';
+    const targetVoiceId = voiceId || fallbackVoiceForGender;
+    const matched =
+      models.find((m) => m.id === targetVoiceId || m.providerVoiceId === targetVoiceId) ||
+      (gender ? models.find((m) => m.gender === gender) : undefined);
+
+    const resolvedVoiceId = matched?.id || targetVoiceId;
+    const resolvedGender = matched?.gender || gender || (resolvedVoiceId.includes('Fenrir') ? 'male' : 'female');
     const sampleText =
       (typeof text === 'string' && text.trim()) ||
       matched?.samplePreviewText ||
-      'नमस्ते! मैं KYRON AI हूँ। यह आपकी चुनी हुई आवाज़ का प्रीव्यू है।';
+      (resolvedGender === 'male'
+        ? 'नमस्ते! मैं आपका KYRON वॉइस असिस्टेंट हूँ। Let us talk naturally in Hindi, Hinglish, or English—aaj main aapki kya madad karoon?'
+        : 'नमस्ते! मैं आपकी KYRON वॉइस साथी हूँ। Tell me what is on your mind, aaj hum kis topic par baat karein?');
+
+    const previewCacheKey = crypto
+      .createHash('sha256')
+      .update(`preview:${resolvedVoiceId}:${resolvedGender}:${lang}:${tone}:${sampleText}`)
+      .digest('hex');
+
+    const cachedEntry = ttsAudioCache.get(previewCacheKey);
+    if (cachedEntry?.audioUrl) {
+      quotaManager.recordTtsSuccess(cachedEntry.providerUsed, cachedEntry.modelUsed || null, { cached: true });
+      return res.json({
+        success: true,
+        audioUrl: cachedEntry.audioUrl,
+        providerUsed: cachedEntry.providerUsed,
+        modelUsed: cachedEntry.modelUsed,
+        voiceIdUsed: cachedEntry.voiceIdUsed,
+        gender: resolvedGender,
+        cached: true,
+        latencyMs: Date.now() - t0,
+      });
+    }
 
     const result = await synthesizeSpeechWithFailover(ai, {
-      text: sampleText.slice(0, 220),
-      voiceId: matched?.id || voiceId || 'gemini:Kore',
+      text: sampleText.slice(0, 260),
+      voiceId: resolvedVoiceId,
       provider: matched?.provider || provider,
+      gender: resolvedGender,
       lang: matched?.languageCode || lang,
       accent,
       tone,
@@ -3429,15 +3635,52 @@ app.post('/api/voice/preview', async (req, res) => {
     });
 
     const dataUrl = `data:${result.mimeType};base64,${result.audioBuffer.toString('base64')}`;
+    setTtsCacheEntry(previewCacheKey, {
+      audioUrl: dataUrl,
+      mimeType: result.mimeType,
+      providerUsed: result.providerUsed,
+      voiceIdUsed: result.voiceIdUsed,
+      modelUsed: result.modelUsed,
+      normalizedText: result.normalizedText,
+    });
+
     res.json({
       success: true,
       audioUrl: dataUrl,
       providerUsed: result.providerUsed,
+      modelUsed: result.modelUsed,
       voiceIdUsed: result.voiceIdUsed,
+      gender: resolvedGender,
+      cached: false,
       latencyMs: Date.now() - t0,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Voice preview failed' });
+    const cls = quotaManager.recordTtsTotalFailure(err);
+    const reason = cls.userDiagnostic || sanitizeErrorForMonitoring(cls.originalError) || TTS_UNAVAILABLE_CLIENT_MESSAGE;
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    console.warn('[Voice Preview] Unavailable:', reason);
+    res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
+      error: reason,
+      reason,
+      publicMessage: cls.is429
+        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
+        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      code: cls.isDailyQuota
+        ? 'TTS_QUOTA_EXHAUSTED'
+        : cls.is429
+        ? 'TTS_RATE_LIMITED'
+        : cls.isAuthError
+        ? 'TTS_AUTH_ERROR'
+        : 'TTS_UNAVAILABLE',
+      errorCategory: quotaManager.getTtsStatus().lastErrorCategory,
+      isDailyQuota: cls.isDailyQuota,
+      billingRequired: false,
+      allProvidersUnavailable: true,
+      isRateLimit: cls.is429,
+      retryAfterMs: snap.retryAfterMs || cls.retryDelayMs,
+      retryUntilIso: snap.retryUntilIso,
+      resetEstimate: snap.resetEstimate,
+    });
   }
 });
 
@@ -3466,104 +3709,108 @@ app.post('/api/tts', async (req, res) => {
       return res.status(400).json({ error: 'Text is required for TTS' });
     }
 
+    quotaManager.recordTtsRequest();
+
     const requestedVoiceId = voiceId || voiceName || 'gemini:Kore';
     const cacheKey = crypto
       .createHash('sha256')
-      .update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ''}_${lang}_${tone}_${speed}_${pitch}`)
+      .update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ''}_${gender || ''}_${lang}_${tone}_${speed}_${pitch}`)
       .digest('hex');
 
-    // Enforce credit wallet check when user is signed in
-    const estimatedCost = Math.max(1, Math.ceil(Math.min(text.length, 2000) / 250));
+    // Voice Mode & TTS synthesis are permanently free for all users (never credit-gated)
     let currentWalletBalance: number | undefined;
-    if (authUser && !authUser.isAdmin) {
-      const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin);
-      if (credits.balance < estimatedCost) {
-        return res.status(402).json({
-          error: `Insufficient credits (${credits.balance} remaining, ${estimatedCost} required). Please upgrade your plan.`,
-          code: 'INSUFFICIENT_CREDITS',
-          remainingCredits: credits.balance,
-        });
-      }
-      currentWalletBalance = credits.balance;
+    if (authUser) {
+      const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin).catch(
+        () => ({ credits: undefined as any })
+      );
+      currentWalletBalance = credits?.balance;
     }
 
     const cachedPayload = ttsAudioCache.get(cacheKey);
-    if (cachedPayload) {
+    if (cachedPayload?.audioUrl) {
+      quotaManager.recordTtsSuccess(cachedPayload.providerUsed, cachedPayload.modelUsed || null, { cached: true });
       return res.json({
-        audioUrl: cachedPayload,
-        voiceIdUsed: requestedVoiceId,
+        audioUrl: cachedPayload.audioUrl,
+        mimeType: cachedPayload.mimeType || 'audio/wav',
+        providerUsed: cachedPayload.providerUsed,
+        modelUsed: cachedPayload.modelUsed,
+        voiceIdUsed: cachedPayload.voiceIdUsed,
         cached: true,
         creditsDeducted: 0,
         remainingCredits: currentWalletBalance,
       });
     }
 
-    const result = await synthesizeSpeechWithFailover(ai, {
-      text,
-      voiceId: requestedVoiceId,
-      provider,
-      lang,
-      accent,
-      gender,
-      tone,
-      speed,
-      pitch,
-      autoPunctuation,
-    });
-
-    const audioUrl = `data:${result.mimeType};base64,${result.audioBuffer.toString('base64')}`;
-    if (ttsAudioCache.size > 100) {
-      const firstKey = ttsAudioCache.keys().next().value;
-      if (firstKey) ttsAudioCache.delete(firstKey);
-    }
-    ttsAudioCache.set(cacheKey, audioUrl);
-
-    let creditsDeducted = 0;
-    let remainingCredits = currentWalletBalance;
-    if (authUser && !authUser.isAdmin) {
-      const estSeconds = Math.max(1, Math.round(result.normalizedText.length / 14));
-      const deductRes = await deductCreditsAtomically({
-        userId: authUser.uid,
-        cost: result.creditsCost,
-        feature: 'tts',
-        units: result.normalizedText.length,
-        voiceSeconds: estSeconds,
+    let synthesisPromise = inFlightTtsRequests.get(cacheKey);
+    const joinedExisting = Boolean(synthesisPromise);
+    if (!synthesisPromise) {
+      synthesisPromise = synthesizeSpeechWithFailover(ai, {
+        text,
+        voiceId: requestedVoiceId,
+        provider,
+        lang,
+        accent,
+        gender,
+        tone,
+        speed,
+        pitch,
+        autoPunctuation,
+      }).then((synthRes) => {
+        const audioUrl = `data:${synthRes.mimeType};base64,${synthRes.audioBuffer.toString('base64')}`;
+        const entry: TtsCacheEntry & { fallbackUsed?: boolean } = {
+          audioUrl,
+          mimeType: synthRes.mimeType,
+          providerUsed: synthRes.providerUsed,
+          voiceIdUsed: synthRes.voiceIdUsed,
+          modelUsed: synthRes.modelUsed,
+          normalizedText: synthRes.normalizedText,
+        };
+        setTtsCacheEntry(cacheKey, entry);
+        return entry;
+      }).finally(() => {
+        inFlightTtsRequests.delete(cacheKey);
       });
-      if (deductRes.ok) {
-        creditsDeducted = result.creditsCost;
-        remainingCredits = deductRes.balance;
-      }
+      inFlightTtsRequests.set(cacheKey, synthesisPromise);
     }
 
-    await logVoiceUsageEvent({
-      usageId: `vuse_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      userId: uid,
-      providerId: result.providerUsed,
-      voiceId: result.voiceIdUsed,
-      language: lang,
-      characterCount: result.normalizedText.length,
-      creditsUsed: creditsDeducted,
-      latencyMs: Date.now() - startedAt,
-      status: result.fallbackUsed ? 'fallback' : 'success',
-      createdAt: Date.now(),
-    });
+    const entry = await synthesisPromise;
+    const creditsDeducted = 0;
+    const remainingCredits = currentWalletBalance;
+
+    if (!joinedExisting) {
+      await logVoiceUsageEvent({
+        usageId: `vuse_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        userId: uid,
+        providerId: entry.providerUsed,
+        voiceId: entry.voiceIdUsed,
+        language: lang,
+        characterCount: entry.normalizedText.length,
+        creditsUsed: creditsDeducted,
+        latencyMs: Date.now() - startedAt,
+        status: 'success',
+        createdAt: Date.now(),
+      });
+    }
 
     res.json({
-      audioUrl,
-      mimeType: result.mimeType,
-      providerUsed: result.providerUsed,
-      voiceIdUsed: result.voiceIdUsed,
-      voiceName: result.voiceIdUsed.includes(':') ? result.voiceIdUsed.split(':')[1] : result.voiceIdUsed,
-      fallbackUsed: result.fallbackUsed,
-      normalizedText: result.normalizedText,
+      audioUrl: entry.audioUrl,
+      mimeType: entry.mimeType || 'audio/wav',
+      providerUsed: entry.providerUsed,
+      modelUsed: entry.modelUsed,
+      voiceIdUsed: entry.voiceIdUsed,
+      voiceName: entry.voiceIdUsed.includes(':') ? entry.voiceIdUsed.split(':')[1] : entry.voiceIdUsed,
+      fallbackUsed: entry.providerUsed !== 'gemini',
+      normalizedText: entry.normalizedText,
       creditsDeducted,
       remainingCredits,
       lang,
-      cached: false,
+      cached: joinedExisting,
     });
   } catch (err: any) {
-    const classification = quotaManager.classifyError(err);
-    console.warn('TTS error:', classification.originalError || err.message);
+    const cls = quotaManager.recordTtsTotalFailure(err);
+    const safeError = sanitizeErrorForMonitoring(cls.originalError || err?.message);
+    const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
+    console.warn('[TTS] Synthesis unavailable:', reason);
     await logVoiceUsageEvent({
       usageId: `vuse_err_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       userId: uid,
@@ -3574,18 +3821,37 @@ app.post('/api/tts', async (req, res) => {
       creditsUsed: 0,
       latencyMs: Date.now() - startedAt,
       status: 'failed',
-      errorMessage: err.message,
+      errorMessage: reason,
       createdAt: Date.now(),
     }).catch(() => {});
 
-    res.status(classification.is429 ? 429 : 500).json({
-      error: classification.friendlyMessage || err.message || 'TTS generation failed',
-      isRateLimit: classification.is429,
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
+      error: reason,
+      reason,
+      publicMessage: cls.is429
+        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
+        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      code: cls.isDailyQuota
+        ? 'TTS_QUOTA_EXHAUSTED'
+        : cls.is429
+        ? 'TTS_RATE_LIMITED'
+        : cls.isAuthError
+        ? 'TTS_AUTH_ERROR'
+        : 'TTS_UNAVAILABLE',
+      errorCategory: quotaManager.getTtsStatus().lastErrorCategory,
+      isDailyQuota: cls.isDailyQuota,
+      billingRequired: false,
+      allProvidersUnavailable: true,
+      isRateLimit: cls.is429,
+      retryAfterMs: snap.retryAfterMs || cls.retryDelayMs,
+      retryUntilIso: snap.retryUntilIso,
+      resetEstimate: snap.resetEstimate,
     });
   }
 });
 
-// Low-latency SSE Streaming TTS Endpoint (Streams raw 24kHz PCM chunks from Gemini OR complete audio for non-PCM providers)
+// Low-latency SSE Streaming TTS Endpoint (Streams cached or live 24kHz PCM chunks from Gemini OR secondary configured providers)
 app.post('/api/tts/stream', async (req, res) => {
   const startedAt = Date.now();
   const authUser = await verifyBearerFirebaseUser(req.headers.authorization);
@@ -3609,17 +3875,16 @@ app.post('/api/tts/stream', async (req, res) => {
     return res.status(400).json({ error: 'Text is required for TTS streaming' });
   }
 
-  const estimatedCost = Math.max(1, Math.ceil(Math.min(text.length, 2000) / 250));
-  if (authUser && !authUser.isAdmin) {
-    const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin);
-    if (credits.balance < estimatedCost) {
-      return res.status(402).json({
-        error: `Insufficient credits (${credits.balance} remaining, ${estimatedCost} required).`,
-        code: 'INSUFFICIENT_CREDITS',
-        remainingCredits: credits.balance,
-      });
-    }
+  // Voice Mode & TTS streaming are permanently free for all users (never credit-gated)
+  let currentWalletBalance: number | undefined;
+  if (authUser) {
+    const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin).catch(
+      () => ({ credits: undefined as any })
+    );
+    currentWalletBalance = credits?.balance;
   }
+
+  quotaManager.recordTtsRequest();
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -3631,9 +3896,72 @@ app.post('/api/tts/stream', async (req, res) => {
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
+  let geminiStreamError: any = null;
   try {
-    const requestedVoice = voiceId || voiceName || 'gemini:Kore';
+    const fallbackByGender = gender === 'male' ? 'gemini:Fenrir' : 'gemini:Kore';
+    const requestedVoice = voiceId || (gender ? fallbackByGender : voiceName) || 'gemini:Kore';
     const requestedProv = provider || (requestedVoice.includes(':') ? requestedVoice.split(':')[0] : 'gemini');
+
+    const streamCacheKey = crypto
+      .createHash('sha256')
+      .update(
+        `stream:${text.slice(0, 1800)}:${requestedVoice}:${requestedProv}:${gender || ''}:${lang}:${tone}:${speed}:${pitch}`
+      )
+      .digest('hex');
+
+    // Serve cached streamed PCM chunks or audio URL immediately without burning API quota
+    const cachedStream = ttsAudioCache.get(streamCacheKey);
+    if (cachedStream?.pcmChunks && cachedStream.pcmChunks.length > 0) {
+      quotaManager.recordTtsSuccess(cachedStream.providerUsed, cachedStream.modelUsed || null, { cached: true });
+      sendEvent({
+        type: 'meta',
+        sampleRate: cachedStream.sampleRate || 24000,
+        providerUsed: cachedStream.providerUsed,
+        voiceIdUsed: cachedStream.voiceIdUsed,
+        modelUsed: cachedStream.modelUsed || 'gemini-3.8-flash-lite-tts',
+        normalizedText: cachedStream.normalizedText,
+        cached: true,
+      });
+      for (const pcmChunk of cachedStream.pcmChunks) {
+        sendEvent({ type: 'pcm', data: pcmChunk });
+      }
+      sendEvent({
+        type: 'done',
+        providerUsed: cachedStream.providerUsed,
+        voiceIdUsed: cachedStream.voiceIdUsed,
+        modelUsed: cachedStream.modelUsed,
+        chunks: cachedStream.pcmChunks.length,
+        cached: true,
+        creditsDeducted: 0,
+        remainingCredits: currentWalletBalance,
+      });
+      res.end();
+      return;
+    }
+
+    if (cachedStream?.audioUrl) {
+      quotaManager.recordTtsSuccess(cachedStream.providerUsed, cachedStream.modelUsed || null, { cached: true });
+      sendEvent({
+        type: 'audio',
+        audioUrl: cachedStream.audioUrl,
+        providerUsed: cachedStream.providerUsed,
+        voiceIdUsed: cachedStream.voiceIdUsed,
+        modelUsed: cachedStream.modelUsed,
+        cached: true,
+        creditsDeducted: 0,
+        remainingCredits: currentWalletBalance,
+      });
+      sendEvent({
+        type: 'done',
+        providerUsed: cachedStream.providerUsed,
+        voiceIdUsed: cachedStream.voiceIdUsed,
+        modelUsed: cachedStream.modelUsed,
+        cached: true,
+      });
+      res.end();
+      return;
+    }
+
     const providers = await getVoiceProvidersStatus();
     const geminiActive = providers.find((p) => p.id === 'gemini')?.available;
 
@@ -3641,53 +3969,63 @@ app.post('/api/tts/stream', async (req, res) => {
     if (requestedProv === 'gemini' && geminiActive) {
       let chunkCount = 0;
       let normalizedLen = text.length;
-      let chosenVoice = 'Kore';
+      let normalizedStreamText = text;
+      let chosenVoice = gender === 'male' ? 'Fenrir' : 'Kore';
+      let chosenModel = 'gemini-3.8-flash-lite-tts';
+      const collectedPcmChunks: string[] = [];
 
-      for await (const evt of streamGeminiPcmAudio(ai, {
-        text,
-        voiceId: requestedVoice,
-        provider: 'gemini',
-        lang,
-        accent,
-        gender,
-        tone,
-        speed,
-        pitch,
-        autoPunctuation,
-      })) {
-        if (evt.type === 'meta') {
-          normalizedLen = evt.normalizedText?.length || text.length;
-          chosenVoice = evt.voiceName || 'Kore';
-          sendEvent({
-            type: 'meta',
-            sampleRate: 24000,
-            providerUsed: 'gemini',
-            voiceIdUsed: `gemini:${chosenVoice}`,
-            normalizedText: evt.normalizedText,
-          });
-        } else if (evt.type === 'pcm' && evt.data) {
-          chunkCount++;
-          sendEvent({ type: 'pcm', data: evt.data });
-        }
-      }
-
-      if (chunkCount > 0) {
-        const cost = Math.max(1, Math.ceil(normalizedLen / 250));
-        let remainingCredits: number | undefined;
-        let deducted = 0;
-        if (authUser && !authUser.isAdmin) {
-          const d = await deductCreditsAtomically({
-            userId: authUser.uid,
-            cost,
-            feature: 'tts_stream',
-            units: normalizedLen,
-            voiceSeconds: Math.max(1, Math.round(normalizedLen / 14)),
-          });
-          if (d.ok) {
-            deducted = cost;
-            remainingCredits = d.balance;
+      try {
+        for await (const evt of streamGeminiPcmAudio(ai, {
+          text,
+          voiceId: requestedVoice,
+          provider: 'gemini',
+          lang,
+          accent,
+          gender,
+          tone,
+          speed,
+          pitch,
+          autoPunctuation,
+        })) {
+          if (evt.type === 'meta') {
+            normalizedStreamText = evt.normalizedText || text;
+            normalizedLen = normalizedStreamText.length;
+            chosenVoice = evt.voiceName || chosenVoice;
+            chosenModel = evt.modelUsed || chosenModel;
+            sendEvent({
+              type: 'meta',
+              sampleRate: 24000,
+              providerUsed: 'gemini',
+              voiceIdUsed: `gemini:${chosenVoice}`,
+              modelUsed: chosenModel,
+              normalizedText: normalizedStreamText,
+            });
+          } else if (evt.type === 'pcm' && evt.data) {
+            chunkCount++;
+            collectedPcmChunks.push(evt.data);
+            sendEvent({ type: 'pcm', data: evt.data });
           }
         }
+      } catch (gemErr: any) {
+        geminiStreamError = gemErr;
+        console.warn(
+          '[TTS Stream] Gemini TTS stream error; checking secondary providers:',
+          sanitizeErrorForMonitoring(gemErr)
+        );
+      }
+
+      if (chunkCount > 0 && !geminiStreamError) {
+        setTtsCacheEntry(streamCacheKey, {
+          pcmChunks: collectedPcmChunks,
+          sampleRate: 24000,
+          providerUsed: 'gemini',
+          voiceIdUsed: `gemini:${chosenVoice}`,
+          modelUsed: chosenModel,
+          normalizedText: normalizedStreamText,
+        });
+
+        const remainingCredits: number | undefined = currentWalletBalance;
+        const deducted = 0;
         await logVoiceUsageEvent({
           usageId: `vuse_str_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
           userId: uid,
@@ -3704,6 +4042,7 @@ app.post('/api/tts/stream', async (req, res) => {
           type: 'done',
           providerUsed: 'gemini',
           voiceIdUsed: `gemini:${chosenVoice}`,
+          modelUsed: chosenModel,
           chunks: chunkCount,
           creditsDeducted: deducted,
           remainingCredits,
@@ -3713,7 +4052,7 @@ app.post('/api/tts/stream', async (req, res) => {
       }
     }
 
-    // Otherwise synthesize via selected external provider (Sarvam, Google Cloud, Azure, ElevenLabs, OpenAI, Polly) or failover
+    // Secondary configured provider synthesis or failover (excludes Gemini when its stream already failed)
     const result = await synthesizeSpeechWithFailover(ai, {
       text,
       voiceId: requestedVoice,
@@ -3725,23 +4064,21 @@ app.post('/api/tts/stream', async (req, res) => {
       speed,
       pitch,
       autoPunctuation,
+      excludeProviders: requestedProv === 'gemini' && geminiStreamError ? ['gemini'] : undefined,
     });
 
-    let remainingCredits: number | undefined;
-    let deducted = 0;
-    if (authUser && !authUser.isAdmin) {
-      const d = await deductCreditsAtomically({
-        userId: authUser.uid,
-        cost: result.creditsCost,
-        feature: 'tts_stream',
-        units: result.normalizedText.length,
-        voiceSeconds: Math.max(1, Math.round(result.normalizedText.length / 14)),
-      });
-      if (d.ok) {
-        deducted = result.creditsCost;
-        remainingCredits = d.balance;
-      }
-    }
+    const audioUrl = `data:${result.mimeType};base64,${result.audioBuffer.toString('base64')}`;
+    setTtsCacheEntry(streamCacheKey, {
+      audioUrl,
+      mimeType: result.mimeType,
+      providerUsed: result.providerUsed,
+      voiceIdUsed: result.voiceIdUsed,
+      modelUsed: result.modelUsed,
+      normalizedText: result.normalizedText,
+    });
+
+    const remainingCredits: number | undefined = currentWalletBalance;
+    const deducted = 0;
 
     await logVoiceUsageEvent({
       usageId: `vuse_str_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
@@ -3758,17 +4095,59 @@ app.post('/api/tts/stream', async (req, res) => {
 
     sendEvent({
       type: 'audio',
-      audioUrl: `data:${result.mimeType};base64,${result.audioBuffer.toString('base64')}`,
+      audioUrl,
       providerUsed: result.providerUsed,
       voiceIdUsed: result.voiceIdUsed,
+      modelUsed: result.modelUsed,
       fallbackUsed: result.fallbackUsed,
       creditsDeducted: deducted,
       remainingCredits,
     });
-    sendEvent({ type: 'done', providerUsed: result.providerUsed, voiceIdUsed: result.voiceIdUsed });
+    sendEvent({
+      type: 'done',
+      providerUsed: result.providerUsed,
+      voiceIdUsed: result.voiceIdUsed,
+      modelUsed: result.modelUsed,
+    });
     res.end();
   } catch (err: any) {
-    sendEvent({ type: 'error', error: err.message || 'Voice stream failed' });
+    const rootErr = geminiStreamError || err;
+    const cls = quotaManager.recordTtsTotalFailure(rootErr);
+    const safeError = sanitizeErrorForMonitoring(cls.originalError || rootErr?.message);
+    const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
+    console.warn('[TTS Stream] All cloud TTS providers unavailable:', reason);
+
+    await logVoiceUsageEvent({
+      usageId: `vuse_err_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      userId: uid,
+      providerId: req.body?.provider || 'gemini',
+      voiceId: req.body?.voiceId || req.body?.voiceName || 'unknown',
+      language: req.body?.lang || 'en-IN',
+      characterCount: typeof req.body?.text === 'string' ? req.body.text.length : 0,
+      creditsUsed: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'failed',
+      errorMessage: reason,
+      createdAt: Date.now(),
+    }).catch(() => {});
+
+    const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
+    sendEvent({
+      type: 'error',
+      isRateLimit: cls.is429,
+      isDailyQuota: cls.isDailyQuota,
+      billingRequired: false,
+      errorCategory: quotaManager.getTtsStatus().lastErrorCategory,
+      allProvidersUnavailable: true,
+      retryAfterMs: snap.retryAfterMs || cls.retryDelayMs,
+      retryUntilIso: snap.retryUntilIso,
+      resetEstimate: snap.resetEstimate,
+      publicMessage: cls.is429
+        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
+        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      error: reason,
+      reason,
+    });
     res.end();
   }
 });

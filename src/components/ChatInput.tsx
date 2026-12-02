@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { AIMode, Attachment } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
-import { useWebSpeech } from '../hooks/useWebSpeech';
+import { useNeuralVoice } from '../hooks/useNeuralVoice';
 import { AdvancedMicButton, MicButtonState } from './AdvancedMicButton';
 import { validateAttachmentFile, MAX_ATTACHMENTS_PER_MESSAGE } from '../utils/ai-helpers';
 
@@ -60,7 +60,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const { isSpeaking, stop: stopSpeaking } = useWebSpeech();
+  const { isLoadingAudio, isSpeaking, isPaused, stop: stopSpeaking, unlock: unlockSpeech } = useNeuralVoice();
 
   const {
     status: speechStatus,
@@ -82,9 +82,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
   const micButtonState: MicButtonState = speechError || errorDetails
     ? 'error'
-    : isSpeaking
+    : isSpeaking || isPaused
     ? 'speaking'
-    : isLoading
+    : isLoading || isLoadingAudio
     ? 'thinking'
     : speechStatus === 'requesting_permission'
     ? 'requesting_permission'
@@ -167,6 +167,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     if (isLoading) return;
     if (!input.trim() && attachments.length === 0) return;
 
+    unlockSpeech();
     if (isListening) {
       stopListening();
     }
@@ -321,10 +322,17 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             <AdvancedMicButton
               state={micButtonState}
               audioLevel={audioLevel}
-              onClick={() => toggleListening(input)}
-              onOpenVoiceHub={onOpenVoiceModal}
+              onClick={() => {
+                unlockSpeech();
+                toggleListening(input);
+              }}
+              onOpenVoiceHub={() => {
+                unlockSpeech();
+                onOpenVoiceModal?.();
+              }}
               errorDetails={errorDetails}
               onRetryPermission={async () => {
+                unlockSpeech();
                 await requestPermission();
                 startListening(input);
               }}
@@ -333,9 +341,9 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               onStopSpeaking={() => stopSpeaking()}
             />
 
-            {/* Supported 7 AI Modes (scroll-safe on narrow screens, single-line labels) */}
+            {/* Visible AI Modes (Fast & Instant hidden from UI while preserved internally) */}
             <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800/90 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700/70 text-xs overflow-x-auto scrollbar-none min-w-0">
-              {SUPPORTED_MODES.map((m) => {
+              {SUPPORTED_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
                 const Icon = m.icon;
                 const active = currentMode === m.id;
                 return (
