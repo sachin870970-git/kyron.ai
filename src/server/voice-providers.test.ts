@@ -194,7 +194,15 @@ test('synthesizeWithGemini prefers gemini-3.8-flash-lite-tts first, skips daily-
   assert.equal(health.tier1Primary.fallbackModel, 'gemini-3.8-flash-tts');
   assert.equal(health.tier1Primary.voices.aarav, 'gemini:Fenrir');
   assert.equal(health.tier1Primary.voices.kavya, 'gemini:Kore');
-  assert.equal(health.tier3Tertiary.id, 'browser_speech');
+  assert.equal((health as any).tier3Tertiary, undefined);
+
+  const invalidArgErr = {
+    status: 400,
+    message: '400 INVALID_ARGUMENT: Invalid JSON payload received. Unknown name speechMetadata quota',
+  };
+  const invalidArgCls = quotaManager.classifyTtsError(invalidArgErr);
+  assert.equal(invalidArgCls.is429, false);
+  assert.equal(invalidArgCls.isDailyQuota, false);
 });
 
 test('getTtsHealthSnapshot exposes verified resetEstimate & retryUntilIso on daily exhaustion and only clears on successful probe', async () => {

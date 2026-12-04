@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { jsPDF } from 'jspdf';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Crown,
   Check,
@@ -12,12 +11,14 @@ import {
   AlertCircle,
   FileText,
   Lock,
+  Unlock,
   RefreshCw,
   ExternalLink,
   Wallet,
   Mic,
   ArrowRight,
   Ban,
+  Loader2,
 } from 'lucide-react';
 import {
   PlanTier,
@@ -39,6 +40,10 @@ interface SubscriptionModalProps {
   onCreditsUpdated?: (wallet: CreditWallet) => void;
   getAuthHeaders?: () => Promise<Record<string, string>>;
   isFirebaseSignedIn?: boolean;
+  isAdmin?: boolean;
+  unlockedPlans?: PlanTier[];
+  onUnlockPlan?: (planId: PlanTier) => Promise<void> | void;
+  isUnlockingKey?: string | null;
   onOpenAuthModal?: () => void;
   userEmail?: string;
   userName?: string;
@@ -150,6 +155,10 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   onCreditsUpdated,
   getAuthHeaders,
   isFirebaseSignedIn = false,
+  isAdmin = false,
+  unlockedPlans = [],
+  onUnlockPlan,
+  isUnlockingKey = null,
   onOpenAuthModal,
   userEmail = '',
   userName = 'KYRON Customer',
@@ -171,6 +180,18 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   const [confirmCancelRenewal, setConfirmCancelRenewal] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [localCredits, setLocalCredits] = useState<CreditWallet | undefined>(credits);
+  const [gatewayLoadState, setGatewayLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [gatewayLoadError, setGatewayLoadError] = useState<string | null>(null);
+
+  // Store callback props in refs so loadSubscriptionAndGateways never loops infinitely on parent re-renders
+  const getAuthHeadersRef = useRef(getAuthHeaders);
+  const onUpdateSubscriptionRef = useRef(onUpdateSubscription);
+  const onCreditsUpdatedRef = useRef(onCreditsUpdated);
+  useEffect(() => {
+    getAuthHeadersRef.current = getAuthHeaders;
+    onUpdateSubscriptionRef.current = onUpdateSubscription;
+    onCreditsUpdatedRef.current = onCreditsUpdated;
+  }, [getAuthHeaders, onUpdateSubscription, onCreditsUpdated]);
 
   useEffect(() => {
     setLocalCredits(credits);
@@ -178,43 +199,60 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
   const loadSubscriptionAndGateways = useCallback(async () => {
     setIsLoadingData(true);
+    setGatewayLoadState('loading');
+    setGatewayLoadError(null);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
     try {
-      const headers = getAuthHeaders ? await getAuthHeaders() : {};
-      const statusRes = await fetch('/api/subscription/status', { headers });
-      if (statusRes.ok) {
-        const data = await statusRes.json();
-        if (Array.isArray(data.gateways)) {
-          setGateways(data.gateways);
-          const firstConfigured = data.gateways.find((g: PaymentGatewayStatus) => g.configured);
-          if (firstConfigured) setSelectedGateway(firstConfigured.id);
-        }
-        if (data.plans && typeof data.plans === 'object') {
-          const orderedIds: PlanTier[] = ['free', 'basic', 'pro', 'premium', 'ultra', 'ultra-max', 'enterprise'];
-          const list = orderedIds
-            .map((id) => data.plans[id] as PlanCatalogEntry | undefined)
-            .filter((p): p is PlanCatalogEntry => Boolean(p && p.isActive));
-          if (list.length > 0) {
-            setCatalogPlans(list);
-          }
-        }
-        if (data.authenticated && data.subscription?.plan) {
-          onUpdateSubscription(
-            data.subscription.plan,
-            data.subscription.interval || 'monthly',
-            data.subscription.status || 'active'
-          );
-        }
-        if (data.credits) {
-          setLocalCredits(data.credits);
-          onCreditsUpdated?.(data.credits);
-        }
+      const headers = getAuthHeadersRef.current ? await getAuthHeadersRef.current() : {};
+      const statusRes = await fetch('/api/subscription/status', {
+        headers,
+        signal: controller.signal,
+      });
+      const contentType = (statusRes.headers.get('content-type') || '').toLowerCase();
+      if (!statusRes.ok || !contentType.includes('application/json')) {
+        throw new Error(`Unable to read gateway configuration (HTTP ${statusRes.status}).`);
+      }
+      const data = await statusRes.json();
+
+      if (Array.isArray(data.gateways)) {
+        setGateways(data.gateways);
+        const firstConfigured = data.gateways.find((g: PaymentGatewayStatus) => g.configured);
+        if (firstConfigured) setSelectedGateway(firstConfigured.id);
+      } else {
+        setGateways([]);
       }
 
-      if (isFirebaseSignedIn && getAuthHeaders) {
-        const authHdrs = await getAuthHeaders();
+      if (data.plans && typeof data.plans === 'object') {
+        const orderedIds: PlanTier[] = ['free', 'basic', 'pro', 'premium', 'ultra', 'ultra-max', 'enterprise'];
+        const list = orderedIds
+          .map((id) => data.plans[id] as PlanCatalogEntry | undefined)
+          .filter((p): p is PlanCatalogEntry => Boolean(p && p.isActive));
+        if (list.length > 0) {
+          setCatalogPlans(list);
+        }
+      }
+      if (data.authenticated && data.subscription?.plan) {
+        onUpdateSubscriptionRef.current(
+          data.subscription.plan,
+          data.subscription.interval || 'monthly',
+          data.subscription.status || 'active'
+        );
+      }
+      if (data.credits) {
+        setLocalCredits(data.credits);
+        onCreditsUpdatedRef.current?.(data.credits);
+      }
+      setGatewayLoadState('ready');
+
+      if (isFirebaseSignedIn && getAuthHeadersRef.current) {
+        const authHdrs = await getAuthHeadersRef.current();
         if (authHdrs.Authorization) {
           const txRes = await fetch('/api/transactions', { headers: authHdrs });
-          if (txRes.ok) {
+          const txCt = (txRes.headers.get('content-type') || '').toLowerCase();
+          if (txRes.ok && txCt.includes('application/json')) {
             const txData = await txRes.json();
             if (Array.isArray(txData.transactions)) {
               const mapped: PaymentTransaction[] = txData.transactions.map((t: any) => ({
@@ -236,12 +274,19 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           }
         }
       }
-    } catch (err) {
-      console.warn('Subscription data load notice:', err);
+    } catch (err: any) {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Gateway check timed out. Please retry.'
+          : err?.message || 'Unable to inspect server payment gateways.';
+      console.warn('Subscription data load notice:', msg);
+      setGatewayLoadError(msg);
+      setGatewayLoadState('error');
     } finally {
+      clearTimeout(timeoutId);
       setIsLoadingData(false);
     }
-  }, [getAuthHeaders, isFirebaseSignedIn, onUpdateSubscription, onCreditsUpdated]);
+  }, [isFirebaseSignedIn]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -272,12 +317,31 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
   const activeGatewayStatus = gateways.find((g) => g.id === selectedGateway);
   const hasConfiguredGateway = gateways.some((g) => g.configured);
-  const gatewaysResolved = gateways.length > 0 && !isLoadingData;
+
+  const isPlanIndividuallyUnlocked = (tier: PlanTier) =>
+    tier === 'free' || (isAdmin && unlockedPlans.includes(tier));
 
   const handleSelectPlan = async (tier: PlanTier) => {
-    if (tier === subscription.plan) return;
     setPaymentError(null);
     setPaymentSuccessNote(null);
+
+    if (isAdmin && tier !== 'free') {
+      if (isPlanIndividuallyUnlocked(tier)) {
+        setPaymentSuccessNote(`${tier.toUpperCase()} tier is already unlocked for your verified Admin session.`);
+        return;
+      }
+      if (onUnlockPlan) {
+        try {
+          await onUnlockPlan(tier);
+          setPaymentSuccessNote(`${tier.toUpperCase()} tier unlocked free for Admin — no checkout required.`);
+        } catch (err: any) {
+          setPaymentError(err?.message || 'Unable to unlock tier.');
+        }
+      }
+      return;
+    }
+
+    if (tier === subscription.plan) return;
 
     if (tier === 'free') {
       if (!isFirebaseSignedIn) {
@@ -290,9 +354,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     }
 
     if (!hasConfiguredGateway) {
-      setPaymentError(
-        'No payment gateway credentials are configured on the server yet. Paid checkout is disabled until Razorpay, PhonePe, Cashfree, or Stripe server environment variables are configured.'
-      );
+      setPaymentError('Online checkout is currently unavailable. Please try again later.');
       return;
     }
 
@@ -524,56 +586,55 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     }
   };
 
-  const handleDownloadPdfInvoice = (tx: PaymentTransaction) => {
-    const doc = new jsPDF();
+  const handleDownloadPdfInvoice = async (tx: PaymentTransaction) => {
     const sym = tx.currency === 'USD' ? '$' : 'INR ';
+    const content = [
+      `KYRON AI — Verified Tax Invoice & Payment Receipt`,
+      ``,
+      `Invoice Number: ${tx.invoiceNumber}`,
+      `Issue Date: ${tx.date}`,
+      `Payment Status: ${tx.status.toUpperCase()}`,
+      `Order ID: ${tx.orderId || tx.id}`,
+      `Gateway Reference: ${tx.gatewayPaymentId || tx.id}`,
+      `Gateway / Method: ${(tx.gateway || 'Gateway').toUpperCase()} (${tx.method || 'Verified'})`,
+      ``,
+      `Billed To: ${userName || 'KYRON Subscriber'} (${userEmail || 'Verified Account'})`,
+      ``,
+      `Description: KYRON AI ${tx.plan.toUpperCase()} Membership`,
+      `Billing Cycle: ${tx.interval}`,
+      `Total Verified Paid: ${sym}${tx.amount}`,
+    ].join('\n');
 
-    doc.setFillColor(15, 23, 42);
-    doc.rect(0, 0, 210, 40, 'F');
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(20);
-    doc.text('KYRON AI', 18, 22);
-    doc.setFontSize(10);
-    doc.setTextColor(148, 163, 184);
-    doc.text('VERIFIED TAX INVOICE & PAYMENT RECEIPT', 18, 30);
-
-    doc.setTextColor(30, 41, 59);
-    doc.setFontSize(11);
-    doc.text(`Invoice Number: ${tx.invoiceNumber}`, 18, 56);
-    doc.text(`Issue Date: ${tx.date}`, 18, 64);
-    doc.text(`Payment Status: ${tx.status.toUpperCase()}`, 18, 72);
-    doc.text(`Order ID: ${tx.orderId || tx.id}`, 18, 80);
-    doc.text(`Gateway Reference: ${tx.gatewayPaymentId || tx.id}`, 18, 88);
-    doc.text(`Gateway / Method: ${(tx.gateway || 'Gateway').toUpperCase()} (${tx.method || 'Verified'})`, 18, 96);
-
-    doc.line(18, 106, 192, 106);
-
-    doc.setFontSize(12);
-    doc.text('Billed To:', 18, 118);
-    doc.setFontSize(10);
-    doc.text(`${userName || 'KYRON Subscriber'}`, 18, 126);
-    doc.text(`${userEmail || 'Verified Account'}`, 18, 133);
-
-    doc.setFillColor(241, 245, 249);
-    doc.rect(18, 146, 174, 12, 'F');
-    doc.setFontSize(10);
-    doc.text('Description', 22, 154);
-    doc.text('Billing Cycle', 110, 154);
-    doc.text('Amount', 160, 154);
-
-    doc.text(`KYRON AI ${tx.plan.toUpperCase()} Membership`, 22, 168);
-    doc.text(`${tx.interval}`, 110, 168);
-    doc.text(`${sym}${tx.amount}`, 160, 168);
-
-    doc.line(18, 178, 192, 178);
-    doc.setFontSize(12);
-    doc.text(`Total Verified Paid: ${sym}${tx.amount}`, 130, 190);
-
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text('Generated by KYRON AI Cryptographic Billing Ledger.', 18, 275);
-
-    doc.save(`${tx.invoiceNumber}.pdf`);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(getAuthHeaders ? await getAuthHeaders().catch(() => ({})) : {}),
+      };
+      const res = await fetch('/api/pdf/generate?format=binary', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: `Invoice ${tx.invoiceNumber}`,
+          subtitle: 'KYRON AI Verified Tax Invoice & Payment Receipt',
+          fileName: `${tx.invoiceNumber}.pdf`,
+          content,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Invoice PDF generation failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `${tx.invoiceNumber}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+    } catch (err: any) {
+      setPaymentError(err?.message || 'Unable to generate invoice PDF right now.');
+    }
   };
 
   return (
@@ -608,27 +669,28 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveTab('plans')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'plans' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Plans & Pricing
+                Plans &amp; Pricing
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('billing')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'billing' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Wallet & Invoices
+                Wallet &amp; Invoices
               </button>
             </div>
 
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition-colors cursor-pointer"
+              aria-label="Close plans modal"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -731,43 +793,33 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 </div>
               </div>
 
-              <div className="text-xs text-slate-400 flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>
-                  Supported Gateways:{' '}
-                  {hasConfiguredGateway
-                    ? gateways
+                  {isAdmin
+                    ? 'Admin Mode: Every paid tier starts locked — click any tier below to unlock it individually for free.'
+                    : hasConfiguredGateway
+                    ? `Active Gateways: ${gateways
                         .filter((g) => g.configured)
                         .map((g) => g.name)
-                        .join(', ')
-                    : isLoadingData
-                    ? 'Checking server gateway configuration...'
-                    : 'Server payment credentials not configured'}
+                        .join(', ')}`
+                    : 'Voice Mode (Aarav & Kavya) included 100% Free'}
                 </span>
+                {gatewayLoadState === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() => void loadSubscriptionAndGateways()}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             </div>
 
-            {gatewaysResolved && !hasConfiguredGateway && (
-              <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-3">
-                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <p className="font-semibold text-amber-100">
-                    Paid Checkout Unavailable — Payment Gateway Credentials Pending Server Setup
-                  </p>
-                  <p className="text-[11px] text-amber-200/85">
-                    Voice Mode (Aarav &amp; Kavya) and standard AI chat remain 100% free. To enable real plan purchases, the server owner must add at least one gateway credential set in deployment environment variables:
-                  </p>
-                  <p className="text-[10px] font-mono text-amber-300/90">
-                    {gateways
-                      .map((g) => `${g.name}: ${g.missingEnvVars.join(' + ')}`)
-                      .join('  •  ')}
-                  </p>
-                </div>
-              </div>
-            )}
-
             {/* 4 Primary Tier Cards: Free, Basic, Pro, Premium */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5 items-stretch">
               {displayedMainPlans.map((plan) => {
                 const isCurrent = subscription.plan === plan.id;
                 const priceVal =
@@ -783,7 +835,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 return (
                   <div
                     key={plan.id}
-                    className={`relative rounded-2xl p-5 flex flex-col justify-between transition-all border ${
+                    className={`rounded-2xl p-5 flex flex-col justify-between transition-all border min-w-0 ${
                       plan.id === 'pro'
                         ? 'bg-gradient-to-b from-indigo-950/60 to-slate-950 border-indigo-500/60 shadow-xl shadow-indigo-950/30'
                         : plan.id === 'premium'
@@ -791,40 +843,43 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         : 'bg-slate-950/80 border-slate-800'
                     }`}
                   >
-                    {plan.badge && (
-                      <div className="absolute -top-3 left-5">
-                        <span
-                          className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider shadow ${
-                            plan.id === 'pro'
-                              ? 'bg-indigo-600 text-white'
-                              : plan.id === 'premium'
-                              ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white'
-                              : 'bg-slate-800 text-slate-300 border border-slate-700'
-                          }`}
-                        >
-                          {plan.badge}
-                        </span>
-                      </div>
-                    )}
-
-                    <div>
-                      <div className="flex items-center justify-between pt-2">
-                        <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                          {plan.id === 'premium' && <Sparkles className="w-4 h-4 text-purple-400" />}
-                          {plan.id === 'pro' && <Zap className="w-4 h-4 text-indigo-400" />}
-                          <span>{plan.name}</span>
-                        </h3>
+                    <div className="min-w-0">
+                      {/* Card Header Row: Badge + Active status kept cleanly inline with zero overlapping */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                        {plan.badge ? (
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-0.5 rounded-md uppercase tracking-wider ${
+                              plan.id === 'pro'
+                                ? 'bg-indigo-600 text-white'
+                                : plan.id === 'premium'
+                                ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white'
+                                : 'bg-slate-800 text-slate-300 border border-slate-700'
+                            }`}
+                          >
+                            {plan.badge}
+                          </span>
+                        ) : (
+                          <span />
+                        )}
                         {isCurrent && (
-                          <span className="text-[10px] font-bold text-emerald-400 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30">
+                          <span className="text-[10px] font-bold text-emerald-400 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 shrink-0">
                             ACTIVE
                           </span>
                         )}
                       </div>
 
-                      <p className="text-xs text-slate-400 mt-2 min-h-[34px]">{plan.description}</p>
+                      <h3 className="text-base font-bold text-white flex items-center gap-1.5 leading-snug">
+                        {plan.id === 'premium' && <Sparkles className="w-4 h-4 text-purple-400 shrink-0" />}
+                        {plan.id === 'pro' && <Zap className="w-4 h-4 text-indigo-400 shrink-0" />}
+                        <span>{plan.name}</span>
+                      </h3>
 
-                      <div className="my-4 flex items-baseline gap-1">
-                        <span className="text-3xl font-black text-white">
+                      <p className="text-xs text-slate-400 mt-1.5 leading-relaxed min-h-[38px]">
+                        {plan.description}
+                      </p>
+
+                      <div className="my-4 flex items-baseline gap-1.5 flex-wrap">
+                        <span className="text-3xl font-black text-white tracking-tight">
                           {currSymbol}
                           {priceVal.toLocaleString()}
                         </span>
@@ -833,18 +888,23 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         </span>
                       </div>
 
-                      {/* Credit & Voice Allowance Pill */}
-                      <div className="mb-4 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center justify-between text-[11px]">
-                        <span className="flex items-center gap-1.5 text-slate-300">
-                          <Mic className="w-3.5 h-3.5 text-cyan-400" />
-                          <span>{plan.monthlyCredits.toLocaleString()} Credits/mo</span>
-                        </span>
-                        <span className="text-[10px] text-indigo-300 font-semibold">{plan.voiceQuality}</span>
+                      {/* Credit & Voice Allowance Box: cleanly stacked to eliminate narrow-column text collision */}
+                      <div className="mb-4 p-3 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-col gap-1.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400 font-medium">Monthly Credits</span>
+                          <span className="font-bold text-slate-100 tabular-nums">
+                            {plan.monthlyCredits.toLocaleString()}/mo
+                          </span>
+                        </div>
+                        <div className="flex items-start gap-1.5 text-[10.5px] text-indigo-300 font-medium pt-1 border-t border-slate-800/70">
+                          <Mic className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+                          <span className="leading-snug">{plan.voiceQuality}</span>
+                        </div>
                       </div>
 
                       <ul className="space-y-2 border-t border-slate-800/80 pt-3">
                         {plan.features.map((feat, idx) => (
-                          <li key={idx} className="flex items-start gap-2 text-[11px] text-slate-300">
+                          <li key={idx} className="flex items-start gap-2 text-[11.5px] text-slate-300 leading-snug">
                             <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
                             <span>{feat}</span>
                           </li>
@@ -853,11 +913,36 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                     </div>
 
                     <div className="mt-6 pt-4 border-t border-slate-800/80">
-                      {isCurrent ? (
+                      {isAdmin && plan.id !== 'free' ? (
+                        isPlanIndividuallyUnlocked(plan.id) ? (
+                          <button
+                            type="button"
+                            disabled
+                            className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-default"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            <span>Unlocked (Admin Free)</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isUnlockingKey === `plan:${plan.id}`}
+                            onClick={() => void handleSelectPlan(plan.id)}
+                            className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            {isUnlockingKey === `plan:${plan.id}` ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Unlock className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>Unlock Free (Admin)</span>
+                          </button>
+                        )
+                      ) : isCurrent ? (
                         <button
                           type="button"
                           disabled
-                          className="w-full py-2.5 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold cursor-default"
+                          className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold cursor-default"
                         >
                           Current Plan
                         </button>
@@ -865,16 +950,16 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         <button
                           type="button"
                           disabled
-                          className="w-full py-2.5 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-400 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-75"
+                          className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-400 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-80"
                         >
-                          <Lock className="w-3.5 h-3.5" />
-                          <span>{isLoadingData ? 'Checking Gateways...' : 'Gateway Setup Required'}</span>
+                          <Lock className="w-3.5 h-3.5 shrink-0" />
+                          <span>{isLoadingData ? 'Checking...' : 'Unavailable'}</span>
                         </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => handleSelectPlan(plan.id)}
-                          className={`w-full py-2.5 rounded-xl text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          onClick={() => void handleSelectPlan(plan.id)}
+                          className={`w-full min-h-[42px] py-2.5 px-3 rounded-xl text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                             plan.id === 'premium'
                               ? 'bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white'
                               : plan.id === 'pro'
@@ -883,7 +968,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                           }`}
                         >
                           <span>{plan.id === 'free' ? 'Manage / Cancel Paid Plan' : `Select ${plan.name}`}</span>
-                          <ArrowRight className="w-3.5 h-3.5" />
+                          <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                         </button>
                       )}
                     </div>
@@ -894,11 +979,11 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
             {/* Optional Ultra / Enterprise High-Capacity Tiers */}
             {displayedStudioPlans.length > 0 && (
-              <div className="pt-2 border-t border-slate-800/80">
+              <div className="pt-3 border-t border-slate-800/80">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-3">
-                  Studio & Sovereign Enterprise Tiers
+                  Studio &amp; Sovereign Enterprise Tiers
                 </p>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
                   {displayedStudioPlans.map((plan) => {
                     const isCurrent = subscription.plan === plan.id;
                     const priceVal =
@@ -914,12 +999,12 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                     return (
                       <div
                         key={plan.id}
-                        className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3"
+                        className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-wrap items-center justify-between gap-3"
                       >
-                        <div>
-                          <div className="flex items-center gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-bold text-white">{plan.name}</span>
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-medium">
                               {plan.monthlyCredits.toLocaleString()} credits
                             </span>
                           </div>
@@ -933,17 +1018,37 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         </div>
                         <button
                           type="button"
-                          disabled={isCurrent || !hasConfiguredGateway}
-                          onClick={() => handleSelectPlan(plan.id)}
-                          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${
-                            isCurrent
+                          disabled={
+                            isAdmin
+                              ? isPlanIndividuallyUnlocked(plan.id) || isUnlockingKey === `plan:${plan.id}`
+                              : isCurrent || !hasConfiguredGateway
+                          }
+                          onClick={() => void handleSelectPlan(plan.id)}
+                          className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1.5 ${
+                            isAdmin && isPlanIndividuallyUnlocked(plan.id)
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-default'
+                              : isAdmin
+                              ? 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer'
+                              : isCurrent
                               ? 'bg-slate-800 text-slate-500 cursor-default'
                               : !hasConfiguredGateway
                               ? 'bg-slate-800/80 text-slate-500 border border-slate-700 cursor-not-allowed'
                               : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 cursor-pointer'
                           }`}
                         >
-                          {isCurrent ? 'Active' : !hasConfiguredGateway ? 'Unavailable' : 'Upgrade'}
+                          {isAdmin
+                            ? isUnlockingKey === `plan:${plan.id}`
+                              ? 'Unlocking...'
+                              : isPlanIndividuallyUnlocked(plan.id)
+                              ? 'Unlocked'
+                              : 'Unlock Free'
+                            : isCurrent
+                            ? 'Active'
+                            : isLoadingData
+                            ? 'Checking...'
+                            : !hasConfiguredGateway
+                            ? 'Unavailable'
+                            : 'Upgrade'}
                         </button>
                       </div>
                     );
@@ -965,14 +1070,18 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   <div>
                     <div className="flex items-center gap-2">
                       <h3 className="text-sm font-bold text-white capitalize">
-                        {subscription.plan} Tier Membership
+                        {`${subscription.plan} Tier Membership`}
                       </h3>
                       <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-semibold uppercase">
                         {subscription.status}
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      {subscription.plan === 'free'
+                      {isAdmin
+                        ? unlockedPlans.length > 0
+                          ? `Admin Unlocked Tiers: ${unlockedPlans.map((p) => p.toUpperCase()).join(', ')} (click locked plans to unlock more)`
+                          : 'Admin Mode: Paid plans start locked — click any tier in Plans & Pricing to unlock individually for free'
+                        : subscription.plan === 'free'
                         ? 'Starter tier — Voice Mode (Aarav & Kavya) is free forever; upgrade for higher limits & studio credits'
                         : `Valid through ${subscription.renewalDate} • ${subscription.interval} billing`}
                     </p>
@@ -980,7 +1089,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {subscription.plan !== 'free' && subscription.status === 'active' && (
+                  {!isAdmin && subscription.plan !== 'free' && subscription.status === 'active' && (
                     <button
                       type="button"
                       onClick={() => setConfirmCancelRenewal(true)}
@@ -1238,12 +1347,12 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               </div>
 
               {activeGatewayStatus && !activeGatewayStatus.configured && (
-                <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                   <div>
-                    <p className="font-semibold">{activeGatewayStatus.name} credentials are missing on server.</p>
-                    <p className="text-[11px] text-amber-300/80 mt-0.5">
-                      Required environment variables: {activeGatewayStatus.missingEnvVars.join(', ')}. Configure them in Vercel / Secrets to process real checkouts.
+                    <p className="font-semibold">{activeGatewayStatus.name} is not enabled on this server.</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Please select another active payment gateway to continue checkout.
                     </p>
                   </div>
                 </div>
@@ -1319,7 +1428,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <span>
                   {activeGatewayStatus?.configured
                     ? `Proceed to Pay securely via ${activeGatewayStatus.name}`
-                    : `${activeGatewayStatus?.name || selectedGateway} Unavailable (Missing Env Vars)`}
+                    : `${activeGatewayStatus?.name || selectedGateway} Currently Unavailable`}
                 </span>
               </button>
 
@@ -1385,7 +1494,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    handleDownloadPdfInvoice(selectedInvoice);
+                    void handleDownloadPdfInvoice(selectedInvoice);
                     setSelectedInvoice(null);
                   }}
                   className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"

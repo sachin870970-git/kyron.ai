@@ -26,6 +26,7 @@ import { GeneratedImageItem, WatermarkConfig } from '../types';
 import { upscaleImageToResolution } from '../utils/image-upscaler';
 import { applyWatermarkToImage, DEFAULT_WATERMARK_CONFIG } from '../utils/watermark';
 import { ImageEnhancer } from './ImageEnhancer';
+import { FeatureLockGate } from './FeatureLockGate';
 
 interface ImageStudioProps {
   onSendToVideoStudio?: (imageUrl: string, prompt: string) => void;
@@ -33,6 +34,14 @@ interface ImageStudioProps {
   userPlan?: string;
   onUpgradePrompt?: () => void;
   watermarkConfig?: WatermarkConfig;
+  isAdmin?: boolean;
+  isUnlocked?: boolean;
+  isUnlocking?: boolean;
+  onUnlockFeature?: () => Promise<void> | void;
+  is4kUnlocked?: boolean;
+  isUnlocking4k?: boolean;
+  onUnlock4k?: () => Promise<void> | void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 const STYLE_OPTIONS = [
@@ -70,9 +79,17 @@ const PROMPT_INSPIRATIONS = [
 export const ImageStudio: React.FC<ImageStudioProps> = ({
   onSendToVideoStudio,
   onSendToVideoEditor,
-  userPlan = 'pro',
+  userPlan = 'free',
   onUpgradePrompt,
   watermarkConfig = DEFAULT_WATERMARK_CONFIG,
+  isAdmin = false,
+  isUnlocked = true,
+  isUnlocking = false,
+  onUnlockFeature,
+  is4kUnlocked = false,
+  isUnlocking4k = false,
+  onUnlock4k,
+  getAuthHeaders,
 }) => {
   const [activeTab, setActiveTab] = useState<'generate' | 'enhance' | 'edit'>('generate');
   const [burnBrandWatermark, setBurnBrandWatermark] = useState(true);
@@ -120,32 +137,76 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [editError, setEditError] = useState<string | null>(null);
   const editFileInputRef = useRef<HTMLInputElement>(null);
 
+  const parseJsonSafe = async <T = any>(res: Response, fallbackLabel: string): Promise<T> => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      const text = await res.text().catch(() => '');
+      const snippet = text.trim().slice(0, 80);
+      if (snippet.startsWith('<') || snippet.toLowerCase().includes('<!doctype')) {
+        throw new Error(
+          `${fallbackLabel} received an HTML error page (HTTP ${res.status}) instead of JSON. Please verify the API route is reachable or try again.`
+        );
+      }
+      throw new Error(`${fallbackLabel} returned an unexpected non-JSON response (HTTP ${res.status}).`);
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || `${fallbackLabel} failed with HTTP ${res.status}`);
+    }
+    return data as T;
+  };
+
+  const compressImageDataUrl = async (dataUrl: string, maxDim = 1536): Promise<string> => {
+    if (typeof window === 'undefined' || dataUrl.length < 1_800_000) {
+      return dataUrl;
+    }
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.88));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  };
+
   // Intelligent Prompt Enhancement Trigger
   const handleEnhancePrompt = async () => {
     if (!prompt.trim()) return;
     setIsEnhancing(true);
 
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/enhance-prompt', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ prompt: prompt.trim(), style, aspectRatio }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        setEnhancedData({
-          enhancedPrompt: data.enhancedPrompt || prompt,
-          negativePrompt: data.negativePrompt || negativePrompt,
-          cameraSettings: data.cameraSettings || '85mm f/1.4 lens, natural lighting',
-          styleSummary: data.styleSummary || style,
-        });
-        if (data.negativePrompt) {
-          setNegativePrompt(data.negativePrompt);
-        }
+      const data = await parseJsonSafe(res, 'Prompt enhancement');
+      setEnhancedData({
+        enhancedPrompt: data.enhancedPrompt || prompt,
+        negativePrompt: data.negativePrompt || negativePrompt,
+        cameraSettings: data.cameraSettings || '85mm f/1.4 lens, natural lighting',
+        styleSummary: data.styleSummary || style,
+      });
+      if (data.negativePrompt) {
+        setNegativePrompt(data.negativePrompt);
       }
-    } catch (err) {
-      console.warn('Enhance prompt warning:', err);
+    } catch (err: any) {
+      console.warn('Enhance prompt warning:', err?.message || err);
     } finally {
       setIsEnhancing(false);
     }
@@ -179,9 +240,10 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
         generationPrompt = enhancedData.enhancedPrompt;
       }
 
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/generate-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           prompt: generationPrompt,
           aspectRatio,
@@ -196,12 +258,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       clearInterval(progressInterval);
       setGenerationProgress(95);
 
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `Server responded with status ${res.status}`);
-      }
-
-      const data = await res.json();
+      const data = await parseJsonSafe(res, 'Image generation');
       let generatedUrl = data.imageUrl;
       let isUpscaledFinal = false;
 
@@ -268,10 +325,11 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
         generationPrompt = enhancedData.enhancedPrompt;
       }
 
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const requests = variationSeeds.map((s) =>
         fetch('/api/generate-image', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             prompt: generationPrompt,
             aspectRatio,
@@ -281,16 +339,18 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             seed: s,
             enhanceWithAi: isEnhanceToggled,
           }),
-        }).then((r) => r.json())
+        }).then((r) => parseJsonSafe(r, 'Variation render'))
       );
 
       setGenerationProgress(60);
-      const results = await Promise.all(requests);
+      const settled = await Promise.allSettled(requests);
       setGenerationProgress(95);
 
       const newItems: GeneratedImageItem[] = [];
-      results.forEach((data, idx) => {
-        if (data.imageUrl) {
+      let firstError: string | null = null;
+      settled.forEach((entry, idx) => {
+        if (entry.status === 'fulfilled' && entry.value?.imageUrl) {
+          const data = entry.value;
           const item: GeneratedImageItem = {
             id: `img-var-${Date.now()}-${idx}`,
             url: data.imageUrl,
@@ -306,12 +366,16 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             createdAt: Date.now() + idx,
           };
           newItems.push(item);
+        } else if (entry.status === 'rejected' && !firstError) {
+          firstError = entry.reason?.message || 'Failed to render variation.';
         }
       });
 
       if (newItems.length > 0) {
         setGallery((prev) => [...newItems, ...prev]);
         setActiveImage(newItems[0]);
+      } else {
+        throw new Error(firstError || 'Failed to render image variations.');
       }
     } catch (err: any) {
       console.error('Variations generation failed:', err);
@@ -363,11 +427,13 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     setEditError(null);
 
     try {
+      const payloadImage = await compressImageDataUrl(targetImage);
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/edit-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
-          image: targetImage,
+          image: payloadImage,
           instruction: editInstruction.trim(),
           action: editAction,
           style,
@@ -375,12 +441,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
         }),
       });
 
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'Failed to edit image');
-      }
-
-      const data = await res.json();
+      const data = await parseJsonSafe(res, 'Image editing');
       const newItem: GeneratedImageItem = {
         id: `edit-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         url: data.imageUrl,
@@ -419,8 +480,11 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (event) => {
-      setSourceImage(event.target?.result as string);
+    reader.onload = async (event) => {
+      const raw = event.target?.result as string;
+      if (!raw) return;
+      const optimized = await compressImageDataUrl(raw);
+      setSourceImage(optimized);
       setEditError(null);
     };
     reader.readAsDataURL(file);
@@ -449,6 +513,26 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     link.click();
     document.body.removeChild(link);
   };
+
+  const handleLocked4kAction = () => {
+    if (isAdmin && onUnlock4k) {
+      void onUnlock4k();
+    } else if (onUpgradePrompt) {
+      onUpgradePrompt();
+    }
+  };
+
+  if (!isUnlocked) {
+    return (
+      <FeatureLockGate
+        featureId="image_studio"
+        isAdmin={isAdmin}
+        isUnlocking={isUnlocking}
+        onUnlockFeature={onUnlockFeature}
+        onUpgradePrompt={onUpgradePrompt}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -485,14 +569,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             <span>Generate Artwork</span>
           </button>
           <button
-            onClick={() => setActiveTab('enhance')}
+            onClick={() => {
+              if (!is4kUnlocked) {
+                handleLocked4kAction();
+                return;
+              }
+              setActiveTab('enhance');
+            }}
             className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
               activeTab === 'enhance'
                 ? 'bg-rose-600 text-white shadow-md shadow-rose-600/30'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Wand2 className="w-3.5 h-3.5" />
+            {is4kUnlocked ? <Wand2 className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5 text-amber-400" />}
             <span>Enhance &amp; 4K Restore</span>
           </button>
           <button
@@ -509,7 +599,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
         </div>
       </div>
 
-      {activeTab === 'enhance' ? (
+      {activeTab === 'enhance' && is4kUnlocked ? (
         <div className="flex-1 p-6 max-w-7xl mx-auto w-full">
           <ImageEnhancer
             initialImageUrl={activeImage?.url}
@@ -696,20 +786,39 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       { id: '4K', label: 'Ultra 4K UHD', desc: '3840px Cinema' },
                     ].map((q) => {
                       const isSelected = quality === q.id;
+                      const isLocked4k = q.id === '4K' && !is4kUnlocked;
                       return (
                         <button
                           key={q.id}
                           type="button"
-                          onClick={() => setQuality(q.id as any)}
-                          className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs font-medium transition-all ${
+                          disabled={isLocked4k && isUnlocking4k}
+                          onClick={() => {
+                            if (isLocked4k) {
+                              handleLocked4kAction();
+                              return;
+                            }
+                            setQuality(q.id as any);
+                          }}
+                          className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs font-medium transition-all cursor-pointer ${
                             isSelected
                               ? 'bg-slate-800 border-rose-500/60 text-white shadow-sm'
                               : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
                           <div>
-                            <div className="font-semibold">{q.label}</div>
-                            <div className="text-[10px] text-slate-500">{q.desc}</div>
+                            <div className="font-semibold flex items-center gap-1.5">
+                              <span>{q.label}</span>
+                              {isLocked4k && <Lock className="w-3 h-3 text-amber-400" />}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {isLocked4k
+                                ? isUnlocking4k
+                                  ? 'Unlocking 4K...'
+                                  : isAdmin
+                                  ? 'Locked — Click to Unlock Free'
+                                  : 'PRO Tier Required'
+                                : q.desc}
+                            </div>
                           </div>
                           {q.id === '4K' && (
                             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
@@ -1107,16 +1216,34 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 
                     {/* 4K Upscale Trigger Button */}
                     <button
-                      onClick={handleUpscaleSelectedImage}
-                      disabled={isUpscaling || activeImage.isUpscaled}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                      onClick={() => {
+                        if (!is4kUnlocked) {
+                          handleLocked4kAction();
+                          return;
+                        }
+                        void handleUpscaleSelectedImage();
+                      }}
+                      disabled={isUpscaling || activeImage.isUpscaled || isUnlocking4k}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                         activeImage.isUpscaled
                           ? 'bg-emerald-950/40 text-emerald-300 border border-emerald-800/60 cursor-default'
                           : 'bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/40 hover:border-amber-500 text-amber-300 hover:text-white shadow-sm'
                       }`}
                     >
-                      <Zap className="w-3.5 h-3.5 text-amber-400" />
-                      <span>{activeImage.isUpscaled ? '4K Restored' : 'Upscale to 4K UHD'}</span>
+                      {is4kUnlocked ? (
+                        <Zap className="w-3.5 h-3.5 text-amber-400" />
+                      ) : (
+                        <Lock className="w-3.5 h-3.5 text-amber-400" />
+                      )}
+                      <span>
+                        {activeImage.isUpscaled
+                          ? '4K Restored'
+                          : !is4kUnlocked
+                          ? isAdmin
+                            ? 'Unlock 4K Free (Admin)'
+                            : '4K Upscale (PRO)'
+                          : 'Upscale to 4K UHD'}
+                      </span>
                     </button>
 
                     {activeImage.originalUrl && (

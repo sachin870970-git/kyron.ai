@@ -13,6 +13,10 @@ let adminApp: App | null = null;
 let adminDb: Firestore | null = null;
 let adminAuth: Auth | null = null;
 let firestoreAvailable: boolean | null = null;
+let firestoreRetryAfterMs = 0;
+let credentialSource: 'service_account_json' | 'application_default' | 'none' = 'none';
+let lastInitError: string | null = null;
+let lastFirestoreFailureReason: string | null = null;
 
 // Cached Google public X.509 certs for fallback Firebase JWT signature verification on serverless hosts
 let cachedCerts: Record<string, string> = {};
@@ -22,6 +26,15 @@ export const AUTHORIZED_OWNER_EMAIL = 'kumarsachin870970@gmail.com';
 
 export function normalizeAuthEmail(email?: string | null): string {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+export function isUnverifiedOwnerSession(params: {
+  email?: string | null;
+  emailVerified: boolean;
+  authMethod: 'firebase' | 'email_otp';
+}): boolean {
+  if (params.authMethod !== 'firebase' || params.emailVerified) return false;
+  return normalizeAuthEmail(params.email) === AUTHORIZED_OWNER_EMAIL;
 }
 
 /**
@@ -61,25 +74,52 @@ export async function checkIsOwnerAdmin(params: {
   return true;
 }
 
+function parseServiceAccountFromEnv(raw: string): Record<string, any> {
+  const trimmed = raw.trim();
+  let jsonText = trimmed;
+  if (!trimmed.startsWith('{')) {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    if (decoded.startsWith('{')) {
+      jsonText = decoded;
+    }
+  }
+  const parsed = JSON.parse(jsonText);
+  if (typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.');
+  }
+  return parsed;
+}
+
 function initAdminApp(): App {
   if (adminApp) return adminApp;
   const existing = getApps();
   if (existing.length > 0) {
     adminApp = existing[0];
+    if (credentialSource === 'none') {
+      credentialSource = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()
+        ? 'service_account_json'
+        : 'application_default';
+    }
     return adminApp;
   }
 
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (serviceAccountJson) {
+  if (serviceAccountJson && serviceAccountJson.trim()) {
     try {
-      const parsed = JSON.parse(serviceAccountJson);
+      const parsed = parseServiceAccountFromEnv(serviceAccountJson);
       adminApp = initializeApp({
         credential: cert(parsed),
         projectId: parsed.project_id || FIREBASE_PROJECT_ID,
       });
+      credentialSource = 'service_account_json';
+      lastInitError = null;
       return adminApp;
     } catch (err: any) {
-      console.warn('[Firebase Admin] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON:', err.message);
+      lastInitError = `Invalid FIREBASE_SERVICE_ACCOUNT_JSON: ${err?.message || 'parse failed'}`;
+      console.warn('[Firebase Admin] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON:', err?.message || err);
     }
   }
 
@@ -88,7 +128,12 @@ function initAdminApp(): App {
       credential: applicationDefault(),
       projectId: FIREBASE_PROJECT_ID,
     });
-  } catch {
+    credentialSource = 'application_default';
+  } catch (err: any) {
+    credentialSource = 'none';
+    if (!lastInitError) {
+      lastInitError = err?.message || 'Missing Firebase Admin credentials';
+    }
     adminApp = initializeApp({
       projectId: FIREBASE_PROJECT_ID,
     });
@@ -105,6 +150,7 @@ export function getAdminFirestore(): Firestore | null {
     }
     return adminDb;
   } catch (err: any) {
+    lastInitError = err?.message || 'Firestore init skipped';
     console.warn('[Firebase Admin] Firestore initialization skipped:', err.message);
     return null;
   }
@@ -123,11 +169,34 @@ export function getAdminAuth(): Auth | null {
 }
 
 export function isFirestoreMarkedUnavailable(): boolean {
-  return firestoreAvailable === false;
+  if (firestoreAvailable !== false) return false;
+  if (firestoreRetryAfterMs > 0 && Date.now() >= firestoreRetryAfterMs) {
+    // Allow periodic re-probe after cooldown instead of permanently sticking in memory fallback
+    firestoreAvailable = null;
+    return false;
+  }
+  return true;
 }
 
-export function markFirestoreAvailability(ok: boolean) {
+export function markFirestoreAvailability(ok: boolean, reason?: string) {
   firestoreAvailable = ok;
+  if (ok) {
+    firestoreRetryAfterMs = 0;
+    lastFirestoreFailureReason = null;
+  } else {
+    firestoreRetryAfterMs = Date.now() + 20_000;
+    if (reason) lastFirestoreFailureReason = reason;
+  }
+}
+
+export function getFirebaseAdminDiagnosticState() {
+  return {
+    firestoreAvailable,
+    credentialSource,
+    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()),
+    lastInitError,
+    lastFirestoreFailureReason,
+  };
 }
 
 async function fetchGooglePublicCerts(): Promise<Record<string, string>> {

@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -19,4 +20,10 @@ await build({
   },
 });
 
-console.log('[build-vercel-api] Bundled src/server/app.ts -> api/_app.mjs');
+const fontsSrcDir = path.join(rootDir, 'src/server/assets/fonts');
+const fontsDestDir = path.join(rootDir, 'api/fonts');
+if (fs.existsSync(fontsSrcDir)) {
+  fs.cpSync(fontsSrcDir, fontsDestDir, { recursive: true });
+}
+
+console.log('[build-vercel-api] Bundled src/server/app.ts -> api/_app.mjs and copied Unicode fonts -> api/fonts');

@@ -492,5 +492,11 @@ service cloud.firestore {
       allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
       allow write: if false; // Server-authoritative only
     }
+
+    // 16. Admin Individual Plan & Feature Unlocks (Server-authoritative, Admin readable only)
+    match /admin_unlocks/{userId} {
+      allow get, list: if isAdmin();
+      allow write: if false; // Server-authoritative only
+    }
   }
 }

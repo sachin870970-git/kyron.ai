@@ -9,12 +9,6 @@ import type {
 import { detectPromptLanguage, PromptLanguage } from '../utils/language-detector';
 import { normalizeTextForSpeech } from '../utils/speech-text-normalizer';
 import {
-  buildSpeechChunks,
-  detectSpeechLanguage,
-  isAndroidChromeBrowser,
-  selectBestSpeechVoice,
-} from '../utils/speech-tts';
-import {
   loadVoicePreferencesFromFirestore,
   saveVoicePreferencesToFirestore,
 } from '../lib/firebase';
@@ -31,14 +25,9 @@ export type BinaryVoiceGender = 'female' | 'male';
 export type VoiceTier =
   | 'primary_gemini'
   | 'secondary_cloud'
-  | 'tertiary_browser_local'
   | 'text_only_fallback'
   | '';
 
-export const BROWSER_VOICE_LABEL = 'Browser Voice (Free)';
-export const TIER3_FALLBACK_LABEL = BROWSER_VOICE_LABEL;
-export const PREMIUM_QUOTA_EXHAUSTED_MESSAGE =
-  'Premium cloud voice quota exhausted. Switched automatically to Free Browser Voice — full text conversation remains active.';
 export const VOICE_UNAVAILABLE_MESSAGE = 'Voice temporarily unavailable. Please try again later.';
 
 export interface VoicePersonaProfile {
@@ -93,7 +82,7 @@ export interface NeuralSpeakOptions {
   onProviderUsed?: (provider: string, modelUsed?: string, tier?: VoiceTier) => void;
 }
 
-type PendingFallbackRequest =
+type PendingSpeechRequest =
   | {
       kind: 'speech';
       messageId: string;
@@ -111,7 +100,6 @@ interface NeuralVoiceStoreState {
   voiceId: string;
   provider: VoiceProviderId;
   voiceOutputMode: VoiceOutputMode;
-  allowLocalFallback: boolean;
   isLoadingAudio: boolean;
   isSpeaking: boolean;
   isPaused: boolean;
@@ -130,7 +118,6 @@ interface NeuralVoiceStoreState {
   isDailyQuotaExhausted: boolean;
   quotaResetEstimate: string | null;
   quotaRetryUntilIso: string | null;
-  needsFallbackPrompt: boolean;
   playbackProgress: number;
   rate: number;
   tone: VoiceEmotionTone;
@@ -169,7 +156,7 @@ function readStoredVoiceOutputMode(): VoiceOutputMode {
   if (typeof window === 'undefined') return 'premium';
   try {
     const raw = localStorage.getItem(STORAGE_KEY_VOICE_OUTPUT_MODE);
-    if (raw === 'premium' || raw === 'browser' || raw === 'text_only') return raw;
+    if (raw === 'premium' || raw === 'text_only') return raw;
   } catch {}
   return 'premium';
 }
@@ -195,7 +182,6 @@ let storeState: NeuralVoiceStoreState = {
   voiceId: initialPrefs?.preferredVoiceId || KYRON_VOICE_PROFILES[initialGender].voiceId,
   provider: (initialPrefs?.preferredProvider as VoiceProviderId) || KYRON_VOICE_PROFILES[initialGender].provider,
   voiceOutputMode: initialOutputMode,
-  allowLocalFallback: initialOutputMode === 'browser',
   isLoadingAudio: false,
   isSpeaking: false,
   isPaused: false,
@@ -214,7 +200,6 @@ let storeState: NeuralVoiceStoreState = {
   isDailyQuotaExhausted: false,
   quotaResetEstimate: null,
   quotaRetryUntilIso: null,
-  needsFallbackPrompt: false,
   playbackProgress: 0,
   rate: typeof initialPrefs?.speed === 'number' ? initialPrefs.speed : 1.0,
   tone: readStoredTone(),
@@ -253,25 +238,10 @@ let lastCloudFailureReason: string | null = null;
 let lastIsDailyQuota = false;
 let lastQuotaResetEstimate: string | null = null;
 let lastQuotaRetryUntilIso: string | null = null;
-let pendingFallbackRequest: PendingFallbackRequest | null = null;
-let lastSpeechRequest: PendingFallbackRequest | null = null;
+let lastSpeechRequest: PendingSpeechRequest | null = null;
 let progressTickerId: ReturnType<typeof setInterval> | null = null;
 let segmentProgressOffset = 0;
 let segmentProgressSpan = 1;
-
-// Tier 2 free browser SpeechSynthesis fallback state
-let browserFallbackActive = false;
-let browserFallbackChunks: string[] = [];
-let browserFallbackIndex = 0;
-let browserFallbackGender: BinaryVoiceGender = 'female';
-let browserFallbackLangHint = 'en-IN';
-let browserFallbackRate = 1.0;
-let browserFallbackVolume = 1.0;
-let browserFallbackStartedAnyUtterance = false;
-let browserFallbackRequestRef: PendingFallbackRequest | null = null;
-let browserFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-let cachedBrowserVoices: SpeechSynthesisVoice[] = [];
-let browserVoicesBound = false;
 
 type CachedClientAudio =
   | {
@@ -304,7 +274,6 @@ export function classifyProviderTier(providerUsed: string): VoiceTier {
   if (!lower) return '';
   if (lower === 'gemini' || lower.includes('gemini')) return 'primary_gemini';
   if (lower.includes('text only') || lower === 'text_only_fallback') return 'text_only_fallback';
-  if (lower.includes('browser') || lower.includes('local')) return 'tertiary_browser_local';
   return 'secondary_cloud';
 }
 
@@ -355,6 +324,26 @@ function computeNextUtcMidnightMs(): number {
   return nextMidnight.getTime();
 }
 
+function toSanitizedUserTtsMessage(raw: unknown): string {
+  const text = String(raw || '').trim();
+  if (!text) return VOICE_UNAVAILABLE_MESSAGE;
+  const sanitized = text
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .trim();
+
+  if (
+    sanitized.length > 0 &&
+    !sanitized.startsWith('{') &&
+    !/TypeError|SyntaxError|ReferenceError|ECONNREFUSED/i.test(sanitized)
+  ) {
+    return sanitized.length > 260 ? `${sanitized.slice(0, 257)}...` : sanitized;
+  }
+
+  return VOICE_UNAVAILABLE_MESSAGE;
+}
+
 function formatQuotaExhaustedNotice(info: {
   isQuota: boolean;
   isDailyQuota: boolean;
@@ -366,7 +355,7 @@ function formatQuotaExhaustedNotice(info: {
   const diagnosticDetail = toSanitizedUserTtsMessage(info.rawReason || VOICE_UNAVAILABLE_MESSAGE);
   if (!info.isQuota) {
     return {
-      userMessage: diagnosticDetail,
+      userMessage: VOICE_UNAVAILABLE_MESSAGE,
       diagnosticDetail,
     };
   }
@@ -387,34 +376,10 @@ function formatQuotaExhaustedNotice(info: {
   }
 
   const userMessage = timingSuffix
-    ? `${PREMIUM_QUOTA_EXHAUSTED_MESSAGE} ${timingSuffix}`
-    : PREMIUM_QUOTA_EXHAUSTED_MESSAGE;
+    ? `${VOICE_UNAVAILABLE_MESSAGE} ${timingSuffix}`
+    : VOICE_UNAVAILABLE_MESSAGE;
 
   return { userMessage, diagnosticDetail };
-}
-
-function toSanitizedUserTtsMessage(raw: unknown): string {
-  const text = String(raw || '').trim();
-  if (!text) return VOICE_UNAVAILABLE_MESSAGE;
-  const sanitized = text
-    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
-    .replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .trim();
-
-  if (
-    sanitized.length > 0 &&
-    !sanitized.startsWith('{') &&
-    !/TypeError|SyntaxError|ReferenceError|ECONNREFUSED/i.test(sanitized)
-  ) {
-    return sanitized.length > 260 ? `${sanitized.slice(0, 257)}...` : sanitized;
-  }
-
-  const lower = sanitized.toLowerCase();
-  if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
-    return PREMIUM_QUOTA_EXHAUSTED_MESSAGE;
-  }
-  return VOICE_UNAVAILABLE_MESSAGE;
 }
 
 function recordQuotaExhaustionFromPayload(payload: any, httpStatus?: number): {
@@ -427,20 +392,29 @@ function recordQuotaExhaustionFromPayload(payload: any, httpStatus?: number): {
 } {
   const rawReason = String(payload?.reason || payload?.error || '').trim();
   const lower = rawReason.toLowerCase();
+  const isInvalidArgument =
+    httpStatus === 400 ||
+    payload?.isInvalidArgument === true ||
+    lower.includes('invalid_argument') ||
+    lower.includes('invalid argument');
+
   const isQuota =
-    httpStatus === 429 ||
-    Boolean(payload?.isRateLimit) ||
-    Boolean(payload?.isDailyQuota) ||
-    Boolean(payload?.billingRequired) ||
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota');
+    !isInvalidArgument &&
+    (httpStatus === 429 ||
+      Boolean(payload?.isRateLimit) ||
+      Boolean(payload?.isDailyQuota) ||
+      Boolean(payload?.billingRequired) ||
+      lower.includes('429') ||
+      lower.includes('resource_exhausted') ||
+      lower.includes('quota'));
+
   const isDailyQuota =
-    Boolean(payload?.isDailyQuota) ||
-    Boolean(payload?.billingRequired) ||
-    lower.includes('daily') ||
-    lower.includes('free_tier') ||
-    lower.includes('enable billing');
+    isQuota &&
+    (Boolean(payload?.isDailyQuota) ||
+      Boolean(payload?.billingRequired) ||
+      lower.includes('daily') ||
+      lower.includes('free_tier') ||
+      lower.includes('enable billing'));
 
   const resetEstimate: string | null =
     typeof payload?.resetEstimate === 'string' && payload.resetEstimate.trim()
@@ -472,11 +446,10 @@ function recordQuotaExhaustionFromPayload(payload: any, httpStatus?: number): {
       }
     }
     ttsUnavailableUntil = targetUntil;
+    lastIsDailyQuota = isDailyQuota;
+    lastQuotaResetEstimate = resetEstimate;
+    lastQuotaRetryUntilIso = retryUntilIso;
   }
-
-  lastIsDailyQuota = isDailyQuota;
-  lastQuotaResetEstimate = resetEstimate;
-  lastQuotaRetryUntilIso = retryUntilIso;
 
   const formatted = formatQuotaExhaustedNotice({
     isQuota,
@@ -534,7 +507,7 @@ function clearProgressTicker() {
 function startWebAudioProgressTicker(sessionId: string) {
   clearProgressTicker();
   progressTickerId = setInterval(() => {
-    if (activeSessionId !== sessionId || browserFallbackActive) {
+    if (activeSessionId !== sessionId) {
       clearProgressTicker();
       return;
     }
@@ -557,26 +530,9 @@ function startWebAudioProgressTicker(sessionId: string) {
   }, 140);
 }
 
-function ensureBrowserVoicesLoaded(): SpeechSynthesisVoice[] {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
-  const synth = window.speechSynthesis;
-  const loaded = synth.getVoices();
-  if (loaded && loaded.length > 0) {
-    cachedBrowserVoices = loaded;
-  }
-  if (!browserVoicesBound && typeof synth.addEventListener === 'function') {
-    browserVoicesBound = true;
-    synth.addEventListener('voiceschanged', () => {
-      const fresh = synth.getVoices();
-      if (fresh && fresh.length > 0) cachedBrowserVoices = fresh;
-    });
-  }
-  return cachedBrowserVoices;
-}
-
 /**
  * Must be called synchronously inside a user tap/click handler so Android Chrome & WebView
- * allow Web Audio and Tier 3 SpeechSynthesis playback after async fetch/SSE streaming completes.
+ * allow Web Audio playback after async fetch/SSE streaming completes.
  */
 export function unlockNeuralAudio(): void {
   const ctx = ensureAudioContext(24000);
@@ -594,42 +550,11 @@ export function unlockNeuralAudio(): void {
       // Ignore transient unlock issues
     }
   }
-
-  // Also prime browser speechSynthesis voices cleanly without interrupting active playback
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    ensureBrowserVoicesLoaded();
-    try {
-      if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-        const primer = new SpeechSynthesisUtterance('');
-        primer.volume = 0;
-        window.speechSynthesis.speak(primer);
-      }
-    } catch {
-      // Safe no-op
-    }
-  }
 }
 
-function cancelTier3BrowserSpeech() {
-  browserFallbackActive = false;
-  browserFallbackChunks = [];
-  browserFallbackIndex = 0;
-  browserFallbackStartedAnyUtterance = false;
-  browserFallbackRequestRef = null;
-  if (browserFallbackTimer) {
-    clearTimeout(browserFallbackTimer);
-    browserFallbackTimer = null;
-  }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
-  }
-}
-
-function transitionToTier3TextFallback(
+function transitionToTextOnlyFallback(
   sessionId: string,
-  request: PendingFallbackRequest | null,
+  request: PendingSpeechRequest | null,
   message: string = VOICE_UNAVAILABLE_MESSAGE,
   meta?: {
     isQuota?: boolean;
@@ -637,11 +562,11 @@ function transitionToTier3TextFallback(
     resetEstimate?: string | null;
     retryUntilIso?: string | null;
     diagnosticDetail?: string | null;
+    onProviderUsed?: (provider: string, modelUsed?: string, tier?: VoiceTier) => void;
   }
 ) {
   if (activeSessionId && activeSessionId !== sessionId) return;
   const errCb = activeOnErrorCallback;
-  cancelTier3BrowserSpeech();
   activeSessionId = null;
   activeOnEndCallback = undefined;
   activeOnErrorCallback = undefined;
@@ -666,199 +591,19 @@ function transitionToTier3TextFallback(
     quotaResetEstimate: meta?.resetEstimate ?? storeState.quotaResetEstimate,
     quotaRetryUntilIso: meta?.retryUntilIso ?? storeState.quotaRetryUntilIso,
     lastCloudReason: meta?.diagnosticDetail ?? storeState.lastCloudReason,
-    needsFallbackPrompt: false,
-    fallbackNotice: null,
+    fallbackNotice: message,
     canRetryAudio: Boolean(lastSpeechRequest),
     ttsError: message,
     playbackProgress: 0,
   });
+  meta?.onProviderUsed?.('Text Only', '', 'text_only_fallback');
   errCb?.(message);
-}
-
-function speakTier3Chunk(sessionId: string) {
-  if (activeSessionId !== sessionId || !browserFallbackActive) return;
-  if (typeof window === 'undefined' || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
-    transitionToTier3TextFallback(sessionId, browserFallbackRequestRef, VOICE_UNAVAILABLE_MESSAGE);
-    return;
-  }
-  if (storeState.isPaused) return;
-
-  if (browserFallbackIndex >= browserFallbackChunks.length) {
-    browserFallbackActive = false;
-    browserFallbackRequestRef = null;
-    streamCompletedForActiveSession = true;
-    setStoreState({ playbackProgress: 1 });
-    finalizeActivePlaybackIfDone(sessionId);
-    return;
-  }
-
-  const chunk = browserFallbackChunks[browserFallbackIndex];
-  const detection = detectSpeechLanguage(chunk, browserFallbackLangHint);
-  const voices = ensureBrowserVoicesLoaded();
-  const chosenVoice = selectBestSpeechVoice(voices, detection, null, browserFallbackGender);
-
-  const utterance = new SpeechSynthesisUtterance(chunk);
-  if (chosenVoice) {
-    utterance.voice = chosenVoice;
-    utterance.lang = (chosenVoice.lang || detection.bcp47).replace('_', '-');
-  } else {
-    utterance.lang = detection.bcp47;
-  }
-
-  utterance.rate = Math.max(0.75, Math.min(1.5, browserFallbackRate));
-  utterance.volume = Math.max(0.05, Math.min(1.0, browserFallbackVolume));
-
-  // Distinguish Male (Aarav) vs Female (Kavya) even when OS exposes only one voice
-  if (browserFallbackGender === 'male') {
-    const voiceLooksMale = chosenVoice && /rishi|prabhat|madhur|hemant|ravi|daniel|david|alex|male/i.test(chosenVoice.name);
-    utterance.pitch = voiceLooksMale ? 0.96 : 0.86;
-  } else {
-    const voiceLooksFemale = chosenVoice && /lekha|veena|swara|neerja|kalpana|heera|samantha|aria|female/i.test(chosenVoice.name);
-    utterance.pitch = voiceLooksFemale ? 1.02 : 1.1;
-  }
-
-  const totalChunks = Math.max(1, browserFallbackChunks.length);
-  const completedIdx = browserFallbackIndex;
-
-  utterance.onstart = () => {
-    if (activeSessionId !== sessionId || !browserFallbackActive) return;
-    browserFallbackStartedAnyUtterance = true;
-    setStoreState({
-      isLoadingAudio: false,
-      isSpeaking: true,
-      isPaused: false,
-      activeModelUsed: chosenVoice ? chosenVoice.name : `OS ${detection.bcp47}`,
-      playbackProgress: Math.min(0.98, Math.max(0.03, completedIdx / totalChunks)),
-    });
-  };
-
-  utterance.onend = () => {
-    if (activeSessionId !== sessionId || !browserFallbackActive) return;
-    if (storeState.isPaused) return;
-    browserFallbackStartedAnyUtterance = true;
-    browserFallbackIndex++;
-    setStoreState({
-      playbackProgress: Math.min(1, browserFallbackIndex / totalChunks),
-    });
-    speakTier3Chunk(sessionId);
-  };
-
-  utterance.onerror = (evt) => {
-    if (activeSessionId !== sessionId || !browserFallbackActive) return;
-    if (evt?.error === 'interrupted' || evt?.error === 'canceled') return;
-    if (!browserFallbackStartedAnyUtterance) {
-      transitionToTier3TextFallback(sessionId, browserFallbackRequestRef, VOICE_UNAVAILABLE_MESSAGE);
-      return;
-    }
-    browserFallbackIndex++;
-    if (browserFallbackIndex < browserFallbackChunks.length) {
-      speakTier3Chunk(sessionId);
-    } else {
-      browserFallbackActive = false;
-      browserFallbackRequestRef = null;
-      streamCompletedForActiveSession = true;
-      finalizeActivePlaybackIfDone(sessionId);
-    }
-  };
-
-  try {
-    window.speechSynthesis.speak(utterance);
-  } catch {
-    transitionToTier3TextFallback(sessionId, browserFallbackRequestRef, VOICE_UNAVAILABLE_MESSAGE);
-  }
-}
-
-function startTier3BrowserFallbackPlayback(opts: {
-  sessionId: string;
-  messageId: string;
-  rawText: string;
-  gender: BinaryVoiceGender;
-  langHint: string;
-  speed: number;
-  volume: number;
-  cloudReason?: string;
-  fallbackNotice?: string | null;
-  allowAutoFallback?: boolean;
-  isPreview?: boolean;
-  isQuota?: boolean;
-  isDailyQuota?: boolean;
-  resetEstimate?: string | null;
-  retryUntilIso?: string | null;
-  requestRef?: PendingFallbackRequest | null;
-  onStart?: () => void;
-  onProviderUsed?: (provider: string, modelUsed?: string, tier?: VoiceTier) => void;
-}): boolean {
-  if (storeState.voiceOutputMode === 'text_only') return false;
-  if (storeState.voiceOutputMode === 'premium' && !opts.allowAutoFallback) return false;
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    typeof SpeechSynthesisUtterance === 'undefined'
-  ) {
-    return false;
-  }
-
-  const chunkLimit = isAndroidChromeBrowser() ? 160 : 210;
-  const chunks = buildSpeechChunks(opts.rawText, chunkLimit);
-  if (chunks.length === 0) return false;
-
-  cancelTier3BrowserSpeech();
-  const voices = ensureBrowserVoicesLoaded();
-  const detection = detectSpeechLanguage(opts.rawText, opts.langHint);
-  const chosenVoice = selectBestSpeechVoice(voices, detection, null, opts.gender);
-  const modelLabel = chosenVoice ? chosenVoice.name : `Browser ${detection.bcp47}`;
-
-  browserFallbackActive = true;
-  browserFallbackChunks = chunks;
-  browserFallbackIndex = 0;
-  browserFallbackGender = opts.gender;
-  browserFallbackLangHint = opts.langHint;
-  browserFallbackRate = opts.speed;
-  browserFallbackVolume = opts.volume;
-  browserFallbackStartedAnyUtterance = false;
-  browserFallbackRequestRef = opts.requestRef || null;
-  streamCompletedForActiveSession = false;
-
-  setStoreState({
-    isLoadingAudio: false,
-    isSpeaking: true,
-    isPaused: false,
-    isPreviewing: opts.isPreview ? opts.gender : null,
-    currentMessageId: opts.isPreview ? null : opts.messageId,
-    activeLanguage: detection.language,
-    activeTier: 'tertiary_browser_local',
-    activeProviderUsed: BROWSER_VOICE_LABEL,
-    activeModelUsed: modelLabel,
-    lastCloudReason: opts.cloudReason || storeState.lastCloudReason,
-    isQuotaExhausted: opts.isQuota ?? storeState.isQuotaExhausted,
-    isDailyQuotaExhausted: opts.isDailyQuota ?? storeState.isDailyQuotaExhausted,
-    quotaResetEstimate: opts.resetEstimate ?? storeState.quotaResetEstimate,
-    quotaRetryUntilIso: opts.retryUntilIso ?? storeState.quotaRetryUntilIso,
-    needsFallbackPrompt: false,
-    fallbackNotice: opts.fallbackNotice ?? null,
-    canRetryAudio: false,
-    ttsError: null,
-    playbackProgress: 0.02,
-  });
-
-  opts.onProviderUsed?.(BROWSER_VOICE_LABEL, modelLabel, 'tertiary_browser_local');
-  opts.onStart?.();
-
-  // Short Android-safe cancel settle delay before queueing first utterance
-  browserFallbackTimer = setTimeout(() => {
-    browserFallbackTimer = null;
-    if (activeSessionId === opts.sessionId && browserFallbackActive) {
-      speakTier3Chunk(opts.sessionId);
-    }
-  }, 65);
-
-  return true;
 }
 
 function finalizeActivePlaybackIfDone(sessionId: string) {
   if (activeSessionId !== sessionId) return;
   if (!streamCompletedForActiveSession) return;
-  if (browserFallbackActive || activeSources.length > 0 || activeHtmlAudio) return;
+  if (activeSources.length > 0 || activeHtmlAudio) return;
 
   clearProgressTicker();
   const cb = activeOnEndCallback;
@@ -891,7 +636,6 @@ export function stopNeuralVoice(): void {
   nextPlayTime = 0;
   playbackStartCtxTime = 0;
   clearProgressTicker();
-  cancelTier3BrowserSpeech();
 
   if (activeAbortController) {
     activeAbortController.abort();
@@ -937,12 +681,6 @@ export async function pauseNeuralVoice(): Promise<void> {
   if (!storeState.isSpeaking || storeState.isPaused) return;
   try {
     setStoreState({ isPaused: true });
-    if (browserFallbackActive && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {}
-      return;
-    }
     if (activeHtmlAudio && !activeHtmlAudio.paused) {
       activeHtmlAudio.pause();
     }
@@ -956,10 +694,6 @@ export async function resumeNeuralVoice(): Promise<void> {
   if (!storeState.isPaused) return;
   try {
     setStoreState({ isPaused: false });
-    if (browserFallbackActive && activeSessionId) {
-      speakTier3Chunk(activeSessionId);
-      return;
-    }
     if (audioCtx && audioCtx.state === 'suspended') {
       await audioCtx.resume();
     }
@@ -1164,20 +898,17 @@ async function waitForAudioDrain(sessionId: string): Promise<void> {
 }
 
 export function setNeuralVoiceOutputMode(mode: VoiceOutputMode): void {
-  const prev = storeState.voiceOutputMode;
+  const safeMode: VoiceOutputMode = mode === 'text_only' ? 'text_only' : 'premium';
   try {
     if (typeof window !== 'undefined') {
-      localStorage.setItem(STORAGE_KEY_VOICE_OUTPUT_MODE, mode);
+      localStorage.setItem(STORAGE_KEY_VOICE_OUTPUT_MODE, safeMode);
     }
   } catch {}
 
-  if (mode === 'text_only') {
+  if (safeMode === 'text_only') {
     stopNeuralVoice();
-    pendingFallbackRequest = null;
     setStoreState({
       voiceOutputMode: 'text_only',
-      allowLocalFallback: false,
-      needsFallbackPrompt: false,
       fallbackNotice: null,
       canRetryAudio: false,
       ttsError: null,
@@ -1188,56 +919,15 @@ export function setNeuralVoiceOutputMode(mode: VoiceOutputMode): void {
     return;
   }
 
-  if (mode === 'premium') {
-    if (prev === 'browser' && (browserFallbackActive || storeState.activeTier === 'tertiary_browser_local')) {
-      stopNeuralVoice();
-    }
-    setStoreState({
-      voiceOutputMode: 'premium',
-      allowLocalFallback: false,
-      needsFallbackPrompt: false,
-      fallbackNotice: null,
-      activeProviderUsed:
-        storeState.activeTier === 'tertiary_browser_local' ? '' : storeState.activeProviderUsed,
-      activeModelUsed:
-        storeState.activeTier === 'tertiary_browser_local' ? '' : storeState.activeModelUsed,
-      activeTier:
-        storeState.activeTier === 'tertiary_browser_local' ? '' : storeState.activeTier,
-    });
-    return;
-  }
-
-  // mode === 'browser' (Free Built-In Browser Voice)
-  if (prev === 'premium' && storeState.isLoadingAudio) {
-    stopNeuralVoice();
-  }
   setStoreState({
-    voiceOutputMode: 'browser',
-    allowLocalFallback: true,
-    needsFallbackPrompt: false,
+    voiceOutputMode: 'premium',
     fallbackNotice: null,
-    canRetryAudio: false,
     ttsError: null,
   });
 }
 
-export async function confirmBrowserFallbackPlayback(): Promise<void> {
-  const pending = pendingFallbackRequest;
-  pendingFallbackRequest = null;
-  setNeuralVoiceOutputMode('browser');
-  if (!pending) return;
-
-  if (pending.kind === 'preview') {
-    await previewNeuralVoice(pending.gender, pending.options);
-  } else {
-    await speakNeuralVoice(pending.messageId, pending.rawText, pending.options);
-  }
-}
-
 export function dismissFallbackPrompt(): void {
-  pendingFallbackRequest = null;
   setStoreState({
-    needsFallbackPrompt: false,
     fallbackNotice: null,
     ttsError: null,
   });
@@ -1276,7 +966,6 @@ export function syncVoiceHealthState(healthData: any, options: { probed?: boolea
       lastCloudReason: lastCloudFailureReason,
     });
   } else if (options.probed && t1.status === 'healthy' && t1.healthy) {
-    // Only clear client cooldown after a real live probe confirmed recovery
     ttsUnavailableUntil = 0;
     lastIsDailyQuota = false;
     lastQuotaResetEstimate = null;
@@ -1287,7 +976,6 @@ export function syncVoiceHealthState(healthData: any, options: { probed?: boolea
       isDailyQuotaExhausted: false,
       quotaResetEstimate: null,
       quotaRetryUntilIso: null,
-      needsFallbackPrompt: false,
       fallbackNotice: null,
       lastCloudReason: null,
       ttsError: null,
@@ -1347,7 +1035,7 @@ export async function previewNeuralVoice(
   if (storeState.voiceOutputMode === 'text_only') {
     stopNeuralVoice();
     setStoreState({
-      ttsError: 'Voice output is currently set to Text Only. Switch to Premium AI Voice or Browser Voice to hear previews.',
+      ttsError: 'Voice output is currently set to Text Only. Switch to Neural Voice to hear previews.',
     });
     return;
   }
@@ -1363,36 +1051,12 @@ export async function previewNeuralVoice(
   segmentProgressOffset = 0;
   segmentProgressSpan = 1;
 
-  const previewRequestRef: PendingFallbackRequest = {
+  const previewRequestRef: PendingSpeechRequest = {
     kind: 'preview',
     gender: binaryGender,
     options,
   };
   lastSpeechRequest = previewRequestRef;
-
-  const fallbackPreviewText =
-    binaryGender === 'male'
-      ? 'Namaste! Main Aarav hoon, aapka KYRON AI assistant. Bataiye aaj main aapki kya help kar sakta hoon?'
-      : 'Namaste! Main Kavya hoon, aapki KYRON AI voice companion. Bataiye aaj hum kya shuru karein?';
-
-  // User explicitly selected Browser Voice (Free) mode
-  if (storeState.voiceOutputMode === 'browser') {
-    const startedLocal = startTier3BrowserFallbackPlayback({
-      sessionId,
-      messageId: `preview-${binaryGender}`,
-      rawText: fallbackPreviewText,
-      gender: binaryGender,
-      langHint: 'en-IN',
-      speed: options.speed ?? storeState.rate ?? 1.0,
-      volume: options.volume ?? 1.0,
-      isPreview: true,
-      requestRef: previewRequestRef,
-    });
-    if (!startedLocal) {
-      transitionToTier3TextFallback(sessionId, previewRequestRef, VOICE_UNAVAILABLE_MESSAGE);
-    }
-    return;
-  }
 
   const cachedPreview = clientAudioCache.get(previewCacheKey);
   if (cachedPreview && cachedPreview.kind === 'audioUrl') {
@@ -1405,7 +1069,6 @@ export async function previewNeuralVoice(
       ttsError: null,
       fallbackNotice: null,
       canRetryAudio: false,
-      needsFallbackPrompt: false,
       activeLanguage: 'hinglish',
       activeProviderUsed: cachedPreview.providerUsed,
       activeModelUsed: cachedPreview.modelUsed,
@@ -1422,11 +1085,11 @@ export async function previewNeuralVoice(
       );
       return;
     } catch {
-      // Cached playback failed -> fall through cleanly to Tier 2 Browser Voice
+      // Cached playback failed -> attempt live synthesis or clean text fallback
     }
   }
 
-  // If cloud quota cooldown is active, immediately use Free Browser Voice (Tier 2) without hitting quota-exhausted API
+  // Respect active quota cooldown without spamming the API
   if (Date.now() < ttsUnavailableUntil) {
     const formatted = formatQuotaExhaustedNotice({
       isQuota: true,
@@ -1436,33 +1099,13 @@ export async function previewNeuralVoice(
       retryAfterMs: Math.max(0, ttsUnavailableUntil - Date.now()),
       rawReason: lastCloudFailureReason,
     });
-    const startedAutoFallback = startTier3BrowserFallbackPlayback({
-      sessionId,
-      messageId: `preview-${binaryGender}`,
-      rawText: fallbackPreviewText,
-      gender: binaryGender,
-      langHint: 'en-IN',
-      speed: options.speed ?? storeState.rate ?? 1.0,
-      volume: options.volume ?? 1.0,
-      isPreview: true,
-      allowAutoFallback: true,
-      cloudReason: formatted.diagnosticDetail,
-      fallbackNotice: 'Cloud TTS quota active — switched automatically to Free Browser Voice.',
+    transitionToTextOnlyFallback(sessionId, previewRequestRef, formatted.userMessage, {
       isQuota: true,
       isDailyQuota: lastIsDailyQuota,
       resetEstimate: lastQuotaResetEstimate,
       retryUntilIso: lastQuotaRetryUntilIso,
-      requestRef: previewRequestRef,
+      diagnosticDetail: formatted.diagnosticDetail,
     });
-    if (!startedAutoFallback) {
-      transitionToTier3TextFallback(sessionId, previewRequestRef, VOICE_UNAVAILABLE_MESSAGE, {
-        isQuota: true,
-        isDailyQuota: lastIsDailyQuota,
-        resetEstimate: lastQuotaResetEstimate,
-        retryUntilIso: lastQuotaRetryUntilIso,
-        diagnosticDetail: formatted.diagnosticDetail,
-      });
-    }
     return;
   }
 
@@ -1477,7 +1120,6 @@ export async function previewNeuralVoice(
     ttsError: null,
     fallbackNotice: null,
     canRetryAudio: false,
-    needsFallbackPrompt: false,
     activeLanguage: 'hinglish',
     playbackProgress: 0,
   });
@@ -1516,7 +1158,6 @@ export async function previewNeuralVoice(
     lastQuotaResetEstimate = null;
     lastQuotaRetryUntilIso = null;
     lastCloudFailureReason = null;
-    pendingFallbackRequest = null;
 
     const providerUsed = data.providerUsed || 'gemini';
     const modelUsed = data.modelUsed || '';
@@ -1536,7 +1177,6 @@ export async function previewNeuralVoice(
       isDailyQuotaExhausted: false,
       quotaResetEstimate: null,
       quotaRetryUntilIso: null,
-      needsFallbackPrompt: false,
       fallbackNotice: null,
       canRetryAudio: false,
       lastCloudReason: null,
@@ -1554,36 +1194,13 @@ export async function previewNeuralVoice(
     if (err?.name === 'AbortError' && controller.signal.aborted) return;
     if (activeSessionId === sessionId) {
       const meta = err?.__ttsMeta || recordQuotaExhaustionFromPayload({ error: err?.message });
-      const notice = meta.isQuota
-        ? 'Cloud voice quota limit reached — playing via Free Browser Voice.'
-        : 'Cloud voice temporarily unreachable — playing via Free Browser Voice.';
-      const startedAutoFallback = startTier3BrowserFallbackPlayback({
-        sessionId,
-        messageId: `preview-${binaryGender}`,
-        rawText: fallbackPreviewText,
-        gender: binaryGender,
-        langHint: 'en-IN',
-        speed: options.speed ?? storeState.rate ?? 1.0,
-        volume: options.volume ?? 1.0,
-        isPreview: true,
-        allowAutoFallback: true,
-        cloudReason: meta.diagnosticDetail,
-        fallbackNotice: notice,
+      transitionToTextOnlyFallback(sessionId, previewRequestRef, meta.userMessage || VOICE_UNAVAILABLE_MESSAGE, {
         isQuota: meta.isQuota,
         isDailyQuota: meta.isDailyQuota,
         resetEstimate: meta.resetEstimate,
         retryUntilIso: meta.retryUntilIso,
-        requestRef: previewRequestRef,
+        diagnosticDetail: meta.diagnosticDetail,
       });
-      if (!startedAutoFallback) {
-        transitionToTier3TextFallback(sessionId, previewRequestRef, VOICE_UNAVAILABLE_MESSAGE, {
-          isQuota: meta.isQuota,
-          isDailyQuota: meta.isDailyQuota,
-          resetEstimate: meta.resetEstimate,
-          retryUntilIso: meta.retryUntilIso,
-          diagnosticDetail: meta.diagnosticDetail,
-        });
-      }
     }
   }
 }
@@ -1603,7 +1220,6 @@ export async function speakNeuralVoice(
     return;
   }
 
-  // Strict: Text Only disables voice output cleanly
   if (storeState.voiceOutputMode === 'text_only') {
     options.onEnd?.();
     return;
@@ -1614,7 +1230,6 @@ export async function speakNeuralVoice(
     return;
   }
 
-  // Normalize FULL response without cutting off long answers at 1800 chars
   const normalized = normalizeTextForSpeech(rawText, {
     language: options.lang || 'en-IN',
     autoPunctuation: options.autoPunctuation ?? true,
@@ -1652,28 +1267,8 @@ export async function speakNeuralVoice(
   activeOnErrorCallback = options.onError;
   segmentProgressOffset = 0;
   segmentProgressSpan = 1;
-  const speechRequestRef: PendingFallbackRequest = { kind: 'speech', messageId, rawText, options };
+  const speechRequestRef: PendingSpeechRequest = { kind: 'speech', messageId, rawText, options };
   lastSpeechRequest = speechRequestRef;
-
-  // User explicitly selected Browser Voice (Free)
-  if (storeState.voiceOutputMode === 'browser') {
-    const startedLocal = startTier3BrowserFallbackPlayback({
-      sessionId,
-      messageId,
-      rawText,
-      gender: effectiveGender,
-      langHint: effectiveLang,
-      speed: options.speed ?? storeState.rate ?? 1.0,
-      volume: options.volume ?? 1.0,
-      requestRef: speechRequestRef,
-      onStart: options.onStart,
-      onProviderUsed: options.onProviderUsed,
-    });
-    if (!startedLocal) {
-      transitionToTier3TextFallback(sessionId, speechRequestRef, VOICE_UNAVAILABLE_MESSAGE);
-    }
-    return;
-  }
 
   // Replay directly from client audio cache if single-segment cached (zero API calls)
   const cachedEntry = clientAudioCache.get(clientCacheKey);
@@ -1689,7 +1284,6 @@ export async function speakNeuralVoice(
       activeProviderUsed: cachedEntry.providerUsed,
       activeModelUsed: cachedEntry.modelUsed,
       activeTier: tier,
-      needsFallbackPrompt: false,
       fallbackNotice: null,
       canRetryAudio: false,
       ttsError: null,
@@ -1709,7 +1303,7 @@ export async function speakNeuralVoice(
         );
         return;
       } catch {
-        // Cached playback failed -> proceed to automatic Tier 2 fallback or fresh fetch
+        // Cached playback failed -> proceed to fresh fetch
       }
     } else {
       let scheduledAny = false;
@@ -1736,7 +1330,7 @@ export async function speakNeuralVoice(
     }
   }
 
-  // If cloud quota cooldown is active, NEVER spam TTS API — automatically speak via Free Browser Voice (Tier 2)
+  // Respect active quota cooldown without spamming TTS API
   if (Date.now() < ttsUnavailableUntil) {
     const formatted = formatQuotaExhaustedNotice({
       isQuota: true,
@@ -1746,34 +1340,14 @@ export async function speakNeuralVoice(
       retryAfterMs: Math.max(0, ttsUnavailableUntil - Date.now()),
       rawReason: lastCloudFailureReason,
     });
-    const startedAutoFallback = startTier3BrowserFallbackPlayback({
-      sessionId,
-      messageId,
-      rawText,
-      gender: effectiveGender,
-      langHint: effectiveLang,
-      speed: options.speed ?? storeState.rate ?? 1.0,
-      volume: options.volume ?? 1.0,
-      allowAutoFallback: true,
-      cloudReason: formatted.diagnosticDetail,
-      fallbackNotice: 'Cloud TTS quota active — switched automatically to Free Browser Voice.',
+    transitionToTextOnlyFallback(sessionId, speechRequestRef, formatted.userMessage, {
       isQuota: true,
       isDailyQuota: lastIsDailyQuota,
       resetEstimate: lastQuotaResetEstimate,
       retryUntilIso: lastQuotaRetryUntilIso,
-      requestRef: speechRequestRef,
-      onStart: options.onStart,
+      diagnosticDetail: formatted.diagnosticDetail,
       onProviderUsed: options.onProviderUsed,
     });
-    if (!startedAutoFallback) {
-      transitionToTier3TextFallback(sessionId, speechRequestRef, VOICE_UNAVAILABLE_MESSAGE, {
-        isQuota: true,
-        isDailyQuota: lastIsDailyQuota,
-        resetEstimate: lastQuotaResetEstimate,
-        retryUntilIso: lastQuotaRetryUntilIso,
-        diagnosticDetail: formatted.diagnosticDetail,
-      });
-    }
     return;
   }
 
@@ -1788,7 +1362,6 @@ export async function speakNeuralVoice(
     isPreviewing: null,
     currentMessageId: messageId,
     activeLanguage: detection.detectedLanguage,
-    needsFallbackPrompt: false,
     fallbackNotice: null,
     canRetryAudio: false,
     ttsError: null,
@@ -1809,7 +1382,6 @@ export async function speakNeuralVoice(
         lastQuotaResetEstimate = null;
         lastQuotaRetryUntilIso = null;
         lastCloudFailureReason = null;
-        pendingFallbackRequest = null;
         options.onStart?.();
       }
     };
@@ -1854,7 +1426,6 @@ export async function speakNeuralVoice(
             15000
           );
           if (resp.ok) break;
-          // Retry once ONLY on transient 503 / 502 / 504 (never retry 429, 401, 403, or 400)
           if ((resp.status === 503 || resp.status === 502 || resp.status === 504) && attempt === 0) {
             attempt++;
             await new Promise((r) => setTimeout(r, 450));
@@ -1911,7 +1482,6 @@ export async function speakNeuralVoice(
             isDailyQuotaExhausted: false,
             quotaResetEstimate: null,
             quotaRetryUntilIso: null,
-            needsFallbackPrompt: false,
             lastCloudReason: null,
             ttsError: null,
           });
@@ -1955,7 +1525,6 @@ export async function speakNeuralVoice(
             isDailyQuotaExhausted: false,
             quotaResetEstimate: null,
             quotaRetryUntilIso: null,
-            needsFallbackPrompt: false,
             lastCloudReason: null,
             ttsError: null,
           });
@@ -2044,7 +1613,6 @@ export async function speakNeuralVoice(
         });
       }
 
-      // If more segments follow, wait for this segment's WebAudio/HTML5 buffer to drain before fetching next
       if (segIdx < segments.length - 1) {
         await waitForAudioDrain(sessionId);
       }
@@ -2059,39 +1627,14 @@ export async function speakNeuralVoice(
     if (err?.name === 'AbortError') return;
     if (activeSessionId === sessionId) {
       const meta = err?.__ttsMeta || recordQuotaExhaustionFromPayload({ error: err?.message });
-      const notice = meta.isQuota
-        ? 'Cloud TTS quota reached — playing via Free Browser Voice.'
-        : 'Cloud TTS unavailable — playing via Free Browser Voice.';
-
-      const startedAutoFallback = startTier3BrowserFallbackPlayback({
-        sessionId,
-        messageId,
-        rawText,
-        gender: effectiveGender,
-        langHint: effectiveLang,
-        speed: options.speed ?? storeState.rate ?? 1.0,
-        volume: options.volume ?? 1.0,
-        allowAutoFallback: true,
-        cloudReason: meta.diagnosticDetail,
-        fallbackNotice: notice,
+      transitionToTextOnlyFallback(sessionId, speechRequestRef, meta.userMessage || VOICE_UNAVAILABLE_MESSAGE, {
         isQuota: meta.isQuota,
         isDailyQuota: meta.isDailyQuota,
         resetEstimate: meta.resetEstimate,
         retryUntilIso: meta.retryUntilIso,
-        requestRef: speechRequestRef,
-        onStart: options.onStart,
+        diagnosticDetail: meta.diagnosticDetail,
         onProviderUsed: options.onProviderUsed,
       });
-
-      if (!startedAutoFallback) {
-        transitionToTier3TextFallback(sessionId, speechRequestRef, VOICE_UNAVAILABLE_MESSAGE, {
-          isQuota: meta.isQuota,
-          isDailyQuota: meta.isDailyQuota,
-          resetEstimate: meta.resetEstimate,
-          retryUntilIso: meta.retryUntilIso,
-          diagnosticDetail: meta.diagnosticDetail,
-        });
-      }
     }
   }
 }
@@ -2201,7 +1744,6 @@ export async function loadSavedNeuralVoicePreference(opts?: {
       }
     }
 
-    // Never overwrite a user's saved local Aarav/Kavya choice with guest defaults
     const localUpdatedAt = Number(localPrefs?.updatedAt) || 0;
     const serverUpdatedAt = Number(pref?.updatedAt) || 0;
     const shouldApplyServerPref =
@@ -2264,7 +1806,6 @@ export function __resetNeuralVoiceForTests(): void {
   lastIsDailyQuota = false;
   lastQuotaResetEstimate = null;
   lastQuotaRetryUntilIso = null;
-  pendingFallbackRequest = null;
   lastSpeechRequest = null;
 
   const g = readStoredGender();
@@ -2275,7 +1816,6 @@ export function __resetNeuralVoiceForTests(): void {
     voiceId: prefs?.preferredVoiceId || KYRON_VOICE_PROFILES[g].voiceId,
     provider: (prefs?.preferredProvider as VoiceProviderId) || KYRON_VOICE_PROFILES[g].provider,
     voiceOutputMode: mode,
-    allowLocalFallback: mode === 'browser',
     isLoadingAudio: false,
     isSpeaking: false,
     isPaused: false,
@@ -2294,7 +1834,6 @@ export function __resetNeuralVoiceForTests(): void {
     isDailyQuotaExhausted: false,
     quotaResetEstimate: null,
     quotaRetryUntilIso: null,
-    needsFallbackPrompt: false,
     playbackProgress: 0,
     rate: typeof prefs?.speed === 'number' ? prefs.speed : 1.0,
     tone: readStoredTone(),
@@ -2418,14 +1957,6 @@ export function useNeuralVoice() {
     setNeuralVoiceOutputMode(mode);
   }, []);
 
-  const confirmBrowserFallback = useCallback(() => {
-    void confirmBrowserFallbackPlayback();
-  }, []);
-
-  const setAllowLocalFallback = useCallback((enabled: boolean) => {
-    setNeuralVoiceOutputMode(enabled ? 'browser' : 'premium');
-  }, []);
-
   const syncHealthSnapshot = useCallback((healthData: any, options?: { probed?: boolean }) => {
     syncVoiceHealthState(healthData, options);
   }, []);
@@ -2462,8 +1993,6 @@ export function useNeuralVoice() {
     isDailyQuotaExhausted: state.isDailyQuotaExhausted,
     quotaResetEstimate: state.quotaResetEstimate,
     quotaRetryUntilIso: state.quotaRetryUntilIso,
-    needsFallbackPrompt: state.needsFallbackPrompt,
-    allowLocalFallback: state.allowLocalFallback,
     playbackProgress: state.playbackProgress,
     rate: state.rate,
     tone: state.tone,
@@ -2481,10 +2010,8 @@ export function useNeuralVoice() {
     setMuted,
     setRate,
     setVoiceOutputMode,
-    confirmBrowserFallback,
     dismissFallbackPrompt,
     retryAudio,
-    setAllowLocalFallback,
     syncHealthSnapshot,
     clearError,
     resetLastSpoken,

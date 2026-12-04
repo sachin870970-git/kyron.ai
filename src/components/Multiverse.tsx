@@ -33,6 +33,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { MultiverseCouncilResponse, MultiverseAgentResult } from '../types';
+import { FeatureLockGate } from './FeatureLockGate';
 
 interface UniverseScenario {
   id: string;
@@ -75,6 +76,12 @@ interface SimulatedUniverse {
 interface MultiverseProps {
   onSendToVideoStudio?: (imageUrl: string, prompt: string) => void;
   onSendToImageStudio?: () => void;
+  isAdmin?: boolean;
+  isUnlocked?: boolean;
+  isUnlocking?: boolean;
+  onUnlockFeature?: () => Promise<void> | void;
+  onUpgradePrompt?: () => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 const UNIVERSES: SimulatedUniverse[] = [
@@ -290,6 +297,12 @@ const QUANTUM_PROMPT_SEEDS = [
 export const Multiverse: React.FC<MultiverseProps> = ({
   onSendToVideoStudio,
   onSendToImageStudio,
+  isAdmin = false,
+  isUnlocked = true,
+  isUnlocking = false,
+  onUnlockFeature,
+  onUpgradePrompt,
+  getAuthHeaders,
 }) => {
   const [universeList, setUniverseList] = useState<SimulatedUniverse[]>(UNIVERSES);
   const [scenarioList, setScenarioList] = useState<UniverseScenario[]>(PARALLEL_SCENARIOS);
@@ -341,9 +354,10 @@ export const Multiverse: React.FC<MultiverseProps> = ({
     setCouncilError(null);
 
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/multiverse/parallel-query', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           prompt: p,
           models: selectedCouncilModels,
@@ -375,9 +389,10 @@ export const Multiverse: React.FC<MultiverseProps> = ({
     setSimulateError(null);
 
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/multiverse-simulate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           scenarioQuestion: q,
           baseUniverseId: activeUniverse.id,
@@ -428,9 +443,10 @@ export const Multiverse: React.FC<MultiverseProps> = ({
     const promptText = scenario.visualPrompt || `A photorealistic depiction of ${scenario.title}: ${scenario.question}, Hasselblad 8k, volumetric lighting, epic scale`;
 
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/generate-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           prompt: promptText,
           aspectRatio: '16:9',
@@ -673,6 +689,18 @@ export const Multiverse: React.FC<MultiverseProps> = ({
 
     return () => cancelAnimationFrame(animId);
   }, [activeUniverse, isRotating, timeDilationSpeed, zoomLevel, viewPerspective, enableDopplerShift, mouseGravity]);
+
+  if (!isUnlocked) {
+    return (
+      <FeatureLockGate
+        featureId="multiverse"
+        isAdmin={isAdmin}
+        isUnlocking={isUnlocking}
+        onUnlockFeature={onUnlockFeature}
+        onUpgradePrompt={onUpgradePrompt}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-slate-950 text-slate-100 flex flex-col font-sans">

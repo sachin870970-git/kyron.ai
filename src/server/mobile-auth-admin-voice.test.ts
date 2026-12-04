@@ -5,9 +5,13 @@ import path from 'node:path';
 import type { Server } from 'node:http';
 import { app } from './app.ts';
 import {
+  AUTHORIZED_OWNER_EMAIL,
   checkIsOwnerAdmin,
   getAuthorizedAdminUids,
+  isUnverifiedOwnerSession,
+  normalizeAuthEmail,
 } from '../lib/firebase-admin.ts';
+import { adminGrantOrRevokeSubscription, getPersistenceDiagnosticsAsync } from './db-repository.ts';
 import {
   OTP_EMAIL_MAX_SENDS,
   OTP_RESEND_COOLDOWN_MS,
@@ -58,52 +62,82 @@ function withEnvBackup(
     });
 }
 
-test('Owner-Only Admin RBAC: ADMIN_UIDS ignores otp_ UIDs and checkIsOwnerAdmin requires verified Firebase owner UID', async () => {
+test('Two-Account Owner-Only Admin RBAC: allows ONLY verified Firebase owner email (normalized) and blocks all other accounts', async () => {
+  assert.equal(AUTHORIZED_OWNER_EMAIL, 'kumarsachin870970@gmail.com');
+  assert.equal(normalizeAuthEmail('  KumarSachin870970@Gmail.COM  '), 'kumarsachin870970@gmail.com');
+
   await withEnvBackup(
     {
-      ADMIN_UIDS: 'owner_firebase_uid_123, otp_spoofed_uid_456 , secondary_owner_789',
+      ADMIN_UIDS: 'otp_spoofed_uid_456 , secondary_owner_789',
     },
     async () => {
       const uids = getAuthorizedAdminUids();
-      assert.equal(uids.has('owner_firebase_uid_123'), true);
       assert.equal(uids.has('secondary_owner_789'), true);
       assert.equal(uids.has('otp_spoofed_uid_456'), false);
 
-      // Matching verified Firebase owner -> true
+      // Account 1: Verified Firebase owner (with mixed case & whitespace) -> ALLOWED
       assert.equal(
         await checkIsOwnerAdmin({
-          uid: 'owner_firebase_uid_123',
+          uid: 'firebase_owner_uid',
+          email: '  KumarSachin870970@Gmail.COM  ',
           emailVerified: true,
           authMethod: 'firebase',
         }),
         true
       );
-
-      // Unverified Firebase email -> false
       assert.equal(
-        await checkIsOwnerAdmin({
-          uid: 'owner_firebase_uid_123',
-          emailVerified: false,
+        isUnverifiedOwnerSession({
+          email: 'kumarsachin870970@gmail.com',
+          emailVerified: true,
           authMethod: 'firebase',
         }),
         false
       );
 
-      // Email OTP session -> always false even if UID matches
+      // Unverified Firebase owner email -> DENIED + flags ownerVerificationRequired ONLY for owner
       assert.equal(
         await checkIsOwnerAdmin({
-          uid: 'owner_firebase_uid_123',
+          uid: 'firebase_owner_uid',
+          email: 'kumarsachin870970@gmail.com',
+          emailVerified: false,
+          authMethod: 'firebase',
+        }),
+        false
+      );
+      assert.equal(
+        isUnverifiedOwnerSession({
+          email: '  KUMARSACHIN870970@gmail.com ',
+          emailVerified: false,
+          authMethod: 'firebase',
+        }),
+        true
+      );
+
+      // Email OTP session (even with owner email) -> DENIED
+      assert.equal(
+        await checkIsOwnerAdmin({
+          uid: 'otp_spoof_uid',
+          email: 'kumarsachin870970@gmail.com',
           emailVerified: true,
           authMethod: 'email_otp',
         }),
         false
       );
 
-      // Non-owner Firebase user -> false
+      // Account 2: Other verified Gmail account -> DENIED
       assert.equal(
         await checkIsOwnerAdmin({
-          uid: 'random_signed_in_user',
+          uid: 'other_google_uid_999',
+          email: 'other.user@gmail.com',
           emailVerified: true,
+          authMethod: 'firebase',
+        }),
+        false
+      );
+      assert.equal(
+        isUnverifiedOwnerSession({
+          email: 'other.user@gmail.com',
+          emailVerified: false,
           authMethod: 'firebase',
         }),
         false
@@ -387,35 +421,189 @@ test('Voice & Transcribe API: handles audio/webm;codecs=opus mime normalization 
   }
 });
 
-test('Security & UI Invariants: zero hardcoded personal emails and strict Owner-Only Admin UI gating', () => {
+test('Image API & Error Middleware: always returns valid JSON (never HTML) and rejects HTML/failed upstreams honestly', async () => {
+  const { baseUrl, close } = await startTestServer();
+  const prevFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+
+  try {
+    // 1) Malformed JSON body -> JSON 400 (never Express HTML error page)
+    const badJsonRes = await fetch(`${baseUrl}/api/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"prompt": invalid',
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.match(badJsonRes.headers.get('content-type') || '', /application\/json/i);
+    const badJsonBody = (await badJsonRes.json()) as any;
+    assert.equal(badJsonBody.code, 'INVALID_JSON');
+
+    // 2) Missing prompt -> JSON 400
+    const missingPromptRes = await fetch(`${baseUrl}/api/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ style: 'photorealistic' }),
+    });
+    assert.equal(missingPromptRes.status, 400);
+    assert.match(missingPromptRes.headers.get('content-type') || '', /application\/json/i);
+    const missingPromptBody = (await missingPromptRes.json()) as any;
+    assert.equal(missingPromptBody.code, 'PROMPT_REQUIRED');
+
+    // 3) Locked/unauthenticated caller returns structured JSON 403 (never HTML)
+    const lockedImgRes = await prevFetch(`${baseUrl}/api/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'a mountain sunrise', aspectRatio: '1:1' }),
+    });
+    assert.equal(lockedImgRes.status, 403);
+    assert.match(lockedImgRes.headers.get('content-type') || '', /application\/json/i);
+    const lockedImgBody = (await lockedImgRes.json()) as any;
+    assert.equal(lockedImgBody.code, 'FEATURE_LOCKED');
+
+    // Grant Pro tier via server repository for an authenticated OTP user to verify upstream HTML rejection
+    resetOtpStoresForTests();
+    let imgOtpCode = '';
+    await withEnvBackup(
+      {
+        RESEND_API_KEY: 're_test_key_img',
+        EMAIL_FROM: 'auth@kyron.ai',
+        AUTH_SESSION_SECRET: 'http-unit-test-secret-key-min-32-chars',
+      },
+      async () => {
+        await requestEmailOtp({
+          email: 'imagetest@example.com',
+          customSender: async (msg) => {
+            const m = msg.text.match(/\b(\d{6})\b/);
+            if (m) imgOtpCode = m[1];
+          },
+        });
+        const vRes = await prevFetch(`${baseUrl}/api/auth/otp/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'imagetest@example.com', code: imgOtpCode }),
+        });
+        const vJson = (await vRes.json()) as any;
+        await adminGrantOrRevokeSubscription({
+          targetUserId: vJson.user.uid,
+          targetEmail: 'imagetest@example.com',
+          plan: 'pro',
+          interval: 'monthly',
+          action: 'grant',
+        });
+
+        // 4) Pollinations returning HTML 200 -> rejected cleanly with JSON 502 (never data:text/html)
+        delete process.env.GEMINI_API_KEY;
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.startsWith(baseUrl)) {
+            return prevFetch(input, init);
+          }
+          return new Response('<!doctype html><html><body>Cloudflare error</body></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          });
+        }) as typeof fetch;
+
+        const upstreamHtmlRes = await prevFetch(`${baseUrl}/api/generate-image`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${vJson.sessionToken}`,
+          },
+          body: JSON.stringify({ prompt: 'a mountain sunrise', aspectRatio: '1:1' }),
+        });
+        assert.equal(upstreamHtmlRes.status, 502);
+        assert.match(upstreamHtmlRes.headers.get('content-type') || '', /application\/json/i);
+        const upstreamHtmlBody = (await upstreamHtmlRes.json()) as any;
+        assert.equal(upstreamHtmlBody.code, 'IMAGE_UPSTREAM_UNAVAILABLE');
+
+        // 5) /api/edit-image invalid data URL -> JSON 400; valid image with failed upstream -> JSON 502 (never fake 200)
+        const badEditRes = await prevFetch(`${baseUrl}/api/edit-image`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${vJson.sessionToken}`,
+          },
+          body: JSON.stringify({ image: 'not-a-data-url', instruction: 'make sky sunset' }),
+        });
+        assert.equal(badEditRes.status, 400);
+        assert.match(badEditRes.headers.get('content-type') || '', /application\/json/i);
+
+        const failedEditRes = await prevFetch(`${baseUrl}/api/edit-image`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${vJson.sessionToken}`,
+          },
+          body: JSON.stringify({
+            image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            instruction: 'add neon glow',
+          }),
+        });
+        assert.equal(failedEditRes.status, 502);
+        assert.match(failedEditRes.headers.get('content-type') || '', /application\/json/i);
+        const failedEditBody = (await failedEditRes.json()) as any;
+        assert.equal(failedEditBody.code, 'IMAGE_EDIT_UNAVAILABLE');
+      }
+    );
+
+    // 6) Unmatched /api/* returns JSON 404
+    const notFoundRes = await prevFetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(notFoundRes.status, 404);
+    assert.match(notFoundRes.headers.get('content-type') || '', /application\/json/i);
+    const notFoundBody = (await notFoundRes.json()) as any;
+    assert.equal(notFoundBody.code, 'API_ROUTE_NOT_FOUND');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    await close();
+  }
+});
+
+test('Persistence Diagnostics: reports mode, reason, and warning cleanly without leaking secrets', async () => {
+  const diag = await getPersistenceDiagnosticsAsync();
+  assert.ok(diag.mode === 'firestore' || diag.mode === 'memory_fallback');
+  assert.equal(typeof diag.firestoreConnected, 'boolean');
+  assert.equal(typeof diag.reason, 'string');
+  assert.ok(diag.reason.length > 0);
+  if (!diag.firestoreConnected) {
+    assert.equal(diag.mode, 'memory_fallback');
+    assert.ok(diag.warning && diag.warning.includes('FIREBASE_SERVICE_ACCOUNT_JSON'));
+  }
+});
+
+test('Security & UI Invariants: owner email is NEVER hardcoded in client code and Admin UI is strictly gated', () => {
   const root = process.cwd();
-  const filesToInspect = [
-    'firestore.rules',
-    'src/lib/firebase-admin.ts',
-    'src/server/app.ts',
+  const clientFiles = [
     'src/hooks/useAuth.ts',
+    'src/lib/firebase.ts',
     'src/components/PrivacyCenter.tsx',
     'src/components/AuthGate.tsx',
     'src/components/AuthModal.tsx',
+    'src/components/AdminDashboard.tsx',
+    'src/components/SubscriptionModal.tsx',
     'src/App.tsx',
   ];
 
-  const forbiddenEmail = ['kumarsachin870970', 'gmail.com'].join('@');
-  const forbiddenVar = ['AUTHORIZED', 'ADMIN', 'EMAILS'].join('_');
+  const ownerEmail = ['kumarsachin870970', 'gmail.com'].join('@');
 
-  for (const rel of filesToInspect) {
+  for (const rel of clientFiles) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.equal(
-      content.includes(forbiddenEmail),
+      content.includes(ownerEmail),
       false,
-      `Hardcoded personal email must not exist in ${rel}`
-    );
-    assert.equal(
-      content.includes(forbiddenVar),
-      false,
-      `Hardcoded admin email list must not exist in ${rel}`
+      `Owner email must NEVER be exposed in client file ${rel}`
     );
   }
+
+  // Server-side RBAC and Firestore rules must enforce the verified owner email
+  const adminLib = fs.readFileSync(path.join(root, 'src/lib/firebase-admin.ts'), 'utf8');
+  assert.ok(adminLib.includes(ownerEmail));
+  assert.ok(adminLib.includes("params.authMethod !== 'firebase' || !params.emailVerified"));
+
+  const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8');
+  assert.ok(rules.includes(ownerEmail));
 
   const appTsx = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
   assert.ok(appTsx.includes('isOwnerAdmin'));

@@ -10,6 +10,209 @@ interface MarkdownRendererProps {
   onOpenArtifact?: (artifact: Artifact) => void;
 }
 
+export function escapeHtml(input: string): string {
+  return String(input || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeUrl(rawUrl: string, kind: 'href' | 'src' = 'href'): string | null {
+  const cleaned = String(rawUrl || '')
+    .replace(/[\u0000-\u001F\u007F\s]+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+
+  // Allow relative URLs and in-page anchors (excluding protocol-relative //evil.com)
+  if (cleaned.startsWith('#') || (cleaned.startsWith('/') && !cleaned.startsWith('//'))) {
+    return cleaned;
+  }
+
+  // Decode entity/whitespace tricks when checking scheme
+  const schemeCandidate = cleaned
+    .replace(/[\s\u0000-\u001F]+/g, '')
+    .toLowerCase();
+
+  if (kind === 'src' && /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=]+$/i.test(schemeCandidate)) {
+    return cleaned;
+  }
+
+  if (/^(?:javascript|vbscript|data|file):/i.test(schemeCandidate)) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(cleaned, 'https://kyron.local');
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return cleaned;
+    }
+    if (kind === 'href' && parsed.protocol === 'mailto:') {
+      return cleaned;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const ALLOWED_TAGS = new Set([
+  'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'col', 'colgroup',
+  'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'ins', 'kbd',
+  'li', 'mark', 'ol', 'p', 'pre', 'q', 's', 'samp', 'small', 'span',
+  'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'th', 'thead',
+  'tr', 'u', 'ul',
+]);
+
+const STRIP_WITH_CONTENT_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math',
+  'noscript', 'template', 'textarea', 'title', 'xmp',
+]);
+
+const ALLOWED_ATTRS = new Set([
+  'alt', 'aria-label', 'checked', 'class', 'colspan', 'dir', 'disabled',
+  'height', 'href', 'lang', 'rel', 'rowspan', 'src', 'start', 'target',
+  'title', 'type', 'width',
+]);
+
+export function sanitizeRenderedHtml(rawHtml: string): string {
+  const html = String(rawHtml || '');
+  if (!html.trim()) return '';
+
+  // Strip HTML comments before parsing/cleaning
+  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(withoutComments, 'text/html');
+
+      const sanitizeNode = (node: Node): void => {
+        const children = Array.from(node.childNodes);
+        for (const child of children) {
+          if (child.nodeType === 1) {
+            const el = child as Element;
+            const tag = el.tagName.toLowerCase();
+
+            if (STRIP_WITH_CONTENT_TAGS.has(tag)) {
+              el.remove();
+              continue;
+            }
+
+            if (!ALLOWED_TAGS.has(tag)) {
+              // Unwrap unrecognized container tags (like form/section/unknown) while preserving safe text/children
+              sanitizeNode(el);
+              const frag = doc.createDocumentFragment();
+              while (el.firstChild) {
+                frag.appendChild(el.firstChild);
+              }
+              el.replaceWith(frag);
+              continue;
+            }
+
+            // Filter attributes
+            const attrs = Array.from(el.attributes);
+            for (const attr of attrs) {
+              const name = attr.name.toLowerCase();
+              if (name.startsWith('on') || name === 'style' || name === 'srcdoc' || name === 'formaction' || !ALLOWED_ATTRS.has(name)) {
+                el.removeAttribute(attr.name);
+                continue;
+              }
+              if (name === 'href') {
+                const safeHref = sanitizeUrl(attr.value, 'href');
+                if (!safeHref) {
+                  el.removeAttribute(attr.name);
+                } else {
+                  el.setAttribute('href', safeHref);
+                  if (/^https?:/i.test(safeHref)) {
+                    el.setAttribute('target', '_blank');
+                    el.setAttribute('rel', 'noopener noreferrer nofollow');
+                  }
+                }
+              } else if (name === 'src') {
+                const safeSrc = sanitizeUrl(attr.value, 'src');
+                if (!safeSrc) {
+                  el.removeAttribute(attr.name);
+                } else {
+                  el.setAttribute('src', safeSrc);
+                }
+              } else if (name === 'type' && tag !== 'input') {
+                el.removeAttribute(attr.name);
+              }
+            }
+
+            if (tag === 'input' && el.getAttribute('type')?.toLowerCase() !== 'checkbox') {
+              el.remove();
+              continue;
+            }
+
+            sanitizeNode(el);
+          } else if (child.nodeType === 8) {
+            child.parentNode?.removeChild(child);
+          }
+        }
+      };
+
+      sanitizeNode(doc.body);
+      return doc.body.innerHTML;
+    } catch {
+      // Fall through to deterministic tag sanitizer below
+    }
+  }
+
+  // Deterministic Node/SSR regex fallback
+  let cleaned = withoutComments
+    .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|style|iframe|object|embed|svg|math|form|input|button|select|meta|link|base)\b[^>]*\/?>/gi, '');
+
+  cleaned = cleaned.replace(/<\/?([a-zA-Z0-9:-]+)([^>]*)>/g, (full, rawTag, rawAttrs) => {
+    const tag = String(rawTag).toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)) return '';
+    if (full.startsWith('</')) return `</${tag}>`;
+
+    const safeAttrParts: string[] = [];
+    const attrRegex = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = attrRegex.exec(rawAttrs || '')) !== null) {
+      const attrName = attrMatch[1].toLowerCase();
+      const attrVal = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
+      if (
+        attrName.startsWith('on') ||
+        attrName === 'style' ||
+        attrName === 'srcdoc' ||
+        attrName === 'formaction' ||
+        !ALLOWED_ATTRS.has(attrName)
+      ) {
+        continue;
+      }
+      if (attrName === 'href') {
+        const safeHref = sanitizeUrl(attrVal, 'href');
+        if (!safeHref) continue;
+        safeAttrParts.push(`href="${escapeHtml(safeHref)}"`);
+        if (/^https?:/i.test(safeHref)) {
+          safeAttrParts.push('target="_blank" rel="noopener noreferrer nofollow"');
+        }
+      } else if (attrName === 'src') {
+        const safeSrc = sanitizeUrl(attrVal, 'src');
+        if (!safeSrc) continue;
+        safeAttrParts.push(`src="${escapeHtml(safeSrc)}"`);
+      } else if (attrVal === '') {
+        safeAttrParts.push(attrName);
+      } else {
+        safeAttrParts.push(`${attrName}="${escapeHtml(attrVal)}"`);
+      }
+    }
+
+    const selfClosing = /\/\s*>$/.test(full) || tag === 'br' || tag === 'hr' || tag === 'img';
+    const attrString = safeAttrParts.length > 0 ? ` ${safeAttrParts.join(' ')}` : '';
+    return selfClosing ? `<${tag}${attrString} />` : `<${tag}${attrString}>`;
+  });
+
+  return cleaned;
+}
+
 function renderLatexExpressions(rawText: string): { textWithPlaceholders: string; mathHtmlMap: Record<string, string> } {
   const mathHtmlMap: Record<string, string> = {};
   let counter = 0;
@@ -22,9 +225,10 @@ function renderLatexExpressions(rawText: string): { textWithPlaceholders: string
         displayMode: true,
         throwOnError: false,
         strict: false,
+        trust: false,
       });
     } catch {
-      mathHtmlMap[token] = `<pre>${expr}</pre>`;
+      mathHtmlMap[token] = `<pre>${escapeHtml(expr)}</pre>`;
     }
     return `\n\n${token}\n\n`;
   });
@@ -32,7 +236,6 @@ function renderLatexExpressions(rawText: string): { textWithPlaceholders: string
   // 2. Inline math: $...$ (safely ignores currency like $9 or $50/mo)
   processed = processed.replace(/(?<!\\)\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\s|\/|$))([^$\n]+?)(?<!\s)\$/g, (match, expr) => {
     const trimmed = expr.trim();
-    // Require math-like tokens (operators, backslash commands, letters, braces, subscripts/superscripts)
     if (!/[\\^_{}=+\-*/<>a-zA-Z]/.test(trimmed)) {
       return match;
     }
@@ -42,9 +245,10 @@ function renderLatexExpressions(rawText: string): { textWithPlaceholders: string
         displayMode: false,
         throwOnError: false,
         strict: false,
+        trust: false,
       });
     } catch {
-      mathHtmlMap[token] = match;
+      mathHtmlMap[token] = escapeHtml(match);
     }
     return token;
   });
@@ -60,10 +264,7 @@ function highlightCode(code: string, lang: string): string {
     }
     return hljs.highlightAuto(code).value;
   } catch {
-    return code
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    return escapeHtml(code);
   }
 }
 
@@ -94,20 +295,21 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
       if (p.type === 'text') {
         try {
           const { textWithPlaceholders, mathHtmlMap } = renderLatexExpressions(p.text);
-          let parsedHtml = marked.parse(textWithPlaceholders, {
+          const rawParsedHtml = marked.parse(textWithPlaceholders, {
             async: false,
             gfm: true,
             breaks: true,
           }) as string;
 
+          let safeHtml = sanitizeRenderedHtml(rawParsedHtml);
           for (const [token, renderedMath] of Object.entries(mathHtmlMap)) {
-            parsedHtml = parsedHtml.split(token).join(renderedMath);
+            safeHtml = safeHtml.split(token).join(renderedMath);
           }
 
-          htmlObj[idx] = parsedHtml;
+          htmlObj[idx] = safeHtml;
         } catch (err) {
           console.warn('Markdown parsing error on chunk:', err);
-          htmlObj[idx] = `<p>${p.text.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+          htmlObj[idx] = `<p>${escapeHtml(p.text)}</p>`;
         }
       }
     });
@@ -130,7 +332,6 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
 
   return (
     <div className="text-slate-800 dark:text-slate-100 leading-relaxed space-y-3 font-sans break-words overflow-hidden text-[15px]">
-      {/* Reasoning / Thinking Process Disclosure */}
       {thinkingContent && (
         <div className="mb-3 rounded-xl border border-violet-300/60 dark:border-violet-500/25 bg-violet-50/70 dark:bg-violet-950/20 overflow-hidden transition-all">
           <button
@@ -156,12 +357,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
         </div>
       )}
 
-      {/* Main Content Parsed */}
       {parts.map((part, idx) => {
         if (part.type === 'code') {
           const artifactId = `code-block-${idx}`;
           const isCopied = copiedCodeId === artifactId;
           const isInteractive = ['html', 'svg', 'jsx', 'tsx', 'javascript', 'js'].includes(part.lang.toLowerCase());
+          const safeLang = (part.lang || 'plaintext').replace(/[^a-zA-Z0-9_-]/g, '') || 'plaintext';
           const highlightedHtml = highlightCode(part.code, part.lang);
 
           return (
@@ -215,7 +416,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
                 </div>
               </div>
               <pre className="p-3.5 text-xs font-mono overflow-x-auto leading-relaxed bg-[#0d1117] text-slate-100">
-                <code className={`hljs language-${part.lang || 'plaintext'}`} dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
+                <code className={`hljs language-${safeLang}`} dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
               </pre>
             </div>
           );

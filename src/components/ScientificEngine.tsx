@@ -19,8 +19,23 @@ import {
   Clock,
   Layers,
 } from 'lucide-react';
+import { FeatureLockGate } from './FeatureLockGate';
 
-export const ScientificEngine: React.FC = () => {
+interface ScientificEngineProps {
+  isAdmin?: boolean;
+  isUnlocked?: boolean;
+  isUnlocking?: boolean;
+  onUnlockFeature?: () => Promise<void> | void;
+  onUpgradePrompt?: () => void;
+}
+
+export const ScientificEngine: React.FC<ScientificEngineProps> = ({
+  isAdmin = false,
+  isUnlocked = true,
+  isUnlocking = false,
+  onUnlockFeature,
+  onUpgradePrompt,
+}) => {
   const [activeTab, setActiveTab] = useState<'temp' | 'altitude' | 'pressure' | 'physics' | 'live'>('temp');
 
   // Temperature State
@@ -166,6 +181,18 @@ export const ScientificEngine: React.FC = () => {
   // Mechanics
   const kineticEnergyJ = 0.5 * massKg * velocityMs * velocityMs;
   const hydrostaticPressurePa = fluidDensity * 9.80665 * fluidDepthM;
+
+  if (!isUnlocked) {
+    return (
+      <FeatureLockGate
+        featureId="scientific_engine"
+        isAdmin={isAdmin}
+        isUnlocking={isUnlocking}
+        onUnlockFeature={onUnlockFeature}
+        onUpgradePrompt={onUpgradePrompt}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-slate-950 text-slate-100 flex flex-col">

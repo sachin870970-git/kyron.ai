@@ -23,6 +23,8 @@ interface AuthModalProps {
   onClose: () => void;
   user: UserAccount;
   isFirebaseSignedIn?: boolean;
+  ownerVerificationRequired?: boolean;
+  onResendVerificationEmail?: () => Promise<void>;
   onGoogleLogin: () => Promise<UserAccount>;
   onSendEmailOtp: (email: string) => Promise<SendOtpResult>;
   onVerifyEmailOtp: (email: string, code: string, name?: string) => Promise<UserAccount>;
@@ -35,6 +37,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onClose,
   user,
   isFirebaseSignedIn = false,
+  ownerVerificationRequired = false,
+  onResendVerificationEmail,
   onGoogleLogin,
   onSendEmailOtp,
   onVerifyEmailOtp,
@@ -201,7 +205,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <span className="whitespace-pre-line leading-relaxed">{error}</span>
+            </div>
+          )}
+
+          {ownerVerificationRequired && (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-700/50 text-xs text-amber-800 dark:text-amber-200 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-500 mt-0.5" />
+                <div>
+                  <p className="font-semibold">Owner Email Verification Required</p>
+                  <p className="text-[11px] opacity-90 mt-0.5 leading-relaxed">
+                    Your Firebase email is not marked verified yet, so Admin controls stay locked. Verify your inbox link (or sign in via Google Sign-In) and refresh your session.
+                  </p>
+                </div>
+              </div>
+              {onResendVerificationEmail && (
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={async () => {
+                    setError(null);
+                    setIsLoading(true);
+                    try {
+                      await onResendVerificationEmail();
+                      setSuccessMsg('Verification link sent to your Firebase email. Open the link, then sign out and back in.');
+                    } catch (err: any) {
+                      setError(err?.message || 'Unable to send verification link.');
+                    } finally {
+                      setIsLoading(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  Send Firebase Verification Email
+                </button>
+              )}
             </div>
           )}
 

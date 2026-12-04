@@ -44,7 +44,6 @@ import { formatTimestamp, estimateReadingTime } from '../utils/ai-helpers';
 import { useNeuralVoice, KYRON_VOICE_PROFILES } from '../hooks/useNeuralVoice';
 import { LiveStreamMetrics } from './PerformanceMonitor';
 import { KyronLogo, KyronLoader } from './KyronLogo';
-import { AnswerTransparency } from './AnswerTransparency';
 import { AgentExecutionPanel } from './AgentExecutionPanel';
 import {
   exportSessionAsMarkdown,
@@ -117,6 +116,8 @@ interface ChatMessageItemProps {
   onRegenerate?: () => void;
   onOpenSubscription?: () => void;
   subtitlesEnabled?: boolean;
+  onDownloadMessagePdf?: (message: Message) => void;
+  downloadingPdfMsgId?: string | null;
 }
 
 const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
@@ -142,6 +143,8 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
     onRegenerate,
     onOpenSubscription,
     subtitlesEnabled = false,
+    onDownloadMessagePdf,
+    downloadingPdfMsgId,
   }) => {
     const isUser = message.role === 'user';
     const readingTime = estimateReadingTime(message.content);
@@ -445,10 +448,6 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 );
               })()}
 
-            {/* KYRON ANSWER TRANSPARENCY */}
-            {!isUser && !message.isStreaming && message.transparency && (
-              <AnswerTransparency transparency={message.transparency} />
-            )}
           </div>
 
           {/* User Edit Trigger */}
@@ -467,20 +466,19 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             </div>
           )}
 
-          {/* Assistant Bottom Action Bar */}
+          {/* Assistant Bottom Action Bar: Time, Word count, Copy, Regenerate, Listen, conditional PDF */}
           {!isUser && !message.isStreaming && (
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 px-1 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 mt-2 px-1 text-[11px] text-slate-500 dark:text-slate-400">
               <span>{formatTimestamp(message.timestamp)}</span>
               <span>•</span>
               <span>{readingTime.words} words</span>
-
               <span>•</span>
 
               {/* Copy */}
               <button
                 type="button"
                 onClick={() => onCopy(message.content, message.id)}
-                className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors flex items-center gap-1 cursor-pointer"
+                className="min-h-[30px] px-1.5 hover:text-slate-900 dark:hover:text-slate-200 transition-colors flex items-center gap-1 cursor-pointer"
                 aria-label="Copy assistant answer"
               >
                 {isCopied ? (
@@ -502,7 +500,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                   type="button"
                   onClick={onRegenerate}
                   disabled={isLoading}
-                  className="hover:text-violet-600 dark:hover:text-cyan-400 transition-colors flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  className="min-h-[30px] px-1.5 hover:text-violet-600 dark:hover:text-cyan-400 transition-colors flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                   aria-label="Regenerate response"
                 >
                   <RefreshCw className="w-3 h-3" />
@@ -510,12 +508,12 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 </button>
               )}
 
-              {/* Read Aloud / Playback Controls */}
+              {/* Listen / Playback Controls */}
               <button
                 type="button"
                 onClick={() => onSpeak(message.id, message.content)}
                 disabled={!message.content.trim()}
-                className={`transition-all flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium ${
+                className={`min-h-[30px] transition-all flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium ${
                   !message.content.trim()
                     ? 'opacity-40 cursor-not-allowed text-slate-400'
                     : isLoadingThis || isSpeakingThis || isPausedThis
@@ -527,7 +525,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                     ? 'Cancel loading audio'
                     : isSpeakingThis || isPausedThis
                     ? 'Stop reading aloud'
-                    : 'Read aloud'
+                    : 'Listen to response'
                 }
               >
                 {isLoadingThis ? (
@@ -595,17 +593,25 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 </div>
               )}
 
-              {message.artifacts && message.artifacts.length > 0 && (
+              {message.pdfArtifact?.downloadUrl && onDownloadMessagePdf && (
                 <button
                   type="button"
-                  onClick={() => {
-                    onOpenArtifact(message.artifacts![0]);
-                    if (!isArtifactPanelOpen) onToggleArtifactPanel();
-                  }}
-                  className="hover:text-amber-600 dark:hover:text-amber-400 transition-colors flex items-center gap-1 cursor-pointer"
+                  onClick={() => onDownloadMessagePdf(message)}
+                  disabled={downloadingPdfMsgId === message.id}
+                  className="min-h-[30px] px-2 py-0.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 transition-colors flex items-center gap-1 font-medium cursor-pointer disabled:opacity-50"
+                  aria-label="Download generated PDF document"
                 >
-                  <FileCode className="w-3 h-3" />
-                  <span>Artifact</span>
+                  {downloadingPdfMsgId === message.id ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Preparing PDF...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3 h-3" />
+                      <span>Download PDF</span>
+                    </>
+                  )}
                 </button>
               )}
             </div>
@@ -647,9 +653,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   isFirebaseSignedIn = false,
   subtitlesEnabled = false,
 }) => {
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const [downloadingPdfMsgId, setDownloadingPdfMsgId] = useState<string | null>(null);
+  const [pdfDownloadError, setPdfDownloadError] = useState<string | null>(null);
 
   const {
     voiceGender,
@@ -681,7 +689,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setRate,
   } = useNeuralVoice();
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
   const sessionMessages = session?.messages || [];
   const prevMsgCountRef = useRef(sessionMessages.length);
 
@@ -713,6 +721,34 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     navigator.clipboard.writeText(content);
     setCopiedMsgId(id);
     setTimeout(() => setCopiedMsgId(null), 2000);
+  };
+
+  const handleDownloadMessagePdf = async (message: Message) => {
+    const downloadUrl = message.pdfArtifact?.downloadUrl;
+    if (!downloadUrl) return;
+    setPdfDownloadError(null);
+    setDownloadingPdfMsgId(message.id);
+    try {
+      const headers = getAgentHeaders ? await getAgentHeaders().catch(() => ({})) : {};
+      const res = await fetch(downloadUrl, { headers });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `PDF download failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = message.pdfArtifact?.fileName || 'kyron-document.pdf';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+    } catch (err: any) {
+      setPdfDownloadError(err?.message || 'Unable to download PDF right now.');
+    } finally {
+      setDownloadingPdfMsgId(null);
+    }
   };
 
   const hasArtifacts = sessionMessages.some((m) => m.artifacts && m.artifacts.length > 0);
@@ -819,7 +855,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      exportSessionAsPdf(session);
+                      void exportSessionAsPdf(session, getAgentHeaders).catch((err: any) => {
+                        setPdfDownloadError(err?.message || 'Unable to export conversation PDF.');
+                      });
                       setIsExportOpen(false);
                     }}
                     className="w-full flex items-center gap-2 px-2.5 py-2.5 sm:py-2 rounded-lg text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
@@ -912,18 +950,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 ? 'Voice output muted'
                 : voiceOutputMode === 'text_only'
                 ? 'Voice output: Text Only (audio disabled)'
-                : voiceOutputMode === 'browser' || activeTier === 'tertiary_browser_local'
-                ? 'Browser Voice (Free) active'
                 : `Voice Mode (${KYRON_VOICE_PROFILES[voiceGender].personaName}) — free voice active`}
             </span>
-            {(activeTier === 'tertiary_browser_local' || voiceOutputMode === 'browser') && !ttsError && (
-              <span
-                className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 shrink-0"
-                title={fallbackNotice || 'Built-in free browser voice active'}
-              >
-                {fallbackNotice ? 'Free Browser Fallback' : 'Browser Voice (Free)'}
-              </span>
-            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -943,7 +971,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               {(
                 [
                   { id: 'premium', label: 'Neural Voice' },
-                  { id: 'browser', label: 'Browser Voice (Free)' },
                   { id: 'text_only', label: 'Text Only' },
                 ] as const
               ).map((m) => (
@@ -955,17 +982,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     voiceOutputMode === m.id
                       ? m.id === 'premium'
                         ? 'bg-violet-600 text-white'
-                        : m.id === 'browser'
-                        ? 'bg-emerald-600 text-white'
                         : 'bg-slate-700 text-white'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                   title={
-                    m.id === 'browser'
-                      ? 'Browser Voice (Free)'
-                      : m.id === 'text_only'
+                    m.id === 'text_only'
                       ? 'Disable spoken voice output cleanly'
-                      : 'Natural Neural Voice (with automatic Free Browser Voice fallback)'
+                      : 'Natural Neural Voice (Aarav & Kavya)'
                   }
                 >
                   {m.label}
@@ -1102,6 +1125,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {pdfDownloadError && (
+        <div className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between gap-2 shrink-0">
+          <span>{pdfDownloadError}</span>
+          <button
+            type="button"
+            onClick={() => setPdfDownloadError(null)}
+            className="p-1 rounded hover:bg-rose-500/20 cursor-pointer"
+            aria-label="Dismiss PDF notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -1250,6 +1287,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               onRegenerate={onRegenerate}
               onOpenSubscription={onOpenSubscription}
               subtitlesEnabled={subtitlesEnabled}
+              onDownloadMessagePdf={handleDownloadMessagePdf}
+              downloadingPdfMsgId={downloadingPdfMsgId}
             />
           ))
         )}

@@ -26,12 +26,19 @@ import {
 import { GeneratedVideoClip, VideoStoryboard, VideoStoryboardScene, WatermarkConfig } from '../types';
 import { drawWatermarkOnCanvas, DEFAULT_WATERMARK_CONFIG } from '../utils/watermark';
 import { VideoEnhancer } from './VideoEnhancer';
+import { FeatureLockGate } from './FeatureLockGate';
 
 interface VideoStudioProps {
   initialImage?: { url: string; prompt: string } | null;
   onSendToVideoEditor: (videoUrl: string, title: string) => void;
   userPlan?: string;
   watermarkConfig?: WatermarkConfig;
+  isAdmin?: boolean;
+  isUnlocked?: boolean;
+  isUnlocking?: boolean;
+  onUnlockFeature?: () => Promise<void> | void;
+  onUpgradePrompt?: () => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 const VIDEO_STYLES = [
@@ -85,6 +92,12 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   onSendToVideoEditor,
   userPlan = 'free',
   watermarkConfig = DEFAULT_WATERMARK_CONFIG,
+  isAdmin = false,
+  isUnlocked = true,
+  isUnlocking = false,
+  onUnlockFeature,
+  onUpgradePrompt,
+  getAuthHeaders,
 }) => {
   const [mode, setMode] = useState<'text' | 'image' | 'story' | 'enhance'>('text');
   const [prompt, setPrompt] = useState(initialImage?.prompt || '');
@@ -153,9 +166,10 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     // 1. Fetch storyboard and photorealistic scene keyframes from backend
     let storyboard: VideoStoryboard | null = null;
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/generate-video-story', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           prompt: videoPrompt,
           aspectRatio: ratio,
@@ -163,11 +177,18 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
           style: videoStyle,
         }),
       });
+      if (res.status === 403) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || 'Video Studio is currently locked.');
+      }
       if (res.ok) {
         const data = await res.json();
         storyboard = data.storyboard;
       }
-    } catch (e) {
+    } catch (e: any) {
+      if (String(e?.message || '').toLowerCase().includes('locked')) {
+        throw e;
+      }
       console.warn('Storyboard generation failed, using procedural default:', e);
     }
 
@@ -592,6 +613,18 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     a.click();
     document.body.removeChild(a);
   };
+
+  if (!isUnlocked) {
+    return (
+      <FeatureLockGate
+        featureId="video_studio"
+        isAdmin={isAdmin}
+        isUnlocking={isUnlocking}
+        onUnlockFeature={onUnlockFeature}
+        onUpgradePrompt={onUpgradePrompt}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-slate-950 text-slate-100 flex flex-col">

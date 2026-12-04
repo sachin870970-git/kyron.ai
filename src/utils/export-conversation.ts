@@ -1,10 +1,9 @@
-import { jsPDF } from 'jspdf';
 import { ChatSession } from '../types';
 
 function safeFileName(title: string): string {
   return (title || 'kyron-chat')
     .toLowerCase()
-    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/[^a-z0-9-_\u0900-\u097F]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'kyron-chat';
 }
@@ -41,77 +40,43 @@ export function exportSessionAsTxt(session: ChatSession): void {
   downloadBlob(new Blob([header + body], { type: 'text/plain;charset=utf-8' }), `${safeFileName(session.title)}.txt`);
 }
 
-export function exportSessionAsPdf(session: ChatSession): void {
-  const doc = new jsPDF({ unit: 'pt', format: 'a4' });
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const margin = 44;
-  const maxWidth = pageWidth - margin * 2;
-  let y = 52;
+export async function exportSessionAsPdf(
+  session: ChatSession,
+  getAuthHeaders?: () => Promise<Record<string, string>>
+): Promise<void> {
+  const bodyMarkdown = session.messages
+    .map((m) => {
+      const time = new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const label = m.role === 'user' ? 'User' : 'KYRON AI';
+      const clean = (m.content || '').replace(/<thinking>[\s\S]*?<\/thinking>/gi, '').trim();
+      if (!clean) return '';
+      return `### ${label} (${time})\n\n${clean}`;
+    })
+    .filter(Boolean)
+    .join('\n\n---\n\n');
 
-  const ensureSpace = (needed: number) => {
-    if (y + needed > pageHeight - margin) {
-      doc.addPage();
-      y = margin;
-    }
+  const authHeaders = getAuthHeaders ? await getAuthHeaders().catch(() => ({})) : {};
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...authHeaders,
   };
+  const res = await fetch('/api/pdf/generate?format=binary', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({
+      title: session.title || 'KYRON AI — Conversation Export',
+      subtitle: `Exported ${new Date().toLocaleString()}`,
+      content: bodyMarkdown || 'Empty conversation.',
+      fileName: `${safeFileName(session.title)}.pdf`,
+    }),
+  });
 
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(16);
-  doc.setTextColor(76, 29, 149);
-  doc.text('KYRON AI — Conversation Export', margin, y);
-  y += 20;
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
-  doc.setTextColor(100, 116, 139);
-  doc.text(`Session: ${session.title || 'Conversation'}   •   ${new Date().toLocaleString()}`, margin, y);
-  y += 14;
-
-  doc.setDrawColor(203, 213, 225);
-  doc.line(margin, y, pageWidth - margin, y);
-  y += 20;
-
-  for (const msg of session.messages) {
-    const clean = (msg.content || '')
-      .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-      .replace(/\*\*/g, '')
-      .trim();
-    if (!clean) continue;
-
-    ensureSpace(36);
-    const roleLabel = msg.role === 'user' ? 'USER' : 'KYRON AI';
-    const timeStr = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
-    if (msg.role === 'user') {
-      doc.setTextColor(15, 23, 42);
-    } else {
-      doc.setTextColor(91, 33, 182);
-    }
-    doc.text(`${roleLabel}  (${timeStr})`, margin, y);
-    y += 15;
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(30, 41, 59);
-
-    const paragraphs = clean.split('\n');
-    for (const para of paragraphs) {
-      if (!para.trim()) {
-        y += 6;
-        continue;
-      }
-      const wrapped = doc.splitTextToSize(para, maxWidth);
-      for (const line of wrapped) {
-        ensureSpace(15);
-        doc.text(line, margin, y);
-        y += 14;
-      }
-    }
-    y += 14;
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'PDF export failed' }));
+    throw new Error(err.error || 'Failed to generate Unicode PDF');
   }
 
-  doc.save(`${safeFileName(session.title)}.pdf`);
+  const blob = await res.blob();
+  downloadBlob(blob, `${safeFileName(session.title)}.pdf`);
 }

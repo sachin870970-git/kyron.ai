@@ -31,8 +31,13 @@ import {
   Brain,
 } from 'lucide-react';
 import { KyronLogo } from './KyronLogo';
-import { AIMode, ChatSession, WorkspaceTab } from '../types';
+import { AIMode, ChatSession, PlanTier, WorkspaceTab } from '../types';
 import { filterChatSessions } from '../utils/ai-helpers';
+import {
+  featureLockKey,
+  isFeatureUnlockedForCaller,
+  type PremiumFeatureId,
+} from '../utils/feature-locks';
 
 interface SidebarProps {
   sessions: ChatSession[];
@@ -49,7 +54,11 @@ interface SidebarProps {
   onToggleOpen: () => void;
   activeWorkspaceTab?: WorkspaceTab;
   onSelectWorkspaceTab?: (tab: WorkspaceTab) => void;
-  userPlan?: string;
+  userPlan?: PlanTier;
+  isAdmin?: boolean;
+  unlockedPlans?: PlanTier[];
+  unlockedFeatures?: string[];
+  onUnlockFeature?: (key: string) => Promise<void> | void;
   onOpenSubscription?: () => void;
   onOpenAdmin?: () => void;
   dailyQuotaUsed?: number;
@@ -132,11 +141,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleOpen,
   activeWorkspaceTab = 'chat',
   onSelectWorkspaceTab,
-  userPlan = 'pro',
+  userPlan = 'free',
+  isAdmin = false,
+  unlockedPlans = [],
+  unlockedFeatures = [],
+  onUnlockFeature,
   onOpenSubscription,
   onOpenAdmin,
   dailyQuotaUsed = 0,
-  dailyQuotaLimit = 20,
+  dailyQuotaLimit = 50,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -177,6 +190,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
       onRenameSession(id, editingTitle.trim());
     }
     setEditingSessionId(null);
+  };
+
+  const getStudioFeatureId = (tabId: WorkspaceTab): PremiumFeatureId | null => {
+    if (tabId === 'image-studio') return 'image_studio';
+    if (tabId === 'video-studio') return 'video_studio';
+    if (tabId === 'video-editor') return 'video_editor';
+    if (tabId === 'multiverse') return 'multiverse';
+    if (tabId === 'scientific-engine') return 'scientific_engine';
+    return null;
+  };
+
+  const getModeFeatureId = (modeId: AIMode): PremiumFeatureId | null => {
+    if (modeId === 'deep-reasoning') return 'deep_reasoning';
+    if (modeId === 'research') return 'research_mode';
+    return null;
+  };
+
+  const isToolLocked = (tabId: WorkspaceTab): boolean => {
+    const fId = getStudioFeatureId(tabId);
+    if (!fId) return false;
+    return !isFeatureUnlockedForCaller({
+      featureId: fId,
+      isAdmin,
+      currentPlan: userPlan,
+      unlockedFeatures,
+    });
+  };
+
+  const isModeLocked = (modeId: AIMode): boolean => {
+    const fId = getModeFeatureId(modeId);
+    if (!fId) return false;
+    return !isFeatureUnlockedForCaller({
+      featureId: fId,
+      isAdmin,
+      currentPlan: userPlan,
+      unlockedFeatures,
+    });
   };
 
   const handleToolClick = (toolId: WorkspaceTab) => {
@@ -444,22 +494,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="p-1.5 pt-1 space-y-0.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
                 {AI_STUDIO_TOOLS.map((tool) => {
                   const isActive = activeWorkspaceTab === tool.id;
+                  const locked = isToolLocked(tool.id);
                   return (
                     <button
                       key={tool.id}
                       type="button"
                       onClick={() => handleToolClick(tool.id)}
-                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2.5 px-2.5 py-2 md:py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
                         isActive
                           ? 'bg-violet-600/15 text-violet-900 dark:text-white font-medium border border-violet-300 dark:border-violet-500/40'
                           : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-900 border border-transparent'
                       }`}
                     >
-                      <span className="shrink-0">{tool.icon}</span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium leading-none">{tool.label}</p>
-                        <p className="text-[10px] text-slate-500 truncate mt-0.5">{tool.description}</p>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="shrink-0">{tool.icon}</span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium leading-none truncate">{tool.label}</p>
+                          <p className="text-[10px] text-slate-500 truncate mt-0.5">{tool.description}</p>
+                        </div>
                       </div>
+                      {locked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
                     </button>
                   );
                 })}
@@ -471,22 +525,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <div className="grid grid-cols-2 gap-1">
                     {COGNITIVE_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
                       const isModeActive = currentMode === m.id && activeWorkspaceTab === 'chat';
+                      const locked = isModeLocked(m.id);
                       return (
                         <button
                           key={m.id}
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
+                            const fId = getModeFeatureId(m.id);
+                            if (fId && locked) {
+                              if (isAdmin && onUnlockFeature) {
+                                await onUnlockFeature(featureLockKey(fId));
+                              } else {
+                                onOpenSubscription?.();
+                                return;
+                              }
+                            }
                             onModeSelect(m.id);
                             if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
                           }}
-                          className={`min-h-[40px] md:min-h-0 flex items-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                          className={`min-h-[40px] md:min-h-0 flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                             isModeActive
                               ? 'bg-violet-600/15 dark:bg-violet-600/30 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-500/40 font-semibold'
                               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-900'
                           }`}
                         >
-                          <span className="shrink-0">{m.icon}</span>
-                          <span className="truncate">{m.label}</span>
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span className="shrink-0">{m.icon}</span>
+                            <span className="truncate">{m.label}</span>
+                          </span>
+                          {locked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
                         </button>
                       );
                     })}
@@ -586,11 +653,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Crown className="w-4 h-4 text-amber-500 shrink-0" />
                 <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wider truncate">
-                  {userPlan} Tier
+                  {isAdmin ? 'Admin Plan Controls' : `${userPlan} Tier`}
                 </span>
               </div>
               <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
-                {userPlan === 'free' ? 'UPGRADE' : 'MANAGE'}
+                {isAdmin
+                  ? `${unlockedPlans.length} UNLOCKED`
+                  : userPlan === 'free'
+                  ? 'UPGRADE'
+                  : 'MANAGE'}
               </span>
             </button>
           )}

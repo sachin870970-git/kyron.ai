@@ -2,9 +2,15 @@ import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  updatePassword,
+  sendPasswordResetEmail,
   signInWithPopup,
   signOut as firebaseSignOut,
   onAuthStateChanged,
+  sendEmailVerification,
+  updateProfile,
   User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -92,12 +98,101 @@ async function testConnection() {
 void testConnection();
 
 export async function signInWithGooglePopup(): Promise<FirebaseUser> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err: any) {
+    const code = err?.code || '';
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    if (code === 'auth/unauthorized-domain') {
+      const wrapped: any = new Error(
+        `Google Sign-In is blocked for "${hostname}" (auth/unauthorized-domain).\nAdd "${hostname}" in Firebase Console → Authentication → Settings → Authorized domains, or sign in using Email OTP below.`
+      );
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/popup-blocked') {
+      const wrapped: any = new Error(
+        'Browser popup was blocked for Google Sign-In. Allow popups for this site and try again, or use Email OTP below.'
+      );
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      const wrapped: any = new Error('Google Sign-In popup was closed before completing authentication.');
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/operation-not-allowed') {
+      const wrapped: any = new Error(
+        'Google Sign-In provider is disabled in Firebase Console. Enable Google under Authentication → Sign-in method.'
+      );
+      wrapped.code = code;
+      throw wrapped;
+    }
+    if (code === 'auth/network-request-failed') {
+      const wrapped: any = new Error(
+        'Network error while contacting Google Authentication. Check your connection and try again.'
+      );
+      wrapped.code = code;
+      throw wrapped;
+    }
+    throw err;
+  }
+}
+
+export async function sendOwnerVerificationEmail(): Promise<void> {
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Please sign in first before requesting email verification.');
+  }
+  if (current.emailVerified) {
+    return;
+  }
+  await sendEmailVerification(current);
 }
 
 export async function signOutFirebase(): Promise<void> {
   await firebaseSignOut(auth);
+}
+
+export async function changeFirebaseUserPassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      ok: false,
+      message: 'Please sign in with an email/password account to change your password.',
+    };
+  }
+  const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+  if (!hasPasswordProvider) {
+    if (user.email) {
+      await sendPasswordResetEmail(auth, user.email);
+      return {
+        ok: true,
+        message: `Your account signs in with Google. We sent a password setup link to ${user.email} so you can add a password if desired.`,
+      };
+    }
+    return {
+      ok: false,
+      message: 'This account uses external sign-in and has no password to update.',
+    };
+  }
+  if (!user.email) {
+    return { ok: false, message: 'No email address associated with this account.' };
+  }
+  const cred = EmailAuthProvider.credential(user.email, currentPassword);
+  await reauthenticateWithCredential(user, cred);
+  await updatePassword(user, newPassword);
+  return { ok: true, message: 'Password updated successfully.' };
+}
+
+export async function sendPasswordResetForUser(targetEmail?: string): Promise<void> {
+  const email = (targetEmail || auth.currentUser?.email || '').trim();
+  if (!email) {
+    throw new Error('No email address is available for password reset.');
+  }
+  await sendPasswordResetEmail(auth, email);
 }
 
 export function subscribeFirebaseAuth(cb: (user: FirebaseUser | null) => void): () => void {
@@ -163,6 +258,23 @@ export async function syncFirebaseUserProfileToFirestore(fbUser: FirebaseUser): 
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
       handleFirestoreError(err, OperationType.WRITE, `${userPath} / ${privatePath}`);
+    }
+  }
+}
+
+export async function updateFirebaseUserDisplayName(displayName: string): Promise<void> {
+  const current = auth.currentUser;
+  const cleaned = String(displayName || '').trim().slice(0, 120);
+  if (!current || !cleaned) return;
+  await updateProfile(current, { displayName: cleaned });
+  if (current.emailVerified) {
+    try {
+      await updateDoc(doc(db, 'users', current.uid), {
+        displayName: cleaned,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Ignore transient Firestore profile sync failures
     }
   }
 }

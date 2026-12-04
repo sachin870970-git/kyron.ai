@@ -17,7 +17,6 @@ export interface MicDiagnostics {
   isSecureContext: boolean;
   hasGetUserMedia: boolean;
   hasSpeechRecognition: boolean;
-  hasSpeechSynthesis: boolean;
   hasMediaRecorder: boolean;
   audioInputDeviceCount: number;
   permissionState: MicPermissionState;
@@ -73,7 +72,6 @@ export async function getMicrophoneDiagnostics(): Promise<MicDiagnostics> {
   const hasSR =
     typeof window !== 'undefined' &&
     !!((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
-  const hasSS = typeof window !== 'undefined' && 'speechSynthesis' in window;
   const hasMR = typeof window !== 'undefined' && typeof MediaRecorder !== 'undefined';
 
   let audioDeviceCount = 0;
@@ -102,7 +100,6 @@ export async function getMicrophoneDiagnostics(): Promise<MicDiagnostics> {
     isSecureContext: isSecure,
     hasGetUserMedia: hasGUM,
     hasSpeechRecognition: hasSR,
-    hasSpeechSynthesis: hasSS,
     hasMediaRecorder: hasMR,
     audioInputDeviceCount: audioDeviceCount,
     permissionState,

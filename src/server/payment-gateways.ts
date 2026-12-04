@@ -71,7 +71,7 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
       id: 'stripe',
       name: 'Stripe',
       region: 'International',
-      methods: ['International Cards', 'Apple Pay', 'Google Pay'],
+      methods: ['International Cards', 'Phone Pay', 'Google Pay'],
       configured: Boolean(stripeKey),
       isLiveMode: Boolean(stripeKey && stripeKey.startsWith('sk_live_')),
       missingEnvVars: [...(!stripeKey ? ['STRIPE_SECRET_KEY'] : [])],

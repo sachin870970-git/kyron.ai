@@ -38,17 +38,22 @@ import {
   AgentStreamEvent,
   PendingMemoryCandidate,
   DailyUsageSummary,
+  PlanTier,
+  PdfArtifact,
 } from './types';
 import { parseArtifacts, extractCitations, isImageGenerationRequest, extractImagePrompt } from './utils/ai-helpers';
 import { createDefaultCompassState, deriveContextCompass } from './utils/context-compass';
-import { buildAnswerTransparency } from './utils/answer-transparency';
+import {
+  isFeatureUnlockedForCaller,
+  type PremiumFeatureId,
+} from './utils/feature-locks';
 import {
   parseSubtitleCommand,
   persistSubtitlePreferences,
   readStoredSubtitlePreferences,
   SubtitleLanguagePref,
 } from './utils/subtitle-preferences';
-import { saveVoicePreferencesToFirestore } from './lib/firebase';
+import { saveVoicePreferencesToFirestore, updateFirebaseUserDisplayName } from './lib/firebase';
 import {
   MessageSquare,
   Image as ImageIcon,
@@ -296,21 +301,26 @@ export default function App() {
   const {
     user: authUser,
     isFirebaseSignedIn,
+    isEmailVerified,
+    ownerVerificationRequired,
     activeSessions: authSessions,
     getAuthHeaders,
     loginWithGoogle: authGoogleLogin,
     sendEmailOtp: authSendEmailOtp,
     verifyEmailOtp: authVerifyEmailOtp,
+    resendVerificationEmail: authResendVerificationEmail,
     guestLogin: authGuestLogin,
     logout: authLogout,
+    updateProfile: authUpdateProfile,
     updatePrivacySettings: authUpdatePrivacy,
     revokeOtherSessions: authRevokeSessions,
   } = useAuth();
 
-  // Strictly owner-only Admin UI gate (verified Firebase owner UID confirmed by server; Email OTP never grants Admin)
+  // Strictly owner-only Admin UI gate (verified Firebase owner email confirmed by server; Email OTP never grants Admin)
   const isOwnerAdmin = Boolean(
     authUser.isAuthenticated &&
     isFirebaseSignedIn &&
+    isEmailVerified &&
     authUser.authMethod === 'firebase' &&
     authUser.role === 'admin'
   );
@@ -355,6 +365,11 @@ export default function App() {
   });
 
   const [credits, setCredits] = useState<CreditWallet>(DEFAULT_CREDITS);
+  const [entitlements, setEntitlements] = useState<{
+    unlockedPlans: PlanTier[];
+    unlockedFeatures: string[];
+  }>({ unlockedPlans: [], unlockedFeatures: [] });
+  const [unlockingKey, setUnlockingKey] = useState<string | null>(null);
 
   // Admin settings state
   const [adminConfig, setAdminConfig] = useState<AdminConfig>(() => {
@@ -532,6 +547,18 @@ export default function App() {
         const data = await res.json();
         if (cancelled) return;
         const serverUsage: DailyUsageSummary | undefined = data.dailyUsage;
+        const unlockedPlans: PlanTier[] = Array.isArray(data.unlockedPlans)
+          ? data.unlockedPlans
+          : Array.isArray(data.entitlements?.unlockedPlans)
+          ? data.entitlements.unlockedPlans
+          : [];
+        const unlockedFeatures: string[] = Array.isArray(data.unlockedFeatures)
+          ? data.unlockedFeatures
+          : Array.isArray(data.entitlements?.unlockedFeatures)
+          ? data.entitlements.unlockedFeatures
+          : [];
+        setEntitlements({ unlockedPlans, unlockedFeatures });
+
         if (data.authenticated && data.subscription?.plan) {
           setSubscription((prev) => ({
             ...prev,
@@ -540,6 +567,8 @@ export default function App() {
             status: data.subscription.status || 'active',
             renewalDate: data.subscription.renewalDate || prev.renewalDate,
             expiryDateMs: data.subscription.expiryDateMs,
+            gateway: data.subscription.gateway,
+            isOwnerUnlimited: false,
             ...(serverUsage
               ? {
                   dailyMessagesUsed: serverUsage.used,
@@ -553,6 +582,7 @@ export default function App() {
             ...prev,
             plan: 'free',
             status: 'active',
+            isOwnerUnlimited: false,
             ...(serverUsage
               ? {
                   dailyMessagesUsed: serverUsage.used,
@@ -795,14 +825,6 @@ export default function App() {
                 isStreaming: !isTerminal,
                 modelUsed: 'KYRON Agent Orchestrator 3.0',
                 error: run.error,
-                transparency: isTerminal
-                  ? buildAnswerTransparency({
-                      content: reportMarkdown,
-                      userPrompt: run.objective,
-                      mode: 'agent',
-                      modelUsed: 'KYRON Agent Orchestrator 3.0',
-                    })
-                  : undefined,
               }
             : m
         );
@@ -1146,9 +1168,10 @@ export default function App() {
 
       try {
         const cleanPrompt = extractImagePrompt(userPromptContent);
+        const hdrs = await getAgentHeaders();
         const imgRes = await fetch('/api/generate-image', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...hdrs },
           body: JSON.stringify({ prompt: cleanPrompt, aspectRatio }),
         });
 
@@ -1222,6 +1245,7 @@ export default function App() {
     let ttftRecorded: number | null = null;
     let accumulatedText = '';
     let accumulatedGrounding: any = null;
+    let accumulatedPdfArtifact: PdfArtifact | null = null;
     let tokenCount = 0;
     let lastRenderTimestamp = 0;
     let activeModel = settings.preferredModel || 'gemini-3.5-flash-lite';
@@ -1349,6 +1373,22 @@ export default function App() {
           }
         } else if (parsed.type === 'grounding' && parsed.groundingMetadata) {
           accumulatedGrounding = parsed.groundingMetadata;
+        } else if (parsed.type === 'pdf_artifact' && parsed.pdfArtifact) {
+          accumulatedPdfArtifact = parsed.pdfArtifact as PdfArtifact;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetSessionId
+                ? {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.id === assistantPlaceholderId
+                        ? { ...m, pdfArtifact: accumulatedPdfArtifact || undefined }
+                        : m
+                    ),
+                  }
+                : s
+            )
+          );
         } else if (parsed.type === 'memory_event') {
           if (Array.isArray(parsed.pendingConsent) && parsed.pendingConsent.length > 0) {
             setPendingMemoryConsent(parsed.pendingConsent[0]);
@@ -1415,15 +1455,6 @@ export default function App() {
 
       const extractedArtifacts = parseArtifacts(accumulatedText);
       const extractedCitations = extractCitations(accumulatedGrounding);
-      const lastUserMessage = [...conversationUpToUser].reverse().find((m) => m.role === 'user');
-      const transparency = buildAnswerTransparency({
-        content: accumulatedText,
-        userPrompt: lastUserMessage?.content || '',
-        mode,
-        citations: extractedCitations,
-        hasAttachments: Boolean(lastUserMessage?.attachments?.length),
-        modelUsed: activeModel,
-      });
 
       setLiveMetrics({
         isStreaming: false,
@@ -1446,8 +1477,8 @@ export default function App() {
                     modelUsed: activeModel,
                     artifacts: extractedArtifacts.length > 0 ? extractedArtifacts : undefined,
                     citations: extractedCitations.length > 0 ? extractedCitations : undefined,
+                    pdfArtifact: accumulatedPdfArtifact || m.pdfArtifact,
                     latency,
-                    transparency,
                   }
                 : m
             );
@@ -1818,11 +1849,6 @@ export default function App() {
       timestamp: Date.now(),
       mode: currentMode,
     };
-    const transparency = buildAnswerTransparency({
-      content: assistantContent.trim(),
-      userPrompt: userContent.trim(),
-      mode: currentMode,
-    });
     const assistantMsg: Message = {
       id: `msg-${Date.now() + 1}-model`,
       role: 'model',
@@ -1831,7 +1857,6 @@ export default function App() {
       mode: currentMode,
       isStreaming: false,
       caption: settings.subtitlesEnabled === true ? captionMeta : undefined,
-      transparency,
     };
     if (dailyUsage) {
       setSubscription((prev) => ({
@@ -1914,6 +1939,61 @@ export default function App() {
     setWorkspaceTab('video-editor');
   };
 
+  const handleSyncAdminUnlocks = (payload: {
+    unlockedPlans?: PlanTier[];
+    unlockedFeatures?: string[];
+    subscription?: any;
+    credits?: any;
+  }) => {
+    setEntitlements((prev) => ({
+      unlockedPlans: Array.isArray(payload.unlockedPlans) ? payload.unlockedPlans : prev.unlockedPlans,
+      unlockedFeatures: Array.isArray(payload.unlockedFeatures)
+        ? payload.unlockedFeatures
+        : prev.unlockedFeatures,
+    }));
+    if (payload.subscription?.plan) {
+      setSubscription((prev) => ({
+        ...prev,
+        plan: payload.subscription.plan,
+        status: payload.subscription.status || 'active',
+      }));
+    }
+    if (payload.credits) {
+      setCredits(payload.credits);
+    }
+  };
+
+  const handleUnlockKey = async (key: string) => {
+    if (!isOwnerAdmin) return;
+    setUnlockingKey(key);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch('/api/admin/unlock-feature', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ key }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to unlock feature.');
+      }
+      handleSyncAdminUnlocks(data);
+      showToast(`Unlocked ${key.replace(/^(plan|feature):/, '').replace(/_/g, ' ')} for free.`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Unable to unlock right now.', 'error');
+    } finally {
+      setUnlockingKey(null);
+    }
+  };
+
+  const checkFeatureUnlocked = (featureId: PremiumFeatureId) =>
+    isFeatureUnlockedForCaller({
+      featureId,
+      isAdmin: isOwnerAdmin,
+      currentPlan: subscription.plan,
+      unlockedFeatures: entitlements.unlockedFeatures,
+    });
+
   // Cosmic Comet Pre-Interface Experience: Showcase cosmic comet streaming stardust look before entering interface
   if (!hasSeenIntro) {
     return (
@@ -1989,6 +2069,10 @@ export default function App() {
         activeWorkspaceTab={workspaceTab}
         onSelectWorkspaceTab={(tab) => setWorkspaceTab(tab)}
         userPlan={subscription.plan}
+        isAdmin={isOwnerAdmin}
+        unlockedPlans={entitlements.unlockedPlans}
+        unlockedFeatures={entitlements.unlockedFeatures}
+        onUnlockFeature={(key) => handleUnlockKey(key)}
         onOpenSubscription={() => setIsSubscriptionOpen(true)}
         onOpenAdmin={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
         dailyQuotaUsed={subscription.dailyMessagesUsed}
@@ -2060,6 +2144,15 @@ export default function App() {
                       {STUDIO_MODULES.map((item) => {
                         const Icon = item.icon;
                         const isSelected = workspaceTab === item.id;
+                        const studioFeatureMap: Partial<Record<WorkspaceTab, PremiumFeatureId>> = {
+                          'image-studio': 'image_studio',
+                          'video-studio': 'video_studio',
+                          'video-editor': 'video_editor',
+                          multiverse: 'multiverse',
+                          'scientific-engine': 'scientific_engine',
+                        };
+                        const mappedFeature = studioFeatureMap[item.id];
+                        const isLocked = mappedFeature ? !checkFeatureUnlocked(mappedFeature) : false;
                         return (
                           <button
                             key={item.id}
@@ -2079,7 +2172,10 @@ export default function App() {
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between">
-                                <span className="text-xs font-semibold">{item.name}</span>
+                                <span className="text-xs font-semibold flex items-center gap-1.5">
+                                  <span>{item.name}</span>
+                                  {isLocked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
+                                </span>
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
                                     {item.badge}
@@ -2132,11 +2228,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setIsAdminOpen(true)}
-                className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 min-h-[38px] px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition-colors cursor-pointer"
                 title="Owner Admin & Quota Controls"
+                aria-label="Open Owner Admin Dashboard"
               >
                 <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
-                <span>Admin</span>
+                <span className="hidden sm:inline">Admin</span>
               </button>
             )}
 
@@ -2290,6 +2387,11 @@ export default function App() {
                 activeWorkspaceTab={workspaceTab}
                 onSelectWorkspaceTab={(tab) => setWorkspaceTab(tab)}
                 onOpenSubscription={() => setIsSubscriptionOpen(true)}
+                isAdmin={isOwnerAdmin}
+                unlockedFeatures={entitlements.unlockedFeatures}
+                userPlan={subscription.plan}
+                onUnlockFeature={(key) => handleUnlockKey(key)}
+                unlockingKey={unlockingKey}
               />
             </main>
           )}
@@ -2300,6 +2402,14 @@ export default function App() {
               onUpgradePrompt={() => setIsSubscriptionOpen(true)}
               onSendToVideoStudio={handleSendImageToVideoStudio}
               watermarkConfig={adminConfig.watermarkConfig}
+              isAdmin={isOwnerAdmin}
+              isUnlocked={checkFeatureUnlocked('image_studio')}
+              isUnlocking={unlockingKey === 'feature:image_studio'}
+              onUnlockFeature={() => handleUnlockKey('feature:image_studio')}
+              is4kUnlocked={checkFeatureUnlocked('image_4k')}
+              isUnlocking4k={unlockingKey === 'feature:image_4k'}
+              onUnlock4k={() => handleUnlockKey('feature:image_4k')}
+              getAuthHeaders={getAgentHeaders}
             />
           )}
 
@@ -2309,6 +2419,12 @@ export default function App() {
               userPlan={subscription.plan}
               onSendToVideoEditor={handleSendVideoToEditor}
               watermarkConfig={adminConfig.watermarkConfig}
+              isAdmin={isOwnerAdmin}
+              isUnlocked={checkFeatureUnlocked('video_studio')}
+              isUnlocking={unlockingKey === 'feature:video_studio'}
+              onUnlockFeature={() => handleUnlockKey('feature:video_studio')}
+              onUpgradePrompt={() => setIsSubscriptionOpen(true)}
+              getAuthHeaders={getAgentHeaders}
             />
           )}
 
@@ -2317,6 +2433,12 @@ export default function App() {
               initialVideoUrl={videoEditorInitialUrl}
               initialTitle={videoEditorInitialTitle}
               userPlan={subscription.plan}
+              isAdmin={isOwnerAdmin}
+              isUnlocked={checkFeatureUnlocked('video_editor')}
+              isUnlocking={unlockingKey === 'feature:video_editor'}
+              onUnlockFeature={() => handleUnlockKey('feature:video_editor')}
+              onUpgradePrompt={() => setIsSubscriptionOpen(true)}
+              getAuthHeaders={getAgentHeaders}
             />
           )}
 
@@ -2324,10 +2446,24 @@ export default function App() {
             <Multiverse
               onSendToVideoStudio={handleSendImageToVideoStudio}
               onSendToImageStudio={() => setWorkspaceTab('image-studio')}
+              isAdmin={isOwnerAdmin}
+              isUnlocked={checkFeatureUnlocked('multiverse')}
+              isUnlocking={unlockingKey === 'feature:multiverse'}
+              onUnlockFeature={() => handleUnlockKey('feature:multiverse')}
+              onUpgradePrompt={() => setIsSubscriptionOpen(true)}
+              getAuthHeaders={getAgentHeaders}
             />
           )}
 
-          {workspaceTab === 'scientific-engine' && <ScientificEngine />}
+          {workspaceTab === 'scientific-engine' && (
+            <ScientificEngine
+              isAdmin={isOwnerAdmin}
+              isUnlocked={checkFeatureUnlocked('scientific_engine')}
+              isUnlocking={unlockingKey === 'feature:scientific_engine'}
+              onUnlockFeature={() => handleUnlockKey('feature:scientific_engine')}
+              onUpgradePrompt={() => setIsSubscriptionOpen(true)}
+            />
+          )}
 
           {workspaceTab === 'memory-center' && (
             <MemoryCenter
@@ -2372,15 +2508,21 @@ export default function App() {
         onClearAllChats={handleClearAllChats}
         onExportData={handleExportData}
         onImportData={handleImportData}
-        subscription={subscription}
-        onOpenSubscription={() => {
-          setIsSettingsOpen(false);
-          setIsSubscriptionOpen(true);
-        }}
         onOpenMemoryCenter={() => {
           setIsSettingsOpen(false);
           setWorkspaceTab('memory-center');
         }}
+        user={authUser}
+        isFirebaseSignedIn={isFirebaseSignedIn}
+        onUpdateProfile={async (name) => {
+          authUpdateProfile({ name });
+          if (name && isFirebaseSignedIn) {
+            await updateFirebaseUserDisplayName(name).catch(() => {});
+          }
+        }}
+        onUpdatePrivacy={authUpdatePrivacy}
+        onLogout={authLogout}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
       />
 
       {/* Real-Time AI Voice Chat Modal */}
@@ -2437,6 +2579,10 @@ export default function App() {
         onCreditsUpdated={(wallet) => setCredits(wallet)}
         getAuthHeaders={getAuthHeaders}
         isFirebaseSignedIn={isFirebaseSignedIn}
+        isAdmin={isOwnerAdmin}
+        unlockedPlans={entitlements.unlockedPlans}
+        onUnlockPlan={(planId) => handleUnlockKey(`plan:${planId}`)}
+        isUnlockingKey={unlockingKey}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         userEmail={authUser.email}
         userName={authUser.name}
@@ -2453,6 +2599,8 @@ export default function App() {
           isFirebaseSignedIn={isFirebaseSignedIn}
           isAdmin={isOwnerAdmin}
           onOpenAuthModal={() => setIsAuthModalOpen(true)}
+          dailyQuotaLimit={subscription.dailyMessageLimit}
+          onUnlocksUpdated={handleSyncAdminUnlocks}
         />
       )}
 
@@ -2467,6 +2615,8 @@ export default function App() {
         onLogout={authLogout}
         onUpdatePrivacySettings={authUpdatePrivacy}
         isFirebaseSignedIn={isFirebaseSignedIn}
+        ownerVerificationRequired={ownerVerificationRequired}
+        onResendVerificationEmail={authResendVerificationEmail}
       />
 
       {/* Real-time Analysis & Telemetry HUD */}

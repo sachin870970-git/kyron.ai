@@ -24,11 +24,16 @@ import {
   Lock,
   Crown,
 } from 'lucide-react';
-import { AIMode, Attachment, WorkspaceTab } from '../types';
+import { AIMode, Attachment, PlanTier, WorkspaceTab } from '../types';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
 import { useNeuralVoice } from '../hooks/useNeuralVoice';
 import { AdvancedMicButton, MicButtonState } from './AdvancedMicButton';
 import { validateAttachmentFile, MAX_ATTACHMENTS_PER_MESSAGE } from '../utils/ai-helpers';
+import {
+  featureLockKey,
+  isFeatureUnlockedForCaller,
+  type PremiumFeatureId,
+} from '../utils/feature-locks';
 
 interface ChatInputProps {
   onSendMessage: (content: string, attachments: Attachment[], mode: AIMode, aspectRatio?: string) => void;
@@ -40,6 +45,11 @@ interface ChatInputProps {
   activeWorkspaceTab?: WorkspaceTab;
   onSelectWorkspaceTab?: (tab: WorkspaceTab) => void;
   onOpenSubscription?: () => void;
+  isAdmin?: boolean;
+  unlockedFeatures?: string[];
+  userPlan?: PlanTier;
+  onUnlockFeature?: (key: string) => Promise<void> | void;
+  unlockingKey?: string | null;
 }
 
 const SUPPORTED_MODES: {
@@ -91,6 +101,11 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   activeWorkspaceTab,
   onSelectWorkspaceTab,
   onOpenSubscription,
+  isAdmin = false,
+  unlockedFeatures = [],
+  userPlan = 'free',
+  onUnlockFeature,
+  unlockingKey = null,
 }) => {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -234,6 +249,46 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     (m) => m.id === currentMode && m.id !== 'immediate' && m.id !== 'standard'
   );
   const ActiveModeIcon = activeModeMeta?.icon;
+
+  const getModeFeatureId = (modeId: AIMode): PremiumFeatureId | null => {
+    if (modeId === 'deep-reasoning') return 'deep_reasoning';
+    if (modeId === 'research') return 'research_mode';
+    return null;
+  };
+
+  const getStudioFeatureId = (tabId: WorkspaceTab): PremiumFeatureId | null => {
+    if (tabId === 'image-studio') return 'image_studio';
+    if (tabId === 'video-studio') return 'video_studio';
+    if (tabId === 'video-editor') return 'video_editor';
+    if (tabId === 'multiverse') return 'multiverse';
+    if (tabId === 'scientific-engine') return 'scientific_engine';
+    return null;
+  };
+
+  const isModeLocked = (modeId: AIMode): boolean => {
+    const fId = getModeFeatureId(modeId);
+    if (!fId) return false;
+    return !isFeatureUnlockedForCaller({
+      featureId: fId,
+      isAdmin,
+      currentPlan: userPlan,
+      unlockedFeatures,
+    });
+  };
+
+  const handleSelectMode = async (modeId: AIMode) => {
+    const fId = getModeFeatureId(modeId);
+    if (fId && isModeLocked(modeId)) {
+      if (isAdmin && onUnlockFeature) {
+        await onUnlockFeature(featureLockKey(fId));
+        onModeChange(modeId);
+      } else if (onOpenSubscription) {
+        onOpenSubscription();
+      }
+      return;
+    }
+    onModeChange(modeId);
+  };
 
   return (
     <div className="w-full max-w-4xl mx-auto px-2.5 sm:px-4 pb-2.5 sm:pb-3 pb-safe">
@@ -430,12 +485,22 @@ export const ChatInput: React.FC<ChatInputProps> = ({
               {SUPPORTED_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
                 const Icon = m.icon;
                 const active = currentMode === m.id;
+                const locked = isModeLocked(m.id);
+                const fId = getModeFeatureId(m.id);
+                const isUnlocking = fId ? unlockingKey === featureLockKey(fId) : false;
                 return (
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => onModeChange(m.id)}
-                    title={m.title}
+                    disabled={isUnlocking}
+                    onClick={() => void handleSelectMode(m.id)}
+                    title={
+                      locked
+                        ? isAdmin
+                          ? `${m.label} is locked — Click to Unlock Free`
+                          : `${m.label} requires upgrade`
+                        : m.title
+                    }
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                       active
                         ? 'bg-violet-600 text-white font-semibold shadow-sm'
@@ -443,7 +508,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span>{m.label}</span>
+                    <span>{isUnlocking ? 'Unlocking...' : m.label}</span>
+                    {locked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
                   </button>
                 );
               })}
@@ -586,22 +652,31 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 {SUPPORTED_MODES.filter((m) => m.id !== 'immediate' && m.id !== 'standard').map((m) => {
                   const Icon = m.icon;
                   const active = currentMode === m.id;
+                  const locked = isModeLocked(m.id);
                   return (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => {
+                        if (locked) {
+                          setIsMobileToolsOpen(false);
+                          void handleSelectMode(m.id);
+                          return;
+                        }
                         onModeChange(active ? 'immediate' : m.id);
                         setIsMobileToolsOpen(false);
                       }}
-                      className={`min-h-[46px] px-3 py-2 rounded-2xl border flex items-center gap-2.5 text-left text-xs font-semibold transition-colors cursor-pointer ${
+                      className={`min-h-[46px] px-3 py-2 rounded-2xl border flex items-center justify-between gap-2 text-left text-xs font-semibold transition-colors cursor-pointer ${
                         active
                           ? 'bg-violet-600 border-violet-500 text-white shadow-sm'
                           : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-200'
                       }`}
                     >
-                      <Icon className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{m.label}</span>
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{m.label}</span>
+                      </span>
+                      {locked && <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
                     </button>
                   );
                 })}
@@ -662,6 +737,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   {MOBILE_STUDIOS.map((st) => {
                     const Icon = st.icon;
                     const active = activeWorkspaceTab === st.id;
+                    const fId = getStudioFeatureId(st.id);
+                    const studioLocked = fId
+                      ? !isFeatureUnlockedForCaller({
+                          featureId: fId,
+                          isAdmin,
+                          currentPlan: userPlan,
+                          unlockedFeatures,
+                        })
+                      : false;
                     return (
                       <button
                         key={st.id}
@@ -670,14 +754,17 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                           onSelectWorkspaceTab(st.id);
                           setIsMobileToolsOpen(false);
                         }}
-                        className={`min-h-[44px] px-3 py-2 rounded-2xl border flex items-center gap-2 text-xs font-medium cursor-pointer ${
+                        className={`min-h-[44px] px-3 py-2 rounded-2xl border flex items-center justify-between gap-2 text-xs font-medium cursor-pointer ${
                           active
                             ? 'bg-violet-600/15 border-violet-500/40 text-violet-700 dark:text-violet-200 font-semibold'
                             : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200'
                         }`}
                       >
-                        <Icon className={`w-4 h-4 shrink-0 ${st.accent}`} />
-                        <span className="truncate">{st.label}</span>
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Icon className={`w-4 h-4 shrink-0 ${st.accent}`} />
+                          <span className="truncate">{st.label}</span>
+                        </span>
+                        {studioLocked && <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
                       </button>
                     );
                   })}

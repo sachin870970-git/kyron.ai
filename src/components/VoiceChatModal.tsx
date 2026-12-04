@@ -1206,13 +1206,9 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               <span className="text-xs text-cyan-300 font-medium hidden sm:inline truncate">
                 {activeVoiceModel ? activeVoiceModel.name.split('—')[0].trim() : 'Neural HD'}
               </span>
-              {voiceOutputMode === 'text_only' ? (
+              {voiceOutputMode === 'text_only' && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-[10px] font-medium text-slate-300">
                   Text Only
-                </span>
-              ) : (voiceOutputMode === 'browser' || activeTier === 'tertiary_browser_local') && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-medium text-emerald-300">
-                  Browser Voice (Free)
                 </span>
               )}
               <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
@@ -1222,8 +1218,6 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
             <p className="text-xs text-slate-400 truncate">
               {voiceOutputMode === 'text_only'
                 ? 'Text Only mode active — spoken audio output disabled'
-                : activeTier === 'tertiary_browser_local' || voiceOutputMode === 'browser'
-                ? `Active Output: Browser Voice (Free)${sharedModelUsed ? ` • ${sharedModelUsed}` : ''}`
                 : activeProviderUsed
                 ? `Active Voice Engine: ${activeProviderUsed}${sharedModelUsed ? ` (${sharedModelUsed})` : ''}`
                 : activeSessionTitle
@@ -1453,7 +1447,7 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
           <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <p className="font-semibold text-slate-200">
-                3-Tier Speech Engine &amp; Health Status
+                Cloud Speech Engine &amp; Health Status
               </p>
               <button
                 type="button"
@@ -1515,14 +1509,13 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
               <div>
                 <p className="font-semibold text-slate-200">Voice Output Mode (Always Free)</p>
                 <p className="text-[10px] text-slate-400">
-                  Voice Mode is permanently free. If cloud TTS hits a quota limit, KYRON automatically uses Free Browser Voice:
+                  Voice Mode is permanently free for every user. Switch between Neural Voice and Text Only anytime:
                 </p>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {(
                   [
-                    { id: 'premium', label: 'Neural Voice (Auto Free Fallback)' },
-                    { id: 'browser', label: 'Browser Voice (Free)' },
+                    { id: 'premium', label: 'Neural Voice' },
                     { id: 'text_only', label: 'Text Only' },
                   ] as const
                 ).map((modeOpt) => (
@@ -1534,8 +1527,6 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                       voiceOutputMode === modeOpt.id
                         ? modeOpt.id === 'premium'
                           ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
-                          : modeOpt.id === 'browser'
-                          ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
                           : 'bg-slate-700 border-slate-500 text-white'
                         : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
                     }`}
@@ -1790,11 +1781,10 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
 
           <div className="pt-2 border-t border-slate-800 space-y-1.5">
             <span className="text-[11px] font-semibold text-slate-300 block">Voice Output Mode</span>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               {(
                 [
-                  { id: 'premium', label: 'Neural Voice (Auto Free Fallback)' },
-                  { id: 'browser', label: 'Browser Voice (Free)' },
+                  { id: 'premium', label: 'Neural Voice' },
                   { id: 'text_only', label: 'Text Only' },
                 ] as const
               ).map((modeOpt) => (
@@ -1806,8 +1796,6 @@ export const VoiceChatModal: React.FC<VoiceChatModalProps> = ({
                     voiceOutputMode === modeOpt.id
                       ? modeOpt.id === 'premium'
                         ? 'bg-cyan-600/25 border-cyan-500 text-cyan-200'
-                        : modeOpt.id === 'browser'
-                        ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
                         : 'bg-slate-700 border-slate-500 text-white'
                       : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                   }`}

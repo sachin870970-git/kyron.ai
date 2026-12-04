@@ -200,24 +200,32 @@ class ServerQuotaManager {
     const message = rawMsg.toLowerCase();
     const status = Number(err?.status || err?.code || 0);
 
+    const isInvalidArgument =
+      status === 400 ||
+      message.includes('invalid_argument') ||
+      message.includes('invalid json payload') ||
+      message.includes('unknown name');
+
     const is429 =
-      status === 429 ||
-      message.includes('429') ||
-      message.includes('resource_exhausted') ||
-      message.includes('quota') ||
-      message.includes('rate limit') ||
-      message.includes('too many requests');
+      !isInvalidArgument &&
+      (status === 429 ||
+        /\b429\b/.test(message) ||
+        message.includes('resource_exhausted') ||
+        message.includes('quota') ||
+        message.includes('rate limit') ||
+        message.includes('too many requests'));
 
     // Daily quota exhaustion detection (Free Tier daily limits or zero-quota billing required)
     const isDailyQuota =
-      message.includes('daily request limit exceeded') ||
-      message.includes('per day limit exceeded') ||
-      message.includes('generaterequestsperday') ||
-      message.includes('generate_content_free_tier_requests') ||
-      message.includes('free_tier_requests') ||
-      message.includes('limit: 0') ||
-      message.includes('per-day') ||
-      message.includes('daily limit');
+      !isInvalidArgument &&
+      (message.includes('daily request limit exceeded') ||
+        message.includes('per day limit exceeded') ||
+        message.includes('generaterequestsperday') ||
+        message.includes('generate_content_free_tier_requests') ||
+        message.includes('free_tier_requests') ||
+        message.includes('limit: 0') ||
+        message.includes('per-day') ||
+        message.includes('daily limit'));
 
     // Extract retry delay if available from headers or error details
     let retryDelayMs = 10000; // default 10s
@@ -290,20 +298,28 @@ class ServerQuotaManager {
     const lower = cls.originalError.toLowerCase();
     const status = Number(err?.status || err?.code || 0);
 
+    const isInvalidArgument =
+      status === 400 ||
+      lower.includes('invalid_argument') ||
+      lower.includes('invalid json payload') ||
+      lower.includes('unknown name');
+
     const isQuotaExceeded =
-      cls.is429 ||
-      lower.includes('exceeded your current quota') ||
-      lower.includes('billing') ||
-      lower.includes('quota exhausted');
+      !isInvalidArgument &&
+      (cls.is429 ||
+        lower.includes('exceeded your current quota') ||
+        lower.includes('billing') ||
+        lower.includes('quota exhausted'));
 
     const isDailyQuota =
-      Boolean(err?.isDailyQuota) ||
-      cls.isDailyQuota ||
-      (isQuotaExceeded &&
-        (lower.includes('cooldown active until reset') ||
-          lower.includes('daily free-tier') ||
-          lower.includes('daily quota') ||
-          lower.includes('enable billing')));
+      !isInvalidArgument &&
+      (Boolean(err?.isDailyQuota) ||
+        cls.isDailyQuota ||
+        (isQuotaExceeded &&
+          (lower.includes('cooldown active until reset') ||
+            lower.includes('daily free-tier') ||
+            lower.includes('daily quota') ||
+            lower.includes('enable billing'))));
 
     const isAuthError =
       status === 401 ||
@@ -319,10 +335,12 @@ class ServerQuotaManager {
       lower.includes('is not found for api version') ||
       lower.includes('not supported for generatecontent');
 
-    const userDiagnostic = isDailyQuota
-      ? 'Premium voice quota exhausted. Text conversation is still available. Gemini TTS daily free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Enable billing or configure a key/secondary TTS provider with available quota.'
+    const userDiagnostic = isInvalidArgument
+      ? 'Voice request configuration mismatch with speech API. Please try again later.'
+      : isDailyQuota
+      ? 'Voice quota exhausted. Text conversation is still available. Gemini TTS daily free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Enable billing or configure a key/secondary TTS provider with available quota.'
       : isQuotaExceeded
-      ? `Premium voice rate limit reached (429). Text conversation is still available. Retry in ${Math.max(1, Math.round(cls.retryDelayMs / 1000))}s.`
+      ? `Voice rate limit reached (429). Text conversation is still available. Retry in ${Math.max(1, Math.round(cls.retryDelayMs / 1000))}s.`
       : isAuthError
       ? 'Gemini API key permission or configuration error (403/401). Check active API key scopes and project billing.'
       : isModelNotFound
@@ -518,8 +536,8 @@ class ServerQuotaManager {
       return {
         healthy: false,
         status: 'auth_error',
-        primaryModel: availableModels[0],
-        fallbackModel: availableModels[1] || 'gemini-3.8-flash-tts',
+        primaryModel: 'gemini-3.8-flash-lite-tts',
+        fallbackModel: 'gemini-3.8-flash-tts',
         availableModels,
         reason: ttsStatus.lastErrorMessage || 'Gemini API key permission error.',
         upstreamError: ttsStatus.lastUpstreamError,
@@ -534,8 +552,8 @@ class ServerQuotaManager {
     return {
       healthy: true,
       status: availableModels.length < candidates.length ? 'degraded' : 'healthy',
-      primaryModel: availableModels[0],
-      fallbackModel: availableModels[1] || 'gemini-3.8-flash-tts',
+      primaryModel: 'gemini-3.8-flash-lite-tts',
+      fallbackModel: 'gemini-3.8-flash-tts',
       availableModels,
       reason:
         availableModels.length < candidates.length

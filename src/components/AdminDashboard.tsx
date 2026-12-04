@@ -17,16 +17,29 @@ import {
   UserCheck,
   Webhook,
   Activity,
+  Unlock,
 } from 'lucide-react';
 import {
   AdminConfig,
   PlanCatalogEntry,
   PlanTier,
   VoiceProviderStatus,
-  VoiceProviderId,
   VoiceUsageHistoryEntry,
   PaymentGatewayStatus,
 } from '../types';
+import {
+  PAID_PLAN_TIERS,
+  PREMIUM_FEATURE_DEFINITIONS,
+  planLockKey,
+} from '../utils/feature-locks';
+
+interface AdminUnlocksPayload {
+  unlockedPlans?: PlanTier[];
+  unlockedFeatures?: string[];
+  subscription?: any;
+  credits?: any;
+  entitlements?: any;
+}
 
 interface AdminDashboardProps {
   isOpen: boolean;
@@ -37,6 +50,8 @@ interface AdminDashboardProps {
   isFirebaseSignedIn?: boolean;
   isAdmin?: boolean;
   onOpenAuthModal?: () => void;
+  dailyQuotaLimit?: number;
+  onUnlocksUpdated?: (payload: AdminUnlocksPayload) => void;
 }
 
 type AdminTab = 'system' | 'voice' | 'plans' | 'payments';
@@ -50,9 +65,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   isFirebaseSignedIn = false,
   isAdmin = false,
   onOpenAuthModal,
+  dailyQuotaLimit,
+  onUnlocksUpdated,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('system');
   const [formData, setFormData] = useState<AdminConfig>(config);
+  const [serverDailyLimit, setServerDailyLimit] = useState<number>(dailyQuotaLimit ?? 1500);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
   const [isLoadingOverview, setIsLoadingOverview] = useState(false);
@@ -63,12 +81,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [persistenceDiag, setPersistenceDiag] = useState<{
     mode: 'firestore' | 'memory_fallback';
     firestoreConnected: boolean;
+    hasServiceAccountEnv?: boolean;
+    credentialSource?: string;
+    isProduction?: boolean;
+    reason?: string;
     warning?: string;
   } | null>(null);
   const [voiceProviders, setVoiceProviders] = useState<VoiceProviderStatus[]>([]);
   const [voiceHistory, setVoiceHistory] = useState<VoiceUsageHistoryEntry[]>([]);
+  const [ttsHealth, setTtsHealth] = useState<any>(null);
+  const [isProbingTts, setIsProbingTts] = useState(false);
   const [plans, setPlans] = useState<PlanCatalogEntry[]>([]);
   const [gateways, setGateways] = useState<PaymentGatewayStatus[]>([]);
+  const [adminUnlocks, setAdminUnlocks] = useState<{
+    unlockedPlans: PlanTier[];
+    unlockedFeatures: string[];
+  }>({ unlockedPlans: [], unlockedFeatures: [] });
+  const [unlockingKey, setUnlockingKey] = useState<string | null>(null);
   const [auditData, setAuditData] = useState<{
     orders: any[];
     transactions: any[];
@@ -87,6 +116,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTimeout(() => setActionBanner(null), 4000);
   };
 
+  const loadVoiceHealth = useCallback(async (probe = false) => {
+    setIsProbingTts(true);
+    try {
+      const res = await fetch(`/api/voice/health${probe ? '?probe=true' : ''}`);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        setTtsHealth(data);
+        if (probe) {
+          showBanner(
+            data.healthy ? 'Cloud TTS live connection probe passed.' : 'Cloud TTS probe reported degraded/unhealthy status.',
+            data.healthy ? 'success' : 'error'
+          );
+        }
+      }
+    } catch (err: any) {
+      if (probe) showBanner(err?.message || 'TTS health probe failed.', 'error');
+    } finally {
+      setIsProbingTts(false);
+    }
+  }, []);
+
   const loadAdminOverview = useCallback(async () => {
     if (!isFirebaseSignedIn || !isAdmin || !getAuthHeaders) return;
     setIsLoadingOverview(true);
@@ -101,13 +151,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!res.ok) {
         throw new Error(data.error || `Admin overview failed (${res.status})`);
       }
-      if (data.quota) setQuotaStats(data.quota);
+      if (data.quota) {
+        setQuotaStats(data.quota);
+        if (typeof data.quota?.metrics?.dailyQuotaLimit === 'number') {
+          setServerDailyLimit(data.quota.metrics.dailyQuotaLimit);
+        }
+      }
       if (data.persistence) setPersistenceDiag(data.persistence);
       if (Array.isArray(data.voiceProviders)) setVoiceProviders(data.voiceProviders);
       if (Array.isArray(data.voiceHistory)) setVoiceHistory(data.voiceHistory);
       if (Array.isArray(data.plans)) setPlans(data.plans);
       if (Array.isArray(data.gateways)) setGateways(data.gateways);
       if (data.audit) setAuditData(data.audit);
+      if (data.adminUnlocks) {
+        setAdminUnlocks({
+          unlockedPlans: Array.isArray(data.adminUnlocks.unlockedPlans) ? data.adminUnlocks.unlockedPlans : [],
+          unlockedFeatures: Array.isArray(data.adminUnlocks.unlockedFeatures) ? data.adminUnlocks.unlockedFeatures : [],
+        });
+      }
     } catch (err: any) {
       setOverviewError(err?.message || 'Unable to fetch admin telemetry.');
     } finally {
@@ -119,15 +180,89 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!isOpen) return;
     setFormData(config);
     void loadAdminOverview();
-  }, [isOpen, config, loadAdminOverview]);
+    void loadVoiceHealth(false);
+  }, [isOpen, config, loadAdminOverview, loadVoiceHealth]);
 
   if (!isOpen) return null;
 
-  const handleSaveSystemConfig = (e: React.FormEvent) => {
+  const handleSaveSystemConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     onSaveConfig(formData);
+    if (getAuthHeaders && isFirebaseSignedIn && isAdmin) {
+      try {
+        const headers = {
+          'Content-Type': 'application/json',
+          ...(await getAuthHeaders()),
+        };
+        const res = await fetch('/api/quota/config', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dailyLimit: Number(serverDailyLimit) || 1500 }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.metrics) {
+          setQuotaStats((prev: any) => ({ ...(prev || {}), metrics: data.metrics }));
+        }
+      } catch (err: any) {
+        showBanner(err?.message || 'Failed to persist server quota limit.', 'error');
+      }
+    }
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 2500);
+  };
+
+  const handleToggleAdminUnlock = async (key: string, currentlyUnlocked: boolean) => {
+    if (!getAuthHeaders) return;
+    setUnlockingKey(key);
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(await getAuthHeaders()),
+      };
+      const endpoint = currentlyUnlocked ? '/api/admin/lock-feature' : '/api/admin/unlock-feature';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ key }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Unlock operation failed');
+      const nextState = {
+        unlockedPlans: Array.isArray(data.unlockedPlans) ? data.unlockedPlans : [],
+        unlockedFeatures: Array.isArray(data.unlockedFeatures) ? data.unlockedFeatures : [],
+      };
+      setAdminUnlocks(nextState);
+      onUnlocksUpdated?.(data);
+      showBanner(`${currentlyUnlocked ? 'Locked' : 'Unlocked'} ${key} cleanly.`);
+    } catch (err: any) {
+      showBanner(err?.message || 'Failed to update admin unlock.', 'error');
+    } finally {
+      setUnlockingKey(null);
+    }
+  };
+
+  const handleResetAllUnlocks = async () => {
+    if (!getAuthHeaders) return;
+    setUnlockingKey('reset_all');
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(await getAuthHeaders()),
+      };
+      const res = await fetch('/api/admin/reset-unlocks', {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Reset unlocks failed');
+      setAdminUnlocks({ unlockedPlans: [], unlockedFeatures: [] });
+      onUnlocksUpdated?.(data);
+      showBanner('All Admin plans and premium features reset to LOCKED.');
+    } catch (err: any) {
+      showBanner(err?.message || 'Failed to reset unlocks.', 'error');
+    } finally {
+      setUnlockingKey(null);
+    }
   };
 
   const handleToggleVoiceProvider = async (provider: VoiceProviderStatus, nextEnabled: boolean, nextPriority: number) => {
@@ -315,7 +450,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ) : (
           <>
             {/* Navigation Tabs */}
-            <div className="px-6 pt-4 border-b border-slate-800 flex flex-wrap gap-2">
+            <div className="px-4 sm:px-6 pt-3 sm:pt-4 border-b border-slate-800 flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar">
               {[
                 { id: 'system', label: 'System & Quotas', icon: Sliders },
                 { id: 'voice', label: 'Voice Providers & Logs', icon: Mic },
@@ -329,7 +464,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     key={t.id}
                     type="button"
                     onClick={() => setActiveTab(t.id as AdminTab)}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-t-xl text-xs font-semibold border-b-2 transition-all cursor-pointer ${
+                    className={`flex items-center gap-2 px-3 sm:px-4 py-2.5 rounded-t-xl text-xs font-semibold border-b-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                       active
                         ? 'border-rose-500 text-white bg-slate-950/60'
                         : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -344,7 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {actionBanner && (
               <div
-                className={`mx-6 mt-4 p-3 rounded-xl border text-xs flex items-center justify-between ${
+                className={`mx-4 sm:mx-6 mt-4 p-3 rounded-xl border text-xs flex items-center justify-between ${
                   actionBanner.type === 'error'
                     ? 'bg-rose-950/40 border-rose-500/40 text-rose-200'
                     : 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
@@ -358,7 +493,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             {overviewError && (
-              <div className="mx-6 mt-4 p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
+              <div className="mx-4 sm:mx-6 mt-4 p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
                 <span>{overviewError}</span>
               </div>
@@ -366,10 +501,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* TAB 1: SYSTEM & QUOTAS */}
             {activeTab === 'system' && (
-              <form onSubmit={handleSaveSystemConfig} className="p-6 flex flex-col gap-6">
+              <form onSubmit={handleSaveSystemConfig} className="p-4 sm:p-6 flex flex-col gap-5 sm:gap-6">
+                {persistenceDiag && !persistenceDiag.firestoreConnected && persistenceDiag.warning && (
+                  <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <p className="font-semibold text-amber-100">
+                        Firestore Persistence Inactive ({persistenceDiag.isProduction ? 'Production Warning' : 'Local Runtime'})
+                      </p>
+                      <p className="text-[11px] text-amber-200/85 leading-relaxed">{persistenceDiag.warning}</p>
+                      {persistenceDiag.reason && (
+                        <p className="text-[10px] font-mono text-amber-300/90 break-words">
+                          Diagnostic: {persistenceDiag.reason}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Live System Metrics Quick Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col">
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col min-w-0">
                     <span className="text-[11px] text-slate-400 uppercase tracking-wider font-semibold">
                       Persistence Mode
                     </span>
@@ -378,10 +530,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         persistenceDiag?.firestoreConnected ? 'text-emerald-400' : 'text-amber-400'
                       }`}
                     >
-                      <Database className="w-3.5 h-3.5" />
-                      {persistenceDiag?.firestoreConnected ? 'Firestore Live' : 'Memory Fallback'}
+                      <Database className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {persistenceDiag?.firestoreConnected ? 'Firestore Live' : 'Memory Fallback'}
+                      </span>
                     </span>
-                    <span className="text-[10px] text-slate-500 mt-0.5 truncate">
+                    <span className="text-[10px] text-slate-500 mt-0.5 truncate" title={persistenceDiag?.reason || ''}>
                       {persistenceDiag?.firestoreConnected
                         ? 'Cloud Admin SDK Active'
                         : 'Set FIREBASE_SERVICE_ACCOUNT_JSON'}
@@ -457,11 +611,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 {/* Daily Quota Limits Configuration */}
                 <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-4">
-                  <div className="flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-indigo-400" />
-                    <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                      Client Quota & Model Defaults
-                    </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sliders className="w-4 h-4 text-indigo-400" />
+                      <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+                        Server API Quotas &amp; Tier Defaults
+                      </h3>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] text-slate-400">Global API Daily Limit:</label>
+                      <input
+                        type="number"
+                        min={50}
+                        value={serverDailyLimit}
+                        onChange={(e) => setServerDailyLimit(Number(e.target.value))}
+                        className="w-24 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-xs text-white font-mono"
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -714,11 +880,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* TAB 2: VOICE PROVIDERS & USAGE LOGS */}
             {activeTab === 'voice' && (
               <div className="p-6 flex flex-col gap-6">
+                {/* Cloud Speech Engine & Probe Diagnostics (Admin Only) */}
+                <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
+                        <Activity className="w-4 h-4 text-emerald-400" />
+                        <span>Cloud Speech Engine Diagnostics &amp; Live Probe</span>
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Primary Model: {ttsHealth?.primaryModel || 'gemini-2.5-flash-preview-tts'} •{' '}
+                        Status: {ttsHealth?.healthy ? 'Healthy' : ttsHealth ? 'Degraded / Cooldown' : 'Checking...'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isProbingTts}
+                      onClick={() => void loadVoiceHealth(true)}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isProbingTts ? 'animate-spin' : ''}`} />
+                      <span>{isProbingTts ? 'Probing Cloud TTS...' : 'Run Live TTS Probe'}</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">TTS Requests</span>
+                      <span className="font-mono font-bold text-white">{quotaStats?.metrics?.tts?.totalRequests ?? 0}</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">TTS Cache Hits</span>
+                      <span className="font-mono font-bold text-emerald-400">{quotaStats?.metrics?.tts?.cacheHits ?? 0}</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">429 Rate Limits</span>
+                      <span className="font-mono font-bold text-amber-400">{quotaStats?.metrics?.tts?.quota429Errors ?? 0}</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">Active Provider</span>
+                      <span className="font-mono font-bold text-cyan-300 truncate block">
+                        {quotaStats?.metrics?.tts?.lastProviderUsed || 'Gemini Neural TTS'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
                       <Mic className="w-4 h-4 text-cyan-400" />
-                      Multi-Provider Voice Orchestration & Failover Priority
+                      Multi-Provider Voice Orchestration &amp; Failover Priority
                     </h3>
                     <span className="text-[11px] text-slate-400">Lower priority number = preferred first</span>
                   </div>
@@ -851,9 +1063,108 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {/* TAB 3: DYNAMIC DATABASE PLANS & PRICING */}
+            {/* TAB 3: DYNAMIC DATABASE PLANS & PRICING + ADMIN INDIVIDUAL UNLOCKS */}
             {activeTab === 'plans' && (
-              <div className="p-6 flex flex-col gap-4">
+              <div className="p-6 flex flex-col gap-6">
+                {/* Admin Individual Click-to-Unlock Controls */}
+                <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                        <Lock className="w-4 h-4 text-amber-400" />
+                        <span>Admin Individual Plan &amp; Feature Unlocks</span>
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        All paid plans and premium features start locked. Click any individual item to unlock or lock it for free without creating fake payment records.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={unlockingKey !== null}
+                      onClick={() => void handleResetAllUnlocks()}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset All to Locked</span>
+                    </button>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                      Subscription Plans ({adminUnlocks.unlockedPlans.length} / {PAID_PLAN_TIERS.length} unlocked)
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      {PAID_PLAN_TIERS.map((tier) => {
+                        const key = planLockKey(tier);
+                        const unlocked = adminUnlocks.unlockedPlans.includes(tier);
+                        const busy = unlockingKey === key || unlockingKey === 'reset_all';
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleToggleAdminUnlock(key, unlocked)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                              unlocked
+                                ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-100'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-bold uppercase">{tier}</span>
+                              {unlocked ? (
+                                <Unlock className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Lock className="w-3.5 h-3.5 text-slate-500" />
+                              )}
+                            </div>
+                            <span className="text-[10px] block mt-1 text-slate-400">
+                              {busy ? 'Updating...' : unlocked ? 'Unlocked (Click to Lock)' : 'Locked (Click to Unlock)'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                      Premium Features ({adminUnlocks.unlockedFeatures.length} / {Object.keys(PREMIUM_FEATURE_DEFINITIONS).length} unlocked)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      {Object.values(PREMIUM_FEATURE_DEFINITIONS).map((def) => {
+                        const unlocked = adminUnlocks.unlockedFeatures.includes(def.key);
+                        const busy = unlockingKey === def.key || unlockingKey === 'reset_all';
+                        return (
+                          <button
+                            key={def.key}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleToggleAdminUnlock(def.key, unlocked)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                              unlocked
+                                ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-100'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-xs font-semibold truncate">{def.label}</span>
+                              {unlocked ? (
+                                <Unlock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              ) : (
+                                <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              )}
+                            </div>
+                            <span className="text-[10px] block mt-1 text-slate-400">
+                              {busy ? 'Updating...' : unlocked ? 'Unlocked Free' : 'Locked — Click to Unlock'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
                 <p className="text-xs text-slate-400">
                   Update live plan prices, monthly credit allowances, and daily limits. Payment orders strictly calculate totals from these verified database values.
                 </p>

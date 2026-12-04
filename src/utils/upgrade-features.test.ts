@@ -1,14 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyUserIntent } from './intent-classifier';
+import { classifyUserIntent } from './intent-classifier.ts';
 import {
   validateAttachmentFile,
   decodeBase64Utf8,
   isTextDocumentAttachment,
-} from './ai-helpers';
-import { createDefaultCompassState, deriveContextCompass } from './context-compass';
-import { buildAnswerTransparency } from './answer-transparency';
-import { Message } from '../types';
+} from './ai-helpers.ts';
+import { createDefaultCompassState, deriveContextCompass } from './context-compass.ts';
+import {
+  PAID_PLAN_TIERS,
+  PREMIUM_FEATURE_DEFINITIONS,
+  getHighestUnlockedPlan,
+  isFeatureUnlockedForCaller,
+  isPlanUnlockedForCaller,
+  isValidLockKey,
+} from './feature-locks.ts';
+import { sanitizeRenderedHtml, sanitizeUrl } from '../components/MarkdownRenderer.tsx';
+import type { Message } from '../types/index.ts';
 
 test('intent-classifier detects meta-performance questions directly', () => {
   const res = classifyUserIntent('Why are you giving such late responses?');
@@ -89,14 +97,12 @@ test('deriveContextCompass tracks goal, steps, and respects disabled/user-correc
   assert.ok(compass.suggestedNextStep.length > 0);
   assert.ok(compass.trackedContext.length > 0);
 
-  // Disabled compass must stay disabled and not overwrite state
   const paused = deriveContextCompass(msgs, 'code', {
     ...compass,
     enabled: false,
   });
   assert.equal(paused.enabled, false);
 
-  // User-corrected goal must be preserved
   const edited = deriveContextCompass(msgs, 'code', {
     ...compass,
     goal: 'Custom user objective',
@@ -105,32 +111,87 @@ test('deriveContextCompass tracks goal, steps, and respects disabled/user-correc
   assert.equal(edited.goal, 'Custom user objective');
 });
 
-test('buildAnswerTransparency never fabricates citations or fake percentage confidence', () => {
-  const longCodeReply =
-    'Here is a structured TypeScript rate limiter implementation using a sliding window algorithm. '.repeat(3) +
-    'You can configure windowMs and maxRequests cleanly.';
+test('feature-locks enforce strict individual click-to-unlock for Admin without cascading auto-unlocks', () => {
+  // All paid plans and premium features start locked for Admin
+  for (const tier of PAID_PLAN_TIERS) {
+    assert.equal(
+      isPlanUnlockedForCaller({ planId: tier, isAdmin: true, currentPlan: 'free', unlockedPlans: [] }),
+      false
+    );
+  }
+  for (const feat of Object.keys(PREMIUM_FEATURE_DEFINITIONS) as Array<keyof typeof PREMIUM_FEATURE_DEFINITIONS>) {
+    assert.equal(
+      isFeatureUnlockedForCaller({ featureId: feat, isAdmin: true, currentPlan: 'free', unlockedFeatures: [] }),
+      false
+    );
+  }
 
-  const ungrounded = buildAnswerTransparency({
-    content: longCodeReply,
-    userPrompt: 'Write a rate limiter',
-    mode: 'code',
-  });
-  assert.ok(ungrounded);
-  assert.equal(ungrounded.sources.length, 0);
-  assert.equal(ungrounded.confidenceLevel, 'reasoning-only');
-  assert.ok(ungrounded.confidenceReason.length > 0);
-  assert.ok(ungrounded.verifiedVsSuggestedNote.length > 0);
+  // Unlocking plan:pro unlocks ONLY pro (does not unlock basic, premium, or image_studio)
+  assert.equal(
+    isPlanUnlockedForCaller({ planId: 'pro', isAdmin: true, currentPlan: 'pro', unlockedPlans: ['pro'] }),
+    true
+  );
+  assert.equal(
+    isPlanUnlockedForCaller({ planId: 'basic', isAdmin: true, currentPlan: 'pro', unlockedPlans: ['pro'] }),
+    false
+  );
+  assert.equal(
+    isPlanUnlockedForCaller({ planId: 'premium', isAdmin: true, currentPlan: 'pro', unlockedPlans: ['pro'] }),
+    false
+  );
+  assert.equal(
+    isFeatureUnlockedForCaller({ featureId: 'image_studio', isAdmin: true, currentPlan: 'pro', unlockedFeatures: [] }),
+    false
+  );
 
-  const grounded = buildAnswerTransparency({
-    content: 'Recent grid storage benchmarks show strong LFP adoption across utility deployments.',
-    userPrompt: 'Latest grid storage stats',
-    mode: 'research',
-    citations: [
-      { title: 'IEA Grid Report', url: 'https://www.iea.org/reports/storage', domain: 'iea.org' },
-    ],
-  });
-  assert.ok(grounded);
-  assert.equal(grounded.confidenceLevel, 'verified-search');
-  assert.equal(grounded.sources.length, 1);
-  assert.equal(grounded.sources[0].url, 'https://www.iea.org/reports/storage');
+  // Unlocking feature:image_studio unlocks ONLY image_studio (not image_4k)
+  assert.equal(
+    isFeatureUnlockedForCaller({
+      featureId: 'image_studio',
+      isAdmin: true,
+      currentPlan: 'free',
+      unlockedFeatures: ['feature:image_studio'],
+    }),
+    true
+  );
+  assert.equal(
+    isFeatureUnlockedForCaller({
+      featureId: 'image_4k',
+      isAdmin: true,
+      currentPlan: 'free',
+      unlockedFeatures: ['feature:image_studio'],
+    }),
+    false
+  );
+
+  assert.equal(getHighestUnlockedPlan(['pro', 'ultra']), 'ultra');
+  assert.equal(isValidLockKey('plan:enterprise'), true);
+  assert.equal(isValidLockKey('feature:scientific_engine'), true);
+  assert.equal(isValidLockKey('plan:free'), false);
+  assert.equal(isValidLockKey('feature:unknown'), false);
+});
+
+test('MarkdownRenderer sanitizes XSS payloads while preserving safe formatted HTML and links', () => {
+  const malicious =
+    '<p>Hello <strong>World</strong></p>' +
+    '<script>alert(1)</script>' +
+    '<img src=x onerror="alert(document.cookie)" alt="pic" />' +
+    '<svg onload="alert(1)"><circle /></svg>' +
+    '<a href="javascript:alert(1)">Bad</a> ' +
+    '<a href="https://example.com/docs" onclick="evil()">Docs</a>';
+
+  const safe = sanitizeRenderedHtml(malicious);
+  assert.equal(/<script/i.test(safe), false);
+  assert.equal(/onerror/i.test(safe), false);
+  assert.equal(/onload/i.test(safe), false);
+  assert.equal(/onclick/i.test(safe), false);
+  assert.equal(/javascript:/i.test(safe), false);
+  assert.equal(/<svg/i.test(safe), false);
+  assert.ok(safe.includes('<strong>World</strong>'));
+  assert.ok(safe.includes('https://example.com/docs'));
+  assert.ok(safe.includes('rel="noopener noreferrer nofollow"'));
+
+  assert.equal(sanitizeUrl('javascript:alert(1)', 'href'), null);
+  assert.equal(sanitizeUrl('data:text/html,<script>alert(1)</script>', 'src'), null);
+  assert.equal(sanitizeUrl('https://kyron.ai/help', 'href'), 'https://kyron.ai/help');
 });

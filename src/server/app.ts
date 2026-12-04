@@ -16,13 +16,18 @@ import { classifyUserIntent } from '../utils/intent-classifier.ts';
 import { detectPromptLanguage, type PromptLanguage, type SubtitleLanguage } from '../utils/language-detector.ts';
 import {
   AUTH_SESSION_COOKIE_NAME,
+  isUnverifiedOwnerSession,
   verifyRequestAuthUser,
   type VerifiedAuthUser,
 } from '../lib/firebase-admin.ts';
 import { getEmailProviderStatus, requestEmailOtp, verifyEmailOtp } from './otp-auth.ts';
 import {
   DEFAULT_PLAN_CATALOG,
-  getPersistenceDiagnostics,
+  getAdminUnlocks,
+  unlockAdminKey,
+  lockAdminKey,
+  resetAdminUnlocks,
+  getPersistenceDiagnosticsAsync,
   getPlanCatalog,
   getPlanById,
   updatePlanInCatalog,
@@ -46,6 +51,7 @@ import {
   getVoiceUsageHistory,
   getDailyChatUsage,
   incrementDailyChatUsage,
+  resolveUserEntitlements,
 } from './db-repository.ts';
 import {
   VOICE_PROVIDER_REGISTRY,
@@ -55,6 +61,18 @@ import {
   streamGeminiPcmAudio,
   getVoiceHealthReport,
 } from './voice-providers.ts';
+import {
+  createStoredPdfDocument,
+  getStoredPdfDocument,
+  isExplicitPdfGenerationRequest,
+  renderUnicodePdfBuffer,
+} from './pdf-generator.ts';
+import {
+  isFeatureUnlockedForCaller,
+  isValidLockKey,
+  PREMIUM_FEATURE_DEFINITIONS,
+  type PremiumFeatureId,
+} from '../utils/feature-locks.ts';
 import {
   getPaymentGatewaysStatus,
   createGatewayOrder,
@@ -217,6 +235,17 @@ const ai = new GoogleGenAI({
   },
 });
 
+// Dedicated v1beta Gemini client for Cloud Neural TTS endpoints
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
 const isGemini4Series = (modelName: string) =>
   modelName === 'gemini-4-hydrogen' ||
   modelName === 'gemini-4-argon' ||
@@ -257,10 +286,10 @@ Support multiple languages natively. Use clear formatting, markdown headers, bol
 
 [CORE CREATOR & DEVELOPER IDENTITY RULES]
 - When and ONLY when the user explicitly asks about who created, developed, made, or owns you (e.g. "Who created you?", "Who developed this AI?", "Who is your developer?", "Tumhe kisne banaya?"):
-  * In English: Respond "I was created by Sachin."
-  * In Hindi/Hinglish: Respond "मुझे सचिन (Sachin) ने बनाया है।"
+  * In English: Respond "I was created by Sachin Kumar."
+  * In Hindi/Hinglish: Respond "मुझे सचिन (Sachin Kumar) ने बनाया है।"
 - ABSOLUTE PROHIBITION ON AUTOMATIC CREATOR BRANDING:
-  * NEVER automatically append "Created by Sachin", "Developed by Sachin", or any creator signature to normal answers.
+  * NEVER automatically append "Created by Sachin Kumar", "Developed by Sachin Kumar", or any creator signature to normal answers.
   * Do NOT include creator information in every response, voice output, or chat message.
   * For EVERY other question, respond directly according to the user's actual request without mentioning Sachin, branding, or signatures.
 
@@ -410,8 +439,10 @@ app.get('/api/test-gemini', async (req, res) => {
   }
 });
 
-app.post('/api/quota/config', (req, res) => {
-  const { dailyLimit } = req.body;
+app.post('/api/quota/config', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  const { dailyLimit } = req.body || {};
   if (typeof dailyLimit === 'number') {
     quotaManager.setDailyLimit(dailyLimit);
   }
@@ -738,6 +769,13 @@ app.get('/api/auth/session', async (req, res) => {
         user: null,
       });
     }
+    const ownerVerificationRequired = isUnverifiedOwnerSession({
+      email: authUser.email,
+      emailVerified: authUser.emailVerified,
+      authMethod: authUser.authMethod,
+    });
+    const isAdminUser = Boolean(authUser.isAdmin);
+    const billingState = await getOrInitUserBillingState(authUser.uid, authUser.email, isAdminUser).catch(() => null);
     return res.json({
       success: true,
       authenticated: true,
@@ -746,8 +784,11 @@ app.get('/api/auth/session', async (req, res) => {
         email: authUser.email,
         name: authUser.name,
         emailVerified: authUser.emailVerified,
-        isAdmin: Boolean(authUser.isAdmin),
+        isAdmin: isAdminUser,
         authMethod: authUser.authMethod,
+        unlockedPlans: billingState?.entitlements?.unlockedPlans || [],
+        unlockedFeatures: billingState?.entitlements?.unlockedFeatures || [],
+        ...(ownerVerificationRequired ? { ownerVerificationRequired: true } : {}),
       },
     });
   } catch (err: any) {
@@ -859,18 +900,22 @@ app.get('/api/subscription/status', async (req, res) => {
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     if (!authUser) {
       const now = Date.now();
-      const dailyUsage = await getDailyChatUsage(usageIdentity, 'free');
+      const dailyUsage = await getDailyChatUsage(usageIdentity, 'free', false);
+      const entitlements = resolveUserEntitlements('free', false, plansMap.free);
       return res.json({
         success: true,
         authenticated: false,
         isAdmin: false,
+        isOwnerUnlimited: false,
         user: null,
+        entitlements,
         subscription: {
           userId: 'guest',
           plan: 'free',
           status: 'active',
           interval: 'monthly',
           gateway: 'system',
+          isOwnerUnlimited: false,
           startDateMs: now,
           expiryDateMs: now + 30 * 86400 * 1000,
           renewalDate: new Date(now + 30 * 86400 * 1000).toISOString().split('T')[0],
@@ -880,6 +925,7 @@ app.get('/api/subscription/status', async (req, res) => {
           userId: 'guest',
           balance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
           monthlyAllowance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
+          isUnlimited: false,
           totalSpent: 0,
           voiceSecondsUsed: 0,
           updatedAt: now,
@@ -890,26 +936,32 @@ app.get('/api/subscription/status', async (req, res) => {
       });
     }
 
-    const { subscription, credits } = await getOrInitUserBillingState(
+    const isOwnerAdmin = Boolean(authUser.isAdmin);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(
       authUser.uid,
       authUser.email,
-      authUser.isAdmin
+      isOwnerAdmin
     );
-    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan, isOwnerAdmin);
     res.json({
       success: true,
       authenticated: true,
-      isAdmin: Boolean(authUser.isAdmin),
+      isAdmin: isOwnerAdmin,
+      isOwnerUnlimited: false,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
       user: {
         uid: authUser.uid,
         email: authUser.email,
         name: authUser.name,
         emailVerified: authUser.emailVerified,
-        isAdmin: Boolean(authUser.isAdmin),
+        isAdmin: isOwnerAdmin,
         authMethod: authUser.authMethod,
       },
+      entitlements,
       subscription: {
         ...subscription,
+        isOwnerUnlimited: false,
         renewalDate: new Date(subscription.expiryDateMs).toISOString().split('T')[0],
       },
       credits,
@@ -926,20 +978,26 @@ app.get('/api/usage/daily', async (req, res) => {
   try {
     const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
+    const isOwnerAdmin = Boolean(authUser?.isAdmin);
     let planId: PlanTier = 'free';
+    let entitlements = resolveUserEntitlements('free', false);
     if (authUser) {
-      const { subscription } = await getOrInitUserBillingState(
+      const billing = await getOrInitUserBillingState(
         authUser.uid,
         authUser.email,
-        authUser.isAdmin
+        isOwnerAdmin
       );
-      planId = subscription.plan;
+      planId = billing.subscription.plan;
+      entitlements = billing.entitlements;
     }
-    const dailyUsage = await getDailyChatUsage(usageIdentity, planId);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, planId, isOwnerAdmin);
     res.json({
       success: true,
       authenticated: Boolean(authUser),
+      isAdmin: isOwnerAdmin,
+      isOwnerUnlimited: false,
       plan: planId,
+      entitlements,
       dailyUsage,
     });
   } catch (err: any) {
@@ -953,18 +1011,32 @@ app.get('/api/credits', async (req, res) => {
     return res.json({
       success: true,
       authenticated: false,
+      isOwnerUnlimited: false,
+      entitlements: resolveUserEntitlements('free', false),
       credits: {
         userId: 'guest',
         balance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
         monthlyAllowance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
+        isUnlimited: false,
         totalSpent: 0,
         voiceSecondsUsed: 0,
         updatedAt: Date.now(),
       },
     });
   }
-  const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin);
-  res.json({ success: true, authenticated: true, credits });
+  const isOwnerAdmin = Boolean(authUser.isAdmin);
+  const { credits, entitlements } = await getOrInitUserBillingState(
+    authUser.uid,
+    authUser.email,
+    isOwnerAdmin
+  );
+  res.json({
+    success: true,
+    authenticated: true,
+    isOwnerUnlimited: false,
+    entitlements,
+    credits,
+  });
 });
 
 app.get('/api/transactions', async (req, res) => {
@@ -982,6 +1054,15 @@ app.get('/api/transactions', async (req, res) => {
 app.post('/api/payment/create-order', async (req, res) => {
   const authUser = await requireAuthUser(req, res);
   if (!authUser) return;
+
+  if (authUser.isAdmin) {
+    return res.status(400).json({
+      error:
+        'Verified Admin accounts unlock individual plans directly via Click to Unlock without payment or checkout.',
+      code: 'ADMIN_USE_UNLOCK',
+      bypassPayment: true,
+    });
+  }
 
   try {
     const {
@@ -1317,7 +1398,14 @@ app.post('/api/payment/cancel', async (req, res) => {
       return res.json({ success: true, orderId, status: 'cancelled' });
     }
 
-    const updatedSub = await cancelUserSubscription(authUser.uid);
+    if (authUser.isAdmin) {
+      return res.status(400).json({
+        error: 'Verified Admin accounts do not use paid subscription billing renewals.',
+        code: 'ADMIN_USE_UNLOCK',
+      });
+    }
+
+    const updatedSub = await cancelUserSubscription(authUser.uid, Boolean(authUser.isAdmin));
     res.json({
       success: true,
       message: 'Subscription renewal cancelled cleanly.',
@@ -1477,12 +1565,14 @@ app.get('/api/admin/overview', async (req, res) => {
   const admin = await requireAdminUser(req, res);
   if (!admin) return;
   try {
-    const [plans, voiceProviders, voiceAvail, audit, voiceHistory] = await Promise.all([
+    const [plans, voiceProviders, voiceAvail, audit, voiceHistory, persistence, adminUnlocks] = await Promise.all([
       getPlanCatalog(),
       getVoiceProvidersStatus(),
       getAvailableVoiceModels(),
       getAdminPaymentAudit(),
       getVoiceUsageHistory(undefined, 60),
+      getPersistenceDiagnosticsAsync(),
+      getAdminUnlocks(admin.uid),
     ]);
     res.json({
       success: true,
@@ -1492,7 +1582,8 @@ app.get('/api/admin/overview', async (req, res) => {
       activeVoiceModels: voiceAvail.models,
       audit,
       voiceHistory,
-      persistence: getPersistenceDiagnostics(),
+      persistence,
+      adminUnlocks,
       quota: {
         metrics: quotaManager.getMetrics(),
         resetEstimate: quotaManager.getResetEstimate(),
@@ -1500,6 +1591,73 @@ app.get('/api/admin/overview', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to load admin overview' });
+  }
+});
+
+app.post('/api/admin/unlock-feature', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const { key } = req.body || {};
+    if (!isValidLockKey(key)) {
+      return res.status(400).json({ error: 'Invalid plan or feature lock key.', code: 'INVALID_LOCK_KEY' });
+    }
+    await unlockAdminKey(admin.uid, key);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      unlockedKey: key,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
+      subscription,
+      credits,
+      entitlements,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to unlock feature' });
+  }
+});
+
+app.post('/api/admin/lock-feature', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const { key } = req.body || {};
+    if (!isValidLockKey(key)) {
+      return res.status(400).json({ error: 'Invalid plan or feature lock key.', code: 'INVALID_LOCK_KEY' });
+    }
+    await lockAdminKey(admin.uid, key);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      lockedKey: key,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
+      subscription,
+      credits,
+      entitlements,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to lock feature' });
+  }
+});
+
+app.post('/api/admin/reset-unlocks', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    await resetAdminUnlocks(admin.uid);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      unlockedPlans: [],
+      unlockedFeatures: [],
+      subscription,
+      credits,
+      entitlements,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to reset admin unlocks' });
   }
 });
 
@@ -1610,6 +1768,84 @@ app.get('/api/admin/transactions', async (req, res) => {
   if (!admin) return;
   const audit = await getAdminPaymentAudit();
   res.json({ success: true, transactions: audit.transactions, orders: audit.orders, webhooks: audit.webhooks });
+});
+
+// 9. Unicode PDF Generation & Owner-Scoped Downloads (Hindi Devanagari + English)
+async function resolvePdfCallerOwnerId(req: express.Request): Promise<string | null> {
+  const authUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+  if (authUser?.uid) return authUser.uid;
+  const rawSess = req.headers['x-kyron-session-id'];
+  const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
+  if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
+    return `session:${sess}`;
+  }
+  return null;
+}
+
+app.post('/api/pdf/generate', async (req, res) => {
+  const ownerId = await resolvePdfCallerOwnerId(req);
+  if (!ownerId) {
+    return res.status(401).json({
+      error: 'Authentication or active workspace session required to generate a PDF.',
+      code: 'AUTH_REQUIRED',
+    });
+  }
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 140) : 'KYRON AI Document';
+    const subtitle = typeof body.subtitle === 'string' ? body.subtitle.trim().slice(0, 180) : undefined;
+    const content = typeof body.content === 'string' ? body.content : '';
+    const fileName = typeof body.fileName === 'string' ? body.fileName : title;
+    if (!content.trim()) {
+      return res.status(400).json({ error: 'Document content is required to generate a PDF.', code: 'INVALID_REQUEST' });
+    }
+
+    const format = req.query.format === 'binary' || body.format === 'binary' ? 'binary' : 'json';
+    if (format === 'binary') {
+      const buffer = await renderUnicodePdfBuffer({
+        title,
+        subtitle,
+        markdownContent: content,
+      });
+      const safeName = `${fileName.replace(/\.pdf$/i, '').replace(/[^\w\-\s\u0900-\u097F]+/g, '').trim() || 'kyron-document'}.pdf`;
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeName)}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(buffer);
+    }
+
+    const { artifact } = await createStoredPdfDocument({
+      ownerId,
+      title,
+      subtitle,
+      markdownContent: content,
+      fileName,
+    });
+    return res.status(201).json({ success: true, pdf: artifact });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate Unicode PDF.' });
+  }
+});
+
+app.get('/api/pdf/:pdfId', async (req, res) => {
+  const callerOwnerId = await resolvePdfCallerOwnerId(req);
+  if (!callerOwnerId) {
+    return res.status(401).json({
+      error: 'Authentication or active workspace session required to download PDF.',
+      code: 'AUTH_REQUIRED',
+    });
+  }
+  const record = getStoredPdfDocument(String(req.params.pdfId || ''));
+  if (!record) {
+    return res.status(404).json({ error: 'PDF document not found or expired.', code: 'PDF_NOT_FOUND' });
+  }
+  if (record.ownerId !== callerOwnerId) {
+    return res.status(403).json({ error: 'Access denied to this PDF document.', code: 'PDF_FORBIDDEN' });
+  }
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(record.fileName)}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.send(record.buffer);
 });
 
 /**
@@ -1940,6 +2176,82 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
+    // Server-authoritative caller, entitlement & daily usage check BEFORE opening SSE stream
+    let memoryCallerUid: string | null = null;
+    const verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+    if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
+    if (!memoryCallerUid) {
+      const rawSess = req.headers['x-kyron-session-id'];
+      const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
+      if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
+        memoryCallerUid = `session:${sess}`;
+      }
+    }
+    const callerIsAdmin = Boolean(verifiedAuthUser?.isAdmin);
+    const usageIdentity = resolveDailyUsageIdentity(req, verifiedAuthUser?.uid);
+    let callerPlan: PlanTier = 'free';
+    let callerEntitlements = resolveUserEntitlements('free', false);
+    if (verifiedAuthUser) {
+      const billing = await getOrInitUserBillingState(
+        verifiedAuthUser.uid,
+        verifiedAuthUser.email,
+        callerIsAdmin
+      ).catch(() => null);
+      if (billing?.subscription?.plan) {
+        callerPlan = billing.subscription.plan;
+      }
+      if (billing?.entitlements) {
+        callerEntitlements = billing.entitlements;
+      }
+    }
+
+    if (mode === 'research') {
+      const hasResearch = isFeatureUnlockedForCaller({
+        featureId: 'research_mode',
+        isAdmin: callerIsAdmin,
+        currentPlan: callerPlan,
+        unlockedFeatures: callerEntitlements.unlockedFeatures,
+      });
+      if (!hasResearch) {
+        return res.status(403).json({
+          error: callerIsAdmin
+            ? 'Deep Research Mode is locked. Click to Unlock it from the mode selector.'
+            : 'Deep Research Mode requires a Pro plan or higher.',
+          code: 'FEATURE_LOCKED',
+          lockedKey: 'feature:research_mode',
+        });
+      }
+    }
+
+    if (mode === 'deep-reasoning') {
+      const hasReasoning = isFeatureUnlockedForCaller({
+        featureId: 'deep_reasoning',
+        isAdmin: callerIsAdmin,
+        currentPlan: callerPlan,
+        unlockedFeatures: callerEntitlements.unlockedFeatures,
+      });
+      if (!hasReasoning) {
+        return res.status(403).json({
+          error: callerIsAdmin
+            ? 'Deep Reasoning Mode is locked. Click to Unlock it from the mode selector.'
+            : 'Deep Reasoning Mode requires a Basic plan or higher.',
+          code: 'FEATURE_LOCKED',
+          lockedKey: 'feature:deep_reasoning',
+        });
+      }
+    }
+
+    if (!callerIsAdmin) {
+      const currentDaily = await getDailyChatUsage(usageIdentity, callerPlan, false);
+      if (!currentDaily.isUnlimited && currentDaily.limit > 0 && currentDaily.used >= currentDaily.limit) {
+        return res.status(429).json({
+          error: `Daily AI message limit (${currentDaily.limit}) reached for your ${callerPlan} plan. Upgrade your plan or wait until Midnight UTC reset.`,
+          code: 'DAILY_LIMIT_EXCEEDED',
+          dailyUsage: currentDaily,
+        });
+      }
+    }
+
     // Set low-latency SSE headers, disabling reverse proxy buffering
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1949,36 +2261,12 @@ app.post('/api/chat', async (req, res) => {
       (res as any).flushHeaders();
     }
 
-    // Optional Persistent Personal Memory caller resolution & server-authoritative usage tracking
-    let memoryCallerUid: string | null = null;
-    let verifiedAuthUser: VerifiedAuthUser | null = null;
-    verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
-    if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
-    if (!memoryCallerUid) {
-      const rawSess = req.headers['x-kyron-session-id'];
-      const sess = typeof rawSess === 'string' ? rawSess.trim() : '';
-      if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
-        memoryCallerUid = `session:${sess}`;
-      }
-    }
-    const usageIdentity = resolveDailyUsageIdentity(req, verifiedAuthUser?.uid);
-    let callerPlan: PlanTier = 'free';
-    if (verifiedAuthUser) {
-      const billing = await getOrInitUserBillingState(
-        verifiedAuthUser.uid,
-        verifiedAuthUser.email,
-        verifiedAuthUser.isAdmin
-      ).catch(() => null);
-      if (billing?.subscription?.plan) {
-        callerPlan = billing.subscription.plan;
-      }
-    }
     let usageIncrementedForTurn = false;
     const recordAndEmitDailyUsageOnce = async () => {
       if (usageIncrementedForTurn || res.writableEnded) return;
       usageIncrementedForTurn = true;
       try {
-        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan);
+        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin);
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify({ type: 'usage', dailyUsage })}\n\n`);
         }
@@ -2121,6 +2409,12 @@ app.post('/api/chat', async (req, res) => {
     let effectiveSystemPrompt = customSystemPrompt || DEFAULT_MASTER_SYSTEM_PROMPT;
     if (memoryLookup.promptBlock) {
       effectiveSystemPrompt = `${memoryLookup.promptBlock}\n\n${effectiveSystemPrompt}`;
+    }
+
+    if (isExplicitPdfGenerationRequest(userPromptRaw)) {
+      effectiveSystemPrompt += `\n\n[UNICODE PDF DOCUMENT GENERATION ACTIVE]
+The KYRON AI server automatically compiles your complete Markdown response into a downloadable Unicode PDF file (with full English and Hindi Devanagari support).
+Write well-structured Markdown content (headings, lists, tables, and explanations) directly in the requested language. NEVER claim you cannot generate or export PDF files.`;
     }
 
     // Strict relevance: Only reference Hard Work or Smart Work when explicitly requested by the user
@@ -2503,7 +2797,7 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
 
       if (altSuccess) {
         // Persist server daily chat usage cleanly even when alternative provider handled the turn
-        await incrementDailyChatUsage(usageIdentity, callerPlan).catch(() => {});
+        await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin).catch(() => {});
         return; // Streamed successfully via alternative engine
       }
 
@@ -2612,6 +2906,26 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
       }
     }
 
+    if (accumulatedFullText && isExplicitPdfGenerationRequest(userPromptRaw) && isClientConnected && memoryCallerUid) {
+      try {
+        const cleanTitle = userPromptRaw
+          .replace(/\b(create|generate|make|export|save|prepare|download|write|build|pdf|file|a|an|for|me|of|in)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const { artifact } = await createStoredPdfDocument({
+          ownerId: memoryCallerUid,
+          title: cleanTitle ? cleanTitle.slice(0, 80) : 'KYRON AI Document',
+          subtitle: 'Generated by KYRON AI',
+          markdownContent: accumulatedFullText,
+        });
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'pdf_artifact', pdfArtifact: artifact })}\n\n`);
+        }
+      } catch (pdfErr) {
+        console.warn('Auto PDF generation warning:', pdfErr);
+      }
+    }
+
     await recordAndEmitDailyUsageOnce();
 
     if (!res.writableEnded) {
@@ -2664,13 +2978,59 @@ const STYLE_PROMPT_ENHANCERS: Record<string, string> = {
   advertising: 'award-winning corporate advertising creative, billboard clarity, pristine commercial aesthetic, elegant visual hierarchy',
 };
 
+async function requireFeatureUnlocked(
+  req: express.Request,
+  res: express.Response,
+  featureId: PremiumFeatureId
+): Promise<{
+  authUser: VerifiedAuthUser | null;
+  isAdmin: boolean;
+  plan: PlanTier;
+  entitlements: ReturnType<typeof resolveUserEntitlements>;
+} | null> {
+  const authUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+  const isAdmin = Boolean(authUser?.isAdmin);
+  let plan: PlanTier = 'free';
+  let entitlements = resolveUserEntitlements('free', false);
+  if (authUser) {
+    const billing = await getOrInitUserBillingState(authUser.uid, authUser.email, isAdmin).catch(() => null);
+    if (billing) {
+      plan = billing.subscription.plan;
+      entitlements = billing.entitlements;
+    }
+  }
+  const unlocked = isFeatureUnlockedForCaller({
+    featureId,
+    isAdmin,
+    currentPlan: plan,
+    unlockedFeatures: entitlements.unlockedFeatures,
+  });
+  if (!unlocked) {
+    const def = PREMIUM_FEATURE_DEFINITIONS[featureId];
+    res.status(403).json({
+      error: isAdmin
+        ? `${def.label} is locked. Click to Unlock (${def.key}) to enable this feature.`
+        : `${def.label} requires the ${def.minimumNormalPlan.toUpperCase()} plan or higher.`,
+      code: 'FEATURE_LOCKED',
+      lockedKey: def.key,
+      featureId,
+      isAdmin,
+    });
+    return null;
+  }
+  return { authUser, isAdmin, plan, entitlements };
+}
+
 // Intelligent AI Prompt Enhancement API (ChatGPT / DALL-E 3 / Flux prompt engineering)
 app.post('/api/enhance-prompt', async (req, res) => {
+  const safeBody = req.body && typeof req.body === 'object' ? req.body : {};
   try {
-    const { prompt, style = 'photorealistic', aspectRatio = '1:1' } = req.body;
-    if (!prompt || typeof prompt !== 'string') {
-      return res.status(400).json({ error: 'Prompt is required' });
+    const { prompt, style = 'photorealistic', aspectRatio = '1:1' } = safeBody;
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'Prompt is required', code: 'PROMPT_REQUIRED' });
     }
+    const access = await requireFeatureUnlocked(req, res, 'image_studio');
+    if (!access) return;
 
     const systemPrompt = `You are an elite Prompt Engineer for state-of-the-art AI image generation models (DALL-E 3, Midjourney v6, Flux.1 Pro, SANA).
 Your job is to transform user concepts into breathtaking, high-fidelity, photorealistic image generation prompts comparable to ChatGPT DALL-E 3 master prompts.
@@ -2737,9 +3097,13 @@ Return strictly valid JSON with this format:
     });
   } catch (err: any) {
     console.error('Prompt enhancement route error:', err);
+    const fallbackPrompt = typeof safeBody.prompt === 'string' ? safeBody.prompt.trim() : '';
+    if (!fallbackPrompt) {
+      return res.status(400).json({ error: 'Prompt is required', code: 'PROMPT_REQUIRED' });
+    }
     res.json({
-      originalPrompt: req.body.prompt,
-      enhancedPrompt: `${req.body.prompt}, award-winning photorealistic photograph, Hasselblad 8k, natural volumetric lighting, ultra-detailed textures, sharp focus`,
+      originalPrompt: fallbackPrompt,
+      enhancedPrompt: `${fallbackPrompt}, award-winning photorealistic photograph, Hasselblad 8k, natural volumetric lighting, ultra-detailed textures, sharp focus`,
       negativePrompt: 'blurry, deformed, bad anatomy, plastic skin, watermark',
       cameraSettings: '85mm lens, natural lighting',
       styleSummary: 'Enhanced Photography',
@@ -2747,28 +3111,41 @@ Return strictly valid JSON with this format:
   }
 });
 
-// Cache whether the current API key has quota for native gemini-3.1-flash-lite-image
-let geminiImageQuotaExhausted = false;
+// Timed cooldown when native Gemini image generation returns transient quota / scope errors
+let geminiImageCooldownUntil = 0;
 
-// Professional AI Image Generation API (DALL-E 3 / Flux.1 / SANA quality)
+// Professional AI Image Generation API (Gemini Native Image + Flux.1 / SANA fallback)
 app.post('/api/generate-image', async (req, res) => {
   try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
     const {
       prompt,
       aspectRatio = '1:1',
       style = 'photorealistic',
       negativePrompt = '',
-      quality = '2K',
+      quality = '1K',
       seed = Math.floor(Math.random() * 10000000),
-      enhanceWithAi = true,
-    } = req.body;
+    } = body;
 
-    if (!prompt || typeof prompt !== 'string') {
-      return res.status(400).json({ error: 'A prompt is required to generate an image' });
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({
+        error: 'A prompt is required to generate an image',
+        code: 'PROMPT_REQUIRED',
+      });
     }
 
+    const studioAccess = await requireFeatureUnlocked(req, res, 'image_studio');
+    if (!studioAccess) return;
+
+    if (quality === '2K' || quality === '4K') {
+      const uhdAccess = await requireFeatureUnlocked(req, res, 'image_4k');
+      if (!uhdAccess) return;
+    }
+
+    const entitlements = studioAccess.entitlements;
+
     let finalPrompt = prompt.trim();
-    let finalNegativePrompt = negativePrompt.trim();
+    let finalNegativePrompt = typeof negativePrompt === 'string' ? negativePrompt.trim() : '';
 
     // Default negative prompt for flawless anatomy and cinematic lighting
     if (!finalNegativePrompt) {
@@ -2802,57 +3179,73 @@ app.post('/api/generate-image', async (req, res) => {
     let descriptionText = '';
     let activeEngine = 'Flux.1 Pro / SANA Deep Diffusion Engine';
 
-    // Tier 1: Try native Gemini image model if paid key has active quota
-    if (process.env.GEMINI_API_KEY && !geminiImageQuotaExhausted) {
-      try {
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini image generation timeout')), 22000)
-        );
+    // Tier 1: Try native Gemini image model (Nano Banana 2.1 for 2K/4K, Flash-Lite Image otherwise)
+    if (process.env.GEMINI_API_KEY && Date.now() >= geminiImageCooldownUntil) {
+      const candidateImageModels =
+        quality === '4K' || quality === '2K'
+          ? ['gemini-nano-banana-2.1', 'gemini-3.1-flash-lite-image']
+          : ['gemini-3.1-flash-lite-image'];
 
-        const geminiPromise = ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite-image',
-          contents: {
-            parts: [{ text: finalPrompt }],
-          },
-          config: {
-            imageConfig: {
-              aspectRatio: aspectRatio as any,
+      for (const imgModel of candidateImageModels) {
+        try {
+          const timeoutPromise = new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini image generation timeout')), 22000)
+          );
+
+          const imageConfig: Record<string, any> = {
+            aspectRatio: aspectRatio as any,
+          };
+          if (imgModel === 'gemini-nano-banana-2.1' && (quality === '2K' || quality === '4K')) {
+            imageConfig.imageSize = quality;
+          }
+
+          const geminiPromise = ai.models.generateContent({
+            model: imgModel,
+            contents: {
+              parts: [{ text: finalPrompt }],
             },
-          },
-        });
+            config: {
+              imageConfig,
+            },
+          });
 
-        const response: any = await Promise.race([geminiPromise, timeoutPromise]);
-        const candidate = response.candidates?.[0];
-        if (candidate?.content?.parts) {
-          for (const part of candidate.content.parts) {
-            if (part.inlineData?.data) {
-              const mimeType = part.inlineData.mimeType || 'image/png';
-              imageUrl = `data:${mimeType};base64,${part.inlineData.data}`;
-              descriptionText = `Native Gemini Image Engine generation for: "${prompt}"`;
-              activeEngine = 'Gemini 3.1 Flash-Lite Image';
-              break;
-            } else if (part.text) {
-              descriptionText += part.text;
+          const response: any = await Promise.race([geminiPromise, timeoutPromise]);
+          const candidate = response.candidates?.[0];
+          if (candidate?.content?.parts) {
+            for (const part of candidate.content.parts) {
+              if (part.inlineData?.data) {
+                const mimeType = part.inlineData.mimeType || 'image/png';
+                imageUrl = `data:${mimeType};base64,${part.inlineData.data}`;
+                descriptionText = `Native Gemini Image Engine generation for: "${prompt.trim()}"`;
+                activeEngine =
+                  imgModel === 'gemini-nano-banana-2.1'
+                    ? 'Gemini Nano Banana 2.1'
+                    : 'Gemini 3.1 Flash-Lite Image';
+                break;
+              } else if (part.text) {
+                descriptionText += part.text;
+              }
             }
           }
-        }
-      } catch (geminiImgErr: any) {
-        if (
-          geminiImgErr?.message?.includes('429') ||
-          geminiImgErr?.message?.includes('403') ||
-          geminiImgErr?.message?.includes('quota') ||
-          geminiImgErr?.message?.includes('RESOURCE_EXHAUSTED') ||
-          geminiImgErr?.message?.includes('SCOPE_INSUFFICIENT')
-        ) {
-          geminiImageQuotaExhausted = true;
-          console.log('Gemini native image model requires paid API key. Routing to high-definition Flux.1/SANA deep diffusion model.');
-        } else {
-          console.warn('Gemini image model attempt:', geminiImgErr.message);
+          if (imageUrl) break;
+        } catch (geminiImgErr: any) {
+          const msg = geminiImgErr?.message || '';
+          if (msg.includes('403') || msg.includes('SCOPE_INSUFFICIENT')) {
+            geminiImageCooldownUntil = Date.now() + 10 * 60_000;
+            console.log('Gemini native image model requires paid/scoped API key. Routing to Flux.1/SANA diffusion.');
+            break;
+          } else if (msg.includes('429') || msg.includes('quota') || msg.includes('RESOURCE_EXHAUSTED')) {
+            geminiImageCooldownUntil = Date.now() + 60_000;
+            console.warn(`Gemini image quota cooldown on ${imgModel}; falling back cleanly.`);
+            break;
+          } else {
+            console.warn(`Gemini image model (${imgModel}) attempt:`, msg);
+          }
         }
       }
     }
 
-    // Tier 2: Real high-resolution deep diffusion engine (Flux.1 / SANA 4K architecture)
+    // Tier 2: High-resolution deep diffusion engine fallback (strictly verifies image/* MIME)
     if (!imageUrl) {
       const diffusionModels = ['flux', 'turbo'];
       for (const diffModel of diffusionModels) {
@@ -2864,7 +3257,7 @@ app.post('/api/generate-image', async (req, res) => {
           }
 
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 12000);
+          const timeoutId = setTimeout(() => controller.abort(), 14000);
 
           const imgFetch = await fetch(generativeUrl, {
             signal: controller.signal,
@@ -2875,13 +3268,16 @@ app.post('/api/generate-image', async (req, res) => {
           clearTimeout(timeoutId);
 
           if (imgFetch.ok) {
+            const rawMime = (imgFetch.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
             const arrayBuffer = await imgFetch.arrayBuffer();
-            const base64 = Buffer.from(arrayBuffer).toString('base64');
-            const mime = imgFetch.headers.get('content-type') || 'image/jpeg';
-            imageUrl = `data:${mime};base64,${base64}`;
-            descriptionText = `High-definition ${style} generation rendered with ${diffModel.toUpperCase()} at ${width}x${height}px`;
-            activeEngine = `${diffModel.toUpperCase()} Deep Diffusion Engine (DALL-E 3 Grade)`;
-            break;
+            if (rawMime.startsWith('image/') && arrayBuffer.byteLength > 256) {
+              const base64 = Buffer.from(arrayBuffer).toString('base64');
+              imageUrl = `data:${rawMime};base64,${base64}`;
+              descriptionText = `High-definition ${style} generation rendered with ${diffModel.toUpperCase()} at ${width}x${height}px`;
+              activeEngine = `${diffModel.toUpperCase()} Deep Diffusion Engine`;
+              break;
+            }
+            console.warn(`Diffusion model ${diffModel} returned non-image response (${rawMime}, ${arrayBuffer.byteLength} bytes)`);
           } else {
             console.warn(`Diffusion model ${diffModel} returned status ${imgFetch.status}`);
           }
@@ -2893,13 +3289,14 @@ app.post('/api/generate-image', async (req, res) => {
 
     if (!imageUrl) {
       return res.status(502).json({
-        error: 'Unable to render image at this moment because the upstream image engine is temporarily busy. Please retry in a few seconds.',
+        error: 'Unable to render image right now because the upstream image engine is temporarily busy or unavailable. Please retry in a few seconds.',
+        code: 'IMAGE_UPSTREAM_UNAVAILABLE',
       });
     }
 
     res.json({
       imageUrl,
-      prompt,
+      prompt: prompt.trim(),
       enhancedPrompt: finalPrompt,
       negativePrompt: finalNegativePrompt,
       aspectRatio,
@@ -2909,49 +3306,62 @@ app.post('/api/generate-image', async (req, res) => {
       height,
       seed,
       engine: activeEngine,
-      description: descriptionText || `Image created for "${prompt}"`,
+      description: descriptionText || `Image created for "${prompt.trim()}"`,
+      entitlements,
     });
   } catch (err: any) {
     console.error('Image generation route error:', err);
-    res.status(500).json({ error: err.message || 'Failed to generate image' });
+    res.status(500).json({ error: err.message || 'Failed to generate image', code: 'IMAGE_GENERATION_FAILED' });
   }
 });
 
 // Image Editing, Inpainting & Background Removal API
 app.post('/api/edit-image', async (req, res) => {
   try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
     const {
       image, // base64 data URL
       instruction,
       action = 'edit', // 'edit' | 'remove_background' | 'replace_background' | 'upscale' | 'style_transfer'
       style = 'photorealistic',
-      aspectRatio = '1:1',
-    } = req.body;
+    } = body;
 
-    if (!image) {
-      return res.status(400).json({ error: 'Source image is required for editing' });
+    if (!image || typeof image !== 'string') {
+      return res.status(400).json({ error: 'Source image is required for editing', code: 'IMAGE_REQUIRED' });
     }
 
-    const editPrompt = instruction || (
-      action === 'remove_background' ? 'Remove background completely, isolate subject on clean white background' :
-      action === 'replace_background' ? 'Replace the background with cinematic modern aesthetic' :
-      action === 'upscale' ? 'High-definition 4K enhancement, restore details, sharp focus' :
-      'Edit this image with enhanced artistic details'
-    );
+    const mimeMatch = image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!mimeMatch || !mimeMatch[2]) {
+      return res.status(400).json({
+        error: 'Source image must be a valid base64 image data URL.',
+        code: 'INVALID_IMAGE_DATA',
+      });
+    }
+
+    const editAccess = await requireFeatureUnlocked(req, res, 'image_studio');
+    if (!editAccess) return;
+
+    const mimeType = mimeMatch[1];
+    const base64Data = mimeMatch[2];
+
+    const editPrompt =
+      (typeof instruction === 'string' && instruction.trim()) ||
+      (action === 'remove_background'
+        ? 'Remove background completely, isolate subject on clean white background'
+        : action === 'replace_background'
+        ? 'Replace the background with cinematic modern aesthetic'
+        : action === 'upscale'
+        ? 'High-definition 4K enhancement, restore details, sharp focus'
+        : 'Edit this image with enhanced artistic details');
 
     let editedImageUrl: string | null = null;
     let descriptionText = '';
 
-    // Extract base64 payload
-    const mimeMatch = image.match(/^data:([^;]+);base64,/);
-    const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
-    const base64Data = image.replace(/^data:[^;]+;base64,/, '');
-
-    // Tier 1: Gemini 3.1 Flash Lite Image edit
-    if (process.env.GEMINI_API_KEY && !geminiImageQuotaExhausted) {
+    // Tier 1: Gemini native image edit
+    if (process.env.GEMINI_API_KEY && Date.now() >= geminiImageCooldownUntil) {
       try {
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini image edit timeout')), 4500)
+          setTimeout(() => reject(new Error('Gemini image edit timeout')), 15000)
         );
 
         const geminiPromise = ai.models.generateContent({
@@ -2986,11 +3396,15 @@ app.post('/api/edit-image', async (req, res) => {
           }
         }
       } catch (geminiEditErr: any) {
-        console.warn('Gemini image edit fallback:', geminiEditErr.message);
+        const msg = geminiEditErr?.message || '';
+        if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+          geminiImageCooldownUntil = Date.now() + 60_000;
+        }
+        console.warn('Gemini image edit fallback:', msg);
       }
     }
 
-    // Tier 2: Neural image transformation
+    // Tier 2: Neural image transformation fallback (strictly checks image/* MIME)
     if (!editedImageUrl) {
       try {
         const seed = Math.floor(Math.random() * 10000000);
@@ -2998,26 +3412,29 @@ app.post('/api/edit-image', async (req, res) => {
         const generativeUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=768&height=768&nologo=true&seed=${seed}`;
 
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 9000);
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
         const imgFetch = await fetch(generativeUrl, { signal: controller.signal });
         clearTimeout(timeoutId);
 
         if (imgFetch.ok) {
+          const rawMime = (imgFetch.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
           const arrayBuffer = await imgFetch.arrayBuffer();
-          const base64 = Buffer.from(arrayBuffer).toString('base64');
-          const mime = imgFetch.headers.get('content-type') || 'image/jpeg';
-          editedImageUrl = `data:${mime};base64,${base64}`;
-          descriptionText = `AI transformation applied: "${editPrompt}"`;
+          if (rawMime.startsWith('image/') && arrayBuffer.byteLength > 256) {
+            const base64 = Buffer.from(arrayBuffer).toString('base64');
+            editedImageUrl = `data:${rawMime};base64,${base64}`;
+            descriptionText = `AI transformation applied: "${editPrompt}"`;
+          }
         }
       } catch (fallbackErr: any) {
         console.warn('Neural edit fallback timed out:', fallbackErr.message);
       }
     }
 
-    // Tier 3: Return original with confirmation if upstream failed
     if (!editedImageUrl) {
-      editedImageUrl = image;
-      descriptionText = `Processed image with filter presets: "${editPrompt}"`;
+      return res.status(502).json({
+        error: 'Image editing service is temporarily busy or unavailable. Your original image was not modified. Please retry in a few seconds.',
+        code: 'IMAGE_EDIT_UNAVAILABLE',
+      });
     }
 
     res.json({
@@ -3028,7 +3445,7 @@ app.post('/api/edit-image', async (req, res) => {
     });
   } catch (err: any) {
     console.error('Image edit error:', err);
-    res.status(500).json({ error: err.message || 'Failed to edit image' });
+    res.status(500).json({ error: err.message || 'Failed to edit image', code: 'IMAGE_EDIT_FAILED' });
   }
 });
 
@@ -3044,6 +3461,9 @@ app.post('/api/generate-video-story', async (req, res) => {
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'A prompt is required to generate a video' });
   }
+
+  const videoAccess = await requireFeatureUnlocked(req, res, 'video_studio');
+  if (!videoAccess) return;
 
   const sceneCount = duration <= 3 ? 2 : duration <= 6 ? 3 : 4;
   let storyboard: any = null;
@@ -3230,6 +3650,9 @@ app.post('/api/ai-video-edit-assistant', async (req, res) => {
     return res.status(400).json({ error: 'Instruction is required for AI video editor assistant' });
   }
 
+  const editorAccess = await requireFeatureUnlocked(req, res, 'video_editor');
+  if (!editorAccess) return;
+
   const duration = currentVideo?.duration || 10;
   const currentAspectRatio = currentVideo?.aspectRatio || '16:9';
   let editPlan: any = null;
@@ -3348,6 +3771,9 @@ app.post('/api/multiverse-simulate', async (req, res) => {
     if (!scenarioQuestion || typeof scenarioQuestion !== 'string') {
       return res.status(400).json({ error: 'A scenario or what-if question is required' });
     }
+
+    const mvAccess = await requireFeatureUnlocked(req, res, 'multiverse');
+    if (!mvAccess) return;
 
     const systemPrompt = `You are an elite Theoretical Physicist, Cosmologist, and Multiverse Simulation Engine.
 The user poses a "What If?" alternate reality or physical law divergence scenario.
@@ -3493,6 +3919,9 @@ app.post('/api/multiverse/parallel-query', async (req, res) => {
     if (!prompt || typeof prompt !== 'string') {
       return res.status(400).json({ error: 'Prompt is required for multiverse query' });
     }
+
+    const mvAccess = await requireFeatureUnlocked(req, res, 'multiverse');
+    if (!mvAccess) return;
 
     const AGENT_PROFILES: Record<string, { name: string; role: string; color: string; badge: string; model: string }> = {
       'gemini-3.1-flash-lite': {
@@ -3680,7 +4109,7 @@ app.get('/api/voice/providers', async (_req, res) => {
 app.get('/api/voice/health', async (req, res) => {
   try {
     const probe = req.query.probe === 'true' || req.query.probe === '1';
-    const health = await getVoiceHealthReport(ai, probe);
+    const health = await getVoiceHealthReport(ttsAi, probe);
     res.json({ success: true, ...health });
   } catch (err: any) {
     res.status(500).json({ error: sanitizeErrorForMonitoring(err) || 'Failed to inspect voice provider health' });
@@ -3779,7 +4208,7 @@ app.post('/api/voice/preview', async (req, res) => {
       });
     }
 
-    const result = await synthesizeSpeechWithFailover(ai, {
+    const result = await synthesizeSpeechWithFailover(ttsAi, {
       text: sampleText.slice(0, 260),
       voiceId: resolvedVoiceId,
       provider: matched?.provider || provider,
@@ -3820,9 +4249,7 @@ app.post('/api/voice/preview', async (req, res) => {
     res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
       error: reason,
       reason,
-      publicMessage: cls.is429
-        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
-        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       code: cls.isDailyQuota
         ? 'TTS_QUOTA_EXHAUSTED'
         : cls.is429
@@ -3902,7 +4329,7 @@ app.post('/api/tts', async (req, res) => {
     let synthesisPromise = inFlightTtsRequests.get(cacheKey);
     const joinedExisting = Boolean(synthesisPromise);
     if (!synthesisPromise) {
-      synthesisPromise = synthesizeSpeechWithFailover(ai, {
+      synthesisPromise = synthesizeSpeechWithFailover(ttsAi, {
         text,
         voiceId: requestedVoiceId,
         provider,
@@ -3987,9 +4414,7 @@ app.post('/api/tts', async (req, res) => {
     res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
       error: reason,
       reason,
-      publicMessage: cls.is429
-        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
-        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       code: cls.isDailyQuota
         ? 'TTS_QUOTA_EXHAUSTED'
         : cls.is429
@@ -4133,7 +4558,7 @@ app.post('/api/tts/stream', async (req, res) => {
       const collectedPcmChunks: string[] = [];
 
       try {
-        for await (const evt of streamGeminiPcmAudio(ai, {
+        for await (const evt of streamGeminiPcmAudio(ttsAi, {
           text,
           voiceId: requestedVoice,
           provider: 'gemini',
@@ -4211,7 +4636,7 @@ app.post('/api/tts/stream', async (req, res) => {
     }
 
     // Secondary configured provider synthesis or failover (excludes Gemini when its stream already failed)
-    const result = await synthesizeSpeechWithFailover(ai, {
+    const result = await synthesizeSpeechWithFailover(ttsAi, {
       text,
       voiceId: requestedVoice,
       provider: requestedProv as VoiceProviderId,
@@ -4300,9 +4725,7 @@ app.post('/api/tts/stream', async (req, res) => {
       retryAfterMs: snap.retryAfterMs || cls.retryDelayMs,
       retryUntilIso: snap.retryUntilIso,
       resetEstimate: snap.resetEstimate,
-      publicMessage: cls.is429
-        ? 'Cloud neural voice limit reached — using free Browser Voice automatically.'
-        : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       error: reason,
       reason,
     });
@@ -4888,6 +5311,33 @@ app.all('/api/*', (req, res) => {
     error: `API route not found: ${req.method} ${req.originalUrl}`,
     code: 'API_ROUTE_NOT_FOUND',
   });
+});
+
+// JSON error middleware: prevents Express 4 default HTML error pages on /api/* (e.g. PayloadTooLargeError, invalid JSON)
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  const status = Number(err?.status || err?.statusCode) || 500;
+  if (err?.type === 'entity.too.large' || status === 413) {
+    return res.status(413).json({
+      error: 'Uploaded payload exceeds the maximum allowed size. Try a smaller or compressed image.',
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  }
+  if (err instanceof SyntaxError && status === 400 && 'body' in err) {
+    return res.status(400).json({
+      error: 'Invalid JSON request body.',
+      code: 'INVALID_JSON',
+    });
+  }
+  if (req.originalUrl.startsWith('/api/') || req.path.startsWith('/api/')) {
+    return res.status(status).json({
+      error: err?.message || 'Internal server error',
+      code: err?.code || 'INTERNAL_SERVER_ERROR',
+    });
+  }
+  return next(err);
 });
 
 export default app;

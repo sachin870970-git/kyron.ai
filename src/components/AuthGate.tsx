@@ -172,7 +172,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         {error && (
           <div className="mb-3.5 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs flex items-start gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
-            <span>{error}</span>
+            <span className="whitespace-pre-line leading-relaxed">{error}</span>
           </div>
         )}
 

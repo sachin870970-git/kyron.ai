@@ -127,13 +127,13 @@ export interface ContextCompassState {
   updatedAt: number;
 }
 
-export interface AnswerTransparencyMeta {
-  summary: string;
-  sources: Citation[];
-  assumptions: string[];
-  confidenceLevel: 'verified-search' | 'contextual-synthesis' | 'reasoning-only';
-  confidenceReason: string;
-  verifiedVsSuggestedNote: string;
+export interface PdfArtifact {
+  id: string;
+  title: string;
+  fileName: string;
+  downloadUrl: string;
+  sizeBytes?: number;
+  createdAt: number;
 }
 
 export interface Message {
@@ -146,13 +146,13 @@ export interface Message {
   attachments?: Attachment[];
   citations?: Citation[];
   artifacts?: Artifact[];
+  pdfArtifact?: PdfArtifact;
   imageOutput?: GeneratedImageMeta;
   isStreaming?: boolean;
   error?: string;
   latency?: LatencyMetrics;
   metrics?: LatencyMetrics;
   dualWork?: DualWorkResponse;
-  transparency?: AnswerTransparencyMeta;
   caption?: {
     text: string;
     language: 'english' | 'hindi' | 'hinglish';
@@ -185,6 +185,9 @@ export interface UserSettings {
   contextTurnLimit?: number;
   subtitlesEnabled?: boolean;
   subtitleLanguage?: 'english' | 'hindi' | 'hinglish' | 'auto';
+  notifySound?: boolean;
+  notifyResponses?: boolean;
+  notifyUpdates?: boolean;
 }
 
 export interface UserAccount {
@@ -260,6 +263,24 @@ export interface DailyUsageSummary {
   resetDateUtc: string;
 }
 
+export interface UserEntitlements {
+  tier: PlanTier;
+  isOwnerUnlimited: boolean;
+  allPlansUnlocked: boolean;
+  unlockedPlans?: PlanTier[];
+  unlockedFeatures?: string[];
+  unlimitedAiUsage: boolean;
+  unlimitedCredits: boolean;
+  unlimitedImageGeneration: boolean;
+  unlimitedVoice: boolean;
+  bypassPayment: boolean;
+  maxResolution: string;
+  allow4k: boolean;
+  allow8k: boolean;
+  allowResearchMode: boolean;
+  priorityProcessing: boolean;
+}
+
 export interface SubscriptionState {
   plan: PlanTier;
   interval: BillingInterval;
@@ -267,6 +288,7 @@ export interface SubscriptionState {
   renewalDate: string;
   expiryDateMs?: number;
   gateway?: string;
+  isOwnerUnlimited?: boolean;
   dailyMessagesUsed: number;
   dailyMessagesDate?: string;
   dailyMessageLimit?: number;
@@ -278,6 +300,7 @@ export interface CreditWallet {
   userId: string;
   balance: number;
   monthlyAllowance: number;
+  isUnlimited?: boolean;
   totalSpent: number;
   voiceSecondsUsed: number;
   updatedAt: number;
@@ -344,7 +367,7 @@ export type VoiceProviderId =
   | 'polly';
 
 export type VoiceGender = 'female' | 'male' | 'neutral';
-export type VoiceOutputMode = 'premium' | 'browser' | 'text_only';
+export type VoiceOutputMode = 'premium' | 'text_only';
 export type VoiceEmotionTone =
   | 'warm'
   | 'professional'

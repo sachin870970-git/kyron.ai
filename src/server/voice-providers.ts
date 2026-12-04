@@ -106,7 +106,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Kore',
-    name: 'Kavya — Indian Female (Warm & Sweet)',
+    name: 'Kaya — Indian Female (Warm & Sweet)',
     gender: 'female',
     language: 'Hindi / Hinglish / English',
     languageCode: 'en-IN',
@@ -141,7 +141,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'gemini',
     providerName: 'Gemini Neural HD',
     providerVoiceId: 'Fenrir',
-    name: 'Aarav — Indian Male (Deep & Warm)',
+    name: 'Kumar — Indian Male (Deep & Warm)',
     gender: 'male',
     language: 'Hindi / Hinglish / English',
     languageCode: 'en-IN',
@@ -195,7 +195,7 @@ export const VOICE_MODEL_CATALOG: VoiceModelInfo[] = [
     provider: 'sarvam',
     providerName: 'Sarvam AI (Bulbul v2)',
     providerVoiceId: 'anushka',
-    name: 'Anushka — Native Hindi & Indian Languages',
+    name: 'Sanjana — Native Hindi & Indian Languages',
     gender: 'female',
     language: 'Hindi / Indian Languages',
     languageCode: 'hi-IN',
@@ -1012,7 +1012,8 @@ export async function synthesizeSpeechWithFailover(
   const isHindiText = hasDevanagari || lang.startsWith('hi') || /\b(namaste|kaise|kya|aap|haan|nahi)\b/i.test(normalizedText);
 
   const { models, providers } = await getAvailableVoiceModels();
-  const excluded = new Set(req.excludeProviders || []);
+  const callerExcluded = new Set(req.excludeProviders || []);
+  const excluded = new Set(callerExcluded);
   const geminiHasEligibleModel =
     quotaManager.isModelAvailable('gemini-3.8-flash-lite-tts') ||
     quotaManager.isModelAvailable('gemini-3.8-flash-tts');
@@ -1023,13 +1024,22 @@ export async function synthesizeSpeechWithFailover(
   const activeProviders = providers.filter((p) => p.available && !excluded.has(p.id));
   if (activeProviders.length === 0) {
     const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
-    const msg =
-      excluded.has('gemini') && snap.reason
+    const geminiExhaustedAutomatically = !callerExcluded.has('gemini') && !geminiHasEligibleModel;
+    const msg = callerExcluded.has('gemini')
+      ? 'No other configured TTS providers are currently available.'
+      : geminiExhaustedAutomatically && snap.reason
         ? snap.reason
-        : 'No configured cloud TTS providers are currently available.';
+        : snap.status === 'unconfigured'
+          ? snap.reason
+          : 'No configured cloud TTS providers are currently available.';
     const noProvErr: any = new Error(msg);
-    noProvErr.status = snap.status === 'daily_quota_exhausted' || snap.status === 'rate_limited' ? 429 : 503;
-    noProvErr.isDailyQuota = snap.status === 'daily_quota_exhausted';
+    noProvErr.status =
+      !callerExcluded.has('gemini') &&
+      (snap.status === 'daily_quota_exhausted' || snap.status === 'rate_limited')
+        ? 429
+        : 503;
+    noProvErr.isDailyQuota =
+      !callerExcluded.has('gemini') && snap.status === 'daily_quota_exhausted';
     throw noProvErr;
   }
 
@@ -1359,12 +1369,6 @@ export async function getVoiceHealthReport(ai: GoogleGenAI, probe = false) {
       },
     },
     tier2Secondary: secondaryProviders,
-    tier3Tertiary: {
-      id: 'browser_speech' as const,
-      displayName: 'Browser SpeechSynthesis (Free Built-In Voice)',
-      configured: true,
-      note: 'Automatic free client-side fallback when cloud neural voices are temporarily busy or quota-limited. Always 100% free.',
-    },
     ttsMetrics: quotaManager.getTtsStatus(),
   };
 }

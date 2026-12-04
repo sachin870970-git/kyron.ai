@@ -6,6 +6,7 @@ import {
   signOutFirebase,
   getFreshIdToken,
   syncFirebaseUserProfileToFirestore,
+  sendOwnerVerificationEmail,
 } from '../lib/firebase';
 
 const STORAGE_KEY_AUTH_USER = 'ultimate_ai_auth_user_v3';
@@ -86,6 +87,8 @@ export function useAuth() {
   });
 
   const [isFirebaseSignedIn, setIsFirebaseSignedIn] = useState(false);
+  const [isEmailVerified, setIsEmailVerified] = useState(false);
+  const [ownerVerificationRequired, setOwnerVerificationRequired] = useState(false);
 
   const [activeSessions, setActiveSessions] = useState<AuthSession[]>(() => {
     try {
@@ -120,10 +123,17 @@ export function useAuth() {
         headers,
         credentials: 'same-origin',
       });
-      if (!res.ok) return null;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !contentType.includes('application/json')) return null;
       const data = await res.json();
       if (data?.authenticated && data.user) {
-        const serverIsAdmin = Boolean(data.user.isAdmin && data.user.authMethod === 'firebase');
+        const serverIsAdmin = Boolean(
+          data.user.isAdmin &&
+            data.user.authMethod === 'firebase' &&
+            data.user.emailVerified === true
+        );
+        setIsEmailVerified(Boolean(data.user.emailVerified));
+        setOwnerVerificationRequired(Boolean(data.user.ownerVerificationRequired));
         setUser((prev) => ({
           ...prev,
           id: data.user.uid || prev.id,
@@ -136,6 +146,7 @@ export function useAuth() {
         }));
         return data.user;
       }
+      setOwnerVerificationRequired(false);
       return null;
     } catch {
       return null;
@@ -147,6 +158,7 @@ export function useAuth() {
     const unsubscribe = subscribeFirebaseAuth(async (fbUser) => {
       if (fbUser) {
         setIsFirebaseSignedIn(true);
+        setIsEmailVerified(Boolean(fbUser.emailVerified));
         try {
           localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
         } catch {}
@@ -172,6 +184,8 @@ export function useAuth() {
         void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
       } else {
         setIsFirebaseSignedIn(false);
+        setIsEmailVerified(false);
+        setOwnerVerificationRequired(false);
         const otpToken = readStoredOtpToken();
         if (otpToken) {
           void syncSessionFromServer(otpToken).then((serverUser) => {
@@ -210,9 +224,14 @@ export function useAuth() {
       localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
     } catch {}
     setIsFirebaseSignedIn(true);
+    setIsEmailVerified(Boolean(fbUser.emailVerified));
 
     const serverUser = await syncSessionFromServer(token);
-    const isServerAdmin = Boolean(serverUser?.isAdmin && serverUser?.authMethod === 'firebase');
+    const isServerAdmin = Boolean(
+      serverUser?.isAdmin &&
+        serverUser?.authMethod === 'firebase' &&
+        serverUser?.emailVerified === true
+    );
 
     const updatedUser: UserAccount = {
       ...user,
@@ -331,6 +350,8 @@ export function useAuth() {
       await signOutFirebase();
     } catch {}
     setIsFirebaseSignedIn(false);
+    setIsEmailVerified(false);
+    setOwnerVerificationRequired(false);
     setUser({
       ...DEFAULT_USER,
       isAuthenticated: false,
@@ -340,9 +361,22 @@ export function useAuth() {
     });
   }, []);
 
+  const resendVerificationEmail = useCallback(async () => {
+    await sendOwnerVerificationEmail();
+  }, []);
+
   const updateProfile = useCallback((updates: Partial<UserAccount>) => {
     setUser((prev) => {
-      const { role: _ignoredRole, ...safeUpdates } = updates;
+      const {
+        role: _ignoredRole,
+        email: _ignoredEmail,
+        id: _ignoredId,
+        authMethod: _ignoredAuthMethod,
+        plan: _ignoredPlan,
+        isAuthenticated: _ignoredAuth,
+        sessionToken: _ignoredToken,
+        ...safeUpdates
+      } = updates;
       return {
         ...prev,
         ...safeUpdates,
@@ -352,7 +386,16 @@ export function useAuth() {
 
   const updatePrivacySettings = useCallback((updates: Partial<UserAccount>) => {
     setUser((prev) => {
-      const { role: _ignoredRole, ...safeUpdates } = updates;
+      const {
+        role: _ignoredRole,
+        email: _ignoredEmail,
+        id: _ignoredId,
+        authMethod: _ignoredAuthMethod,
+        plan: _ignoredPlan,
+        isAuthenticated: _ignoredAuth,
+        sessionToken: _ignoredToken,
+        ...safeUpdates
+      } = updates;
       return {
         ...prev,
         ...safeUpdates,
@@ -367,6 +410,8 @@ export function useAuth() {
   return {
     user,
     isFirebaseSignedIn,
+    isEmailVerified,
+    ownerVerificationRequired,
     isVerifiedAccount: isFirebaseSignedIn || user.authMethod === 'email_otp',
     activeSessions,
     getAuthHeaders,
@@ -374,6 +419,7 @@ export function useAuth() {
     loginWithGoogle,
     sendEmailOtp,
     verifyEmailOtp,
+    resendVerificationEmail,
     guestLogin,
     logout,
     updateProfile,

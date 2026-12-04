@@ -23,11 +23,18 @@ import {
   Palette,
 } from 'lucide-react';
 import { SubtitleCue, TextOverlay, VideoEditorState } from '../types';
+import { FeatureLockGate } from './FeatureLockGate';
 
 interface VideoEditorProps {
   initialVideoUrl?: string | null;
   initialTitle?: string;
   userPlan?: string;
+  isAdmin?: boolean;
+  isUnlocked?: boolean;
+  isUnlocking?: boolean;
+  onUnlockFeature?: () => Promise<void> | void;
+  onUpgradePrompt?: () => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 const FILTER_PRESETS: { id: VideoEditorState['filter']; label: string; cssFilter: string }[] = [
@@ -54,6 +61,12 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
   initialVideoUrl,
   initialTitle,
   userPlan = 'free',
+  isAdmin = false,
+  isUnlocked = true,
+  isUnlocking = false,
+  onUnlockFeature,
+  onUpgradePrompt,
+  getAuthHeaders,
 }) => {
   const [videoSrc, setVideoSrc] = useState<string | null>(initialVideoUrl || null);
   const [videoTitle, setVideoTitle] = useState<string>(initialTitle || 'Untitled Video Project');
@@ -189,9 +202,10 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
     setAiFeedback(null);
 
     try {
+      const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       const res = await fetch('/api/ai-video-edit-assistant', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           instruction: cmd.trim(),
           currentVideo: {
@@ -204,11 +218,12 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
         }),
       });
 
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error('AI Assistant request failed');
+        throw new Error(data?.error || `AI Assistant request failed (${res.status})`);
       }
 
-      const plan = await res.json();
+      const plan = data || {};
 
       setEditorState((prev) => {
         const next = { ...prev };
@@ -377,6 +392,18 @@ export const VideoEditor: React.FC<VideoEditorProps> = ({
   const activeOverlays = editorState.textOverlays.filter(
     (ov) => currentTime >= ov.start && currentTime <= ov.end
   );
+
+  if (!isUnlocked) {
+    return (
+      <FeatureLockGate
+        featureId="video_editor"
+        isAdmin={isAdmin}
+        isUnlocking={isUnlocking}
+        onUnlockFeature={onUnlockFeature}
+        onUpgradePrompt={onUpgradePrompt}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-slate-950 text-slate-100 flex flex-col">

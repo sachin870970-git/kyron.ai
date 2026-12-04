@@ -6,7 +6,7 @@
 import "dotenv/config";
 import express from "express";
 import rateLimit from "express-rate-limit";
-import crypto12 from "crypto";
+import crypto13 from "crypto";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 // src/utils/ai-helpers.ts
@@ -267,8 +267,9 @@ var ServerQuotaManager = class {
     const rawMsg = sanitizeErrorForMonitoring(err?.message || err || "");
     const message = rawMsg.toLowerCase();
     const status = Number(err?.status || err?.code || 0);
-    const is429 = status === 429 || message.includes("429") || message.includes("resource_exhausted") || message.includes("quota") || message.includes("rate limit") || message.includes("too many requests");
-    const isDailyQuota = message.includes("daily request limit exceeded") || message.includes("per day limit exceeded") || message.includes("generaterequestsperday") || message.includes("generate_content_free_tier_requests") || message.includes("free_tier_requests") || message.includes("limit: 0") || message.includes("per-day") || message.includes("daily limit");
+    const isInvalidArgument = status === 400 || message.includes("invalid_argument") || message.includes("invalid json payload") || message.includes("unknown name");
+    const is429 = !isInvalidArgument && (status === 429 || /\b429\b/.test(message) || message.includes("resource_exhausted") || message.includes("quota") || message.includes("rate limit") || message.includes("too many requests"));
+    const isDailyQuota = !isInvalidArgument && (message.includes("daily request limit exceeded") || message.includes("per day limit exceeded") || message.includes("generaterequestsperday") || message.includes("generate_content_free_tier_requests") || message.includes("free_tier_requests") || message.includes("limit: 0") || message.includes("per-day") || message.includes("daily limit"));
     let retryDelayMs = 1e4;
     if (err?.details) {
       const detailsStr = sanitizeErrorForMonitoring(JSON.stringify(err.details));
@@ -328,11 +329,12 @@ var ServerQuotaManager = class {
     const cls = this.classifyError(err);
     const lower = cls.originalError.toLowerCase();
     const status = Number(err?.status || err?.code || 0);
-    const isQuotaExceeded = cls.is429 || lower.includes("exceeded your current quota") || lower.includes("billing") || lower.includes("quota exhausted");
-    const isDailyQuota = Boolean(err?.isDailyQuota) || cls.isDailyQuota || isQuotaExceeded && (lower.includes("cooldown active until reset") || lower.includes("daily free-tier") || lower.includes("daily quota") || lower.includes("enable billing"));
+    const isInvalidArgument = status === 400 || lower.includes("invalid_argument") || lower.includes("invalid json payload") || lower.includes("unknown name");
+    const isQuotaExceeded = !isInvalidArgument && (cls.is429 || lower.includes("exceeded your current quota") || lower.includes("billing") || lower.includes("quota exhausted"));
+    const isDailyQuota = !isInvalidArgument && (Boolean(err?.isDailyQuota) || cls.isDailyQuota || isQuotaExceeded && (lower.includes("cooldown active until reset") || lower.includes("daily free-tier") || lower.includes("daily quota") || lower.includes("enable billing")));
     const isAuthError = status === 401 || status === 403 || lower.includes("permission_denied") || lower.includes("api_key_invalid") || lower.includes("api key not valid") || lower.includes("access_token_scope_insufficient");
     const isModelNotFound = status === 404 || lower.includes("not_found") || lower.includes("is not found for api version") || lower.includes("not supported for generatecontent");
-    const userDiagnostic = isDailyQuota ? "Premium voice quota exhausted. Text conversation is still available. Gemini TTS daily free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Enable billing or configure a key/secondary TTS provider with available quota." : isQuotaExceeded ? `Premium voice rate limit reached (429). Text conversation is still available. Retry in ${Math.max(1, Math.round(cls.retryDelayMs / 1e3))}s.` : isAuthError ? "Gemini API key permission or configuration error (403/401). Check active API key scopes and project billing." : isModelNotFound ? "Requested Gemini TTS model was unavailable (404). Using supported fallback voice engine." : cls.originalError || "TTS speech generation error.";
+    const userDiagnostic = isInvalidArgument ? "Voice request configuration mismatch with speech API. Please try again later." : isDailyQuota ? "Voice quota exhausted. Text conversation is still available. Gemini TTS daily free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Enable billing or configure a key/secondary TTS provider with available quota." : isQuotaExceeded ? `Voice rate limit reached (429). Text conversation is still available. Retry in ${Math.max(1, Math.round(cls.retryDelayMs / 1e3))}s.` : isAuthError ? "Gemini API key permission or configuration error (403/401). Check active API key scopes and project billing." : isModelNotFound ? "Requested Gemini TTS model was unavailable (404). Using supported fallback voice engine." : cls.originalError || "TTS speech generation error.";
     return {
       ...cls,
       is429: isQuotaExceeded,
@@ -464,8 +466,8 @@ var ServerQuotaManager = class {
       return {
         healthy: false,
         status: "auth_error",
-        primaryModel: availableModels[0],
-        fallbackModel: availableModels[1] || "gemini-3.8-flash-tts",
+        primaryModel: "gemini-3.8-flash-lite-tts",
+        fallbackModel: "gemini-3.8-flash-tts",
         availableModels,
         reason: ttsStatus.lastErrorMessage || "Gemini API key permission error.",
         upstreamError: ttsStatus.lastUpstreamError,
@@ -479,8 +481,8 @@ var ServerQuotaManager = class {
     return {
       healthy: true,
       status: availableModels.length < candidates.length ? "degraded" : "healthy",
-      primaryModel: availableModels[0],
-      fallbackModel: availableModels[1] || "gemini-3.8-flash-tts",
+      primaryModel: "gemini-3.8-flash-lite-tts",
+      fallbackModel: "gemini-3.8-flash-tts",
       availableModels,
       reason: availableModels.length < candidates.length ? `Using ${availableModels[0]} (${candidates.find((c) => !availableModels.includes(c))} in cooldown).` : "Gemini TTS ready.",
       upstreamError: ttsStatus.lastUpstreamError,
@@ -1741,54 +1743,72 @@ var adminApp = null;
 var adminDb = null;
 var adminAuth = null;
 var firestoreAvailable = null;
+var firestoreRetryAfterMs = 0;
+var credentialSource = "none";
+var lastInitError = null;
+var lastFirestoreFailureReason = null;
 var cachedCerts = {};
 var certsExpireAt = 0;
-function getAuthorizedAdminUids() {
-  const raw = process.env.ADMIN_UIDS || "";
-  return new Set(
-    raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0 && !s.startsWith("otp_"))
-  );
+var AUTHORIZED_OWNER_EMAIL = "kumarsachin870970@gmail.com";
+function normalizeAuthEmail(email) {
+  return typeof email === "string" ? email.trim().toLowerCase() : "";
+}
+function isUnverifiedOwnerSession(params) {
+  if (params.authMethod !== "firebase" || params.emailVerified) return false;
+  return normalizeAuthEmail(params.email) === AUTHORIZED_OWNER_EMAIL;
 }
 async function checkIsOwnerAdmin(params) {
-  if (!params.uid || !params.emailVerified || params.authMethod !== "firebase") {
+  if (params.authMethod !== "firebase" || !params.emailVerified) {
     return false;
   }
-  const envAdminUids = getAuthorizedAdminUids();
-  if (envAdminUids.has(params.uid)) {
-    return true;
+  const normalizedEmail = normalizeAuthEmail(params.email);
+  if (!normalizedEmail || normalizedEmail !== AUTHORIZED_OWNER_EMAIL) {
+    return false;
   }
-  if (firestoreAvailable !== false) {
-    try {
-      const db = getAdminFirestore();
-      if (db) {
-        const snap = await db.collection("admins").doc(params.uid).get();
-        if (snap.exists && snap.data()?.active !== false) {
-          return true;
-        }
-      }
-    } catch {
+  return true;
+}
+function parseServiceAccountFromEnv(raw) {
+  const trimmed = raw.trim();
+  let jsonText = trimmed;
+  if (!trimmed.startsWith("{")) {
+    const decoded = Buffer.from(trimmed, "base64").toString("utf8").trim();
+    if (decoded.startsWith("{")) {
+      jsonText = decoded;
     }
   }
-  return false;
+  const parsed = JSON.parse(jsonText);
+  if (typeof parsed.private_key === "string") {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+  }
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.");
+  }
+  return parsed;
 }
 function initAdminApp() {
   if (adminApp) return adminApp;
   const existing = getApps();
   if (existing.length > 0) {
     adminApp = existing[0];
+    if (credentialSource === "none") {
+      credentialSource = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ? "service_account_json" : "application_default";
+    }
     return adminApp;
   }
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (serviceAccountJson) {
+  if (serviceAccountJson && serviceAccountJson.trim()) {
     try {
-      const parsed = JSON.parse(serviceAccountJson);
+      const parsed = parseServiceAccountFromEnv(serviceAccountJson);
       adminApp = initializeApp({
         credential: cert(parsed),
         projectId: parsed.project_id || FIREBASE_PROJECT_ID
       });
+      credentialSource = "service_account_json";
+      lastInitError = null;
       return adminApp;
     } catch (err) {
-      console.warn("[Firebase Admin] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON:", err.message);
+      lastInitError = `Invalid FIREBASE_SERVICE_ACCOUNT_JSON: ${err?.message || "parse failed"}`;
+      console.warn("[Firebase Admin] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON:", err?.message || err);
     }
   }
   try {
@@ -1796,7 +1816,12 @@ function initAdminApp() {
       credential: applicationDefault(),
       projectId: FIREBASE_PROJECT_ID
     });
-  } catch {
+    credentialSource = "application_default";
+  } catch (err) {
+    credentialSource = "none";
+    if (!lastInitError) {
+      lastInitError = err?.message || "Missing Firebase Admin credentials";
+    }
     adminApp = initializeApp({
       projectId: FIREBASE_PROJECT_ID
     });
@@ -1812,6 +1837,7 @@ function getAdminFirestore() {
     }
     return adminDb;
   } catch (err) {
+    lastInitError = err?.message || "Firestore init skipped";
     console.warn("[Firebase Admin] Firestore initialization skipped:", err.message);
     return null;
   }
@@ -1828,10 +1854,31 @@ function getAdminAuth() {
   }
 }
 function isFirestoreMarkedUnavailable() {
-  return firestoreAvailable === false;
+  if (firestoreAvailable !== false) return false;
+  if (firestoreRetryAfterMs > 0 && Date.now() >= firestoreRetryAfterMs) {
+    firestoreAvailable = null;
+    return false;
+  }
+  return true;
 }
-function markFirestoreAvailability(ok) {
+function markFirestoreAvailability(ok, reason) {
   firestoreAvailable = ok;
+  if (ok) {
+    firestoreRetryAfterMs = 0;
+    lastFirestoreFailureReason = null;
+  } else {
+    firestoreRetryAfterMs = Date.now() + 2e4;
+    if (reason) lastFirestoreFailureReason = reason;
+  }
+}
+function getFirebaseAdminDiagnosticState() {
+  return {
+    firestoreAvailable,
+    credentialSource,
+    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()),
+    lastInitError,
+    lastFirestoreFailureReason
+  };
 }
 async function fetchGooglePublicCerts() {
   const now = Date.now();
@@ -1878,10 +1925,12 @@ async function verifyFirebaseJwtWithGoogleCerts(idToken) {
   const signatureBytes = decodeBase64Url(signatureB64);
   const isValid = verifier.verify(certPem, signatureBytes);
   if (!isValid) return null;
-  const email = typeof payload.email === "string" ? payload.email : "";
+  const rawEmail = typeof payload.email === "string" ? payload.email : "";
+  const email = normalizeAuthEmail(rawEmail);
   const emailVerified = Boolean(payload.email_verified);
   const isAdmin = await checkIsOwnerAdmin({
     uid: payload.sub,
+    email,
     emailVerified,
     authMethod: "firebase"
   });
@@ -1935,10 +1984,11 @@ async function verifyBearerFirebaseUser(authHeader) {
     const auth = getAdminAuth();
     if (auth) {
       const decoded = await auth.verifyIdToken(token, false);
-      const email = decoded.email || "";
+      const email = normalizeAuthEmail(decoded.email || "");
       const emailVerified = Boolean(decoded.email_verified);
       const isAdmin = await checkIsOwnerAdmin({
         uid: decoded.uid,
+        email,
         emailVerified,
         authMethod: "firebase"
       });
@@ -2414,6 +2464,121 @@ async function verifyEmailOtp(params) {
 // src/server/db-repository.ts
 import crypto4 from "crypto";
 import { Timestamp } from "firebase-admin/firestore";
+
+// src/utils/feature-locks.ts
+var PAID_PLAN_TIERS = [
+  "basic",
+  "pro",
+  "premium",
+  "ultra",
+  "ultra-max",
+  "enterprise"
+];
+var PREMIUM_FEATURE_DEFINITIONS = {
+  image_studio: {
+    id: "image_studio",
+    key: "feature:image_studio",
+    label: "Image Studio",
+    description: "AI image generation, editing, and prompt enhancement.",
+    minimumNormalPlan: "basic"
+  },
+  image_4k: {
+    id: "image_4k",
+    key: "feature:image_4k",
+    label: "2K / 4K Ultra HD Image Generation",
+    description: "High-resolution 2K and 4K visual rendering.",
+    minimumNormalPlan: "pro"
+  },
+  video_studio: {
+    id: "video_studio",
+    key: "feature:video_studio",
+    label: "Video Studio",
+    description: "AI storyboard and animated video generation.",
+    minimumNormalPlan: "pro"
+  },
+  video_editor: {
+    id: "video_editor",
+    key: "feature:video_editor",
+    label: "Video Editor & AI Assistant",
+    description: "Timeline video editing and AI editing guidance.",
+    minimumNormalPlan: "pro"
+  },
+  multiverse: {
+    id: "multiverse",
+    key: "feature:multiverse",
+    label: "Multiverse AI Council",
+    description: "Parallel multi-model debate, comparison, and consensus.",
+    minimumNormalPlan: "premium"
+  },
+  scientific_engine: {
+    id: "scientific_engine",
+    key: "feature:scientific_engine",
+    label: "Scientific Computation Engine",
+    description: "Symbolic math, physics, and engineering workbench.",
+    minimumNormalPlan: "pro"
+  },
+  research_mode: {
+    id: "research_mode",
+    key: "feature:research_mode",
+    label: "Deep Research Mode",
+    description: "Web-grounded structured research synthesis.",
+    minimumNormalPlan: "pro"
+  },
+  deep_reasoning: {
+    id: "deep_reasoning",
+    key: "feature:deep_reasoning",
+    label: "Deep Reasoning Mode",
+    description: "Extended analytical multi-step reasoning mode.",
+    minimumNormalPlan: "basic"
+  }
+};
+var ALL_VALID_LOCK_KEYS = /* @__PURE__ */ new Set([
+  ...PAID_PLAN_TIERS.map((tier) => `plan:${tier}`),
+  ...Object.values(PREMIUM_FEATURE_DEFINITIONS).map((def) => def.key)
+]);
+var PLAN_RANK = {
+  free: 0,
+  basic: 1,
+  pro: 2,
+  premium: 3,
+  ultra: 4,
+  "ultra-max": 5,
+  enterprise: 6
+};
+function featureLockKey(featureId) {
+  return `feature:${featureId}`;
+}
+function isPaidPlanTier(tier) {
+  return typeof tier === "string" && PAID_PLAN_TIERS.includes(tier);
+}
+function isValidLockKey(key) {
+  return typeof key === "string" && ALL_VALID_LOCK_KEYS.has(key);
+}
+function getUnlockedFeaturesForNormalPlan(plan) {
+  const userRank = PLAN_RANK[plan] ?? 0;
+  return Object.values(PREMIUM_FEATURE_DEFINITIONS).filter((def) => userRank >= (PLAN_RANK[def.minimumNormalPlan] ?? 99)).map((def) => def.key);
+}
+function getHighestUnlockedPlan(unlockedPlans) {
+  let highest = "free";
+  let bestRank = 0;
+  for (const tier of unlockedPlans) {
+    const rank = PLAN_RANK[tier] ?? 0;
+    if (rank > bestRank) {
+      bestRank = rank;
+      highest = tier;
+    }
+  }
+  return highest;
+}
+function isFeatureUnlockedForCaller(params) {
+  const key = featureLockKey(params.featureId);
+  if (params.isAdmin) {
+    return Array.isArray(params.unlockedFeatures) && params.unlockedFeatures.includes(key);
+  }
+  return getUnlockedFeaturesForNormalPlan(params.currentPlan).includes(key);
+}
+
+// src/server/db-repository.ts
 var DEFAULT_PLAN_CATALOG = {
   free: {
     id: "free",
@@ -2563,6 +2728,58 @@ var DEFAULT_PLAN_CATALOG = {
     isActive: true
   }
 };
+function resolveUserEntitlements(planId = "free", isAdminUser = false, planEntry, adminUnlocks) {
+  if (isAdminUser) {
+    const unlockedPlans = Array.isArray(adminUnlocks?.unlockedPlans) ? adminUnlocks.unlockedPlans.filter((p) => isPaidPlanTier(p)) : [];
+    const unlockedFeatures = Array.isArray(adminUnlocks?.unlockedFeatures) ? adminUnlocks.unlockedFeatures.filter((k) => isValidLockKey(k) && k.startsWith("feature:")) : [];
+    const effectivePlan2 = getHighestUnlockedPlan(unlockedPlans);
+    const entry2 = planEntry || DEFAULT_PLAN_CATALOG[effectivePlan2] || DEFAULT_PLAN_CATALOG.free;
+    const allow4k2 = unlockedFeatures.includes("feature:image_4k");
+    const allow8k2 = unlockedPlans.some((p) => ["premium", "ultra", "ultra-max", "enterprise"].includes(p));
+    const allowResearchMode = unlockedFeatures.includes("feature:research_mode");
+    const allPlansUnlocked = PAID_PLAN_TIERS.every((p) => unlockedPlans.includes(p));
+    const unlimitedAiUsage2 = effectivePlan2 === "ultra-max" || effectivePlan2 === "enterprise";
+    return {
+      tier: effectivePlan2,
+      isOwnerUnlimited: false,
+      allPlansUnlocked,
+      unlockedPlans,
+      unlockedFeatures,
+      unlimitedAiUsage: unlimitedAiUsage2,
+      unlimitedCredits: false,
+      unlimitedImageGeneration: unlimitedAiUsage2,
+      unlimitedVoice: true,
+      bypassPayment: true,
+      maxResolution: allow4k2 ? "4K" : allow8k2 ? "8K" : entry2.maxResolution || "1080p",
+      allow4k: allow4k2,
+      allow8k: allow8k2,
+      allowResearchMode,
+      priorityProcessing: effectivePlan2 !== "free"
+    };
+  }
+  const effectivePlan = planId || "free";
+  const entry = planEntry || DEFAULT_PLAN_CATALOG[effectivePlan] || DEFAULT_PLAN_CATALOG.free;
+  const allow4k = ["pro", "premium", "ultra", "ultra-max", "enterprise"].includes(effectivePlan);
+  const allow8k = ["premium", "ultra", "ultra-max", "enterprise"].includes(effectivePlan);
+  const unlimitedAiUsage = effectivePlan === "ultra-max" || effectivePlan === "enterprise" || typeof entry.dailyMessageLimit === "number" && entry.dailyMessageLimit <= 0;
+  return {
+    tier: effectivePlan,
+    isOwnerUnlimited: false,
+    allPlansUnlocked: false,
+    unlockedPlans: effectivePlan !== "free" ? [effectivePlan] : [],
+    unlockedFeatures: getUnlockedFeaturesForNormalPlan(effectivePlan),
+    unlimitedAiUsage,
+    unlimitedCredits: false,
+    unlimitedImageGeneration: unlimitedAiUsage,
+    unlimitedVoice: true,
+    bypassPayment: false,
+    maxResolution: entry.maxResolution || "1080p",
+    allow4k,
+    allow8k,
+    allowResearchMode: effectivePlan !== "free",
+    priorityProcessing: ["pro", "premium", "ultra", "ultra-max", "enterprise"].includes(effectivePlan)
+  };
+}
 var memPlans = new Map(
   Object.values(DEFAULT_PLAN_CATALOG).map((p) => [p.id, { ...p }])
 );
@@ -2575,6 +2792,7 @@ var memWebhooks = /* @__PURE__ */ new Map();
 var memVoicePrefs = /* @__PURE__ */ new Map();
 var memVoiceProviders = /* @__PURE__ */ new Map();
 var memVoiceHistory = [];
+var memAdminUnlocks = /* @__PURE__ */ new Map();
 var memDailyUsage = /* @__PURE__ */ new Map();
 var loggedFallbackWarning = false;
 async function withFirestore(op, fallback) {
@@ -2592,7 +2810,7 @@ async function withFirestore(op, fallback) {
   } catch (err) {
     const msg = err?.message || String(err);
     if (msg.includes("Could not load the default credentials") || msg.includes("default credentials") || msg.includes("Getting metadata from plugin failed") || msg.includes("Could not refresh access token") || msg.includes("MetadataLookup") || msg.includes("UNAUTHENTICATED") || msg.includes("PERMISSION_DENIED") || msg.includes("Unable to detect a Project Id")) {
-      markFirestoreAvailability(false);
+      markFirestoreAvailability(false, msg);
       if (!loggedFallbackWarning) {
         loggedFallbackWarning = true;
         console.warn(
@@ -2604,11 +2822,45 @@ async function withFirestore(op, fallback) {
     throw err;
   }
 }
-function getPersistenceDiagnostics() {
+function buildPersistenceDiagnostics() {
+  const adminDiag = getFirebaseAdminDiagnosticState();
+  const isProduction = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+  const firestoreConnected = adminDiag.firestoreAvailable === true && !isFirestoreMarkedUnavailable() && Boolean(getAdminFirestore());
+  const reason = firestoreConnected ? adminDiag.credentialSource === "service_account_json" ? "Connected to Cloud Firestore via FIREBASE_SERVICE_ACCOUNT_JSON." : "Connected to Cloud Firestore via Application Default Credentials." : adminDiag.lastInitError ? adminDiag.lastInitError : adminDiag.lastFirestoreFailureReason ? "Firestore Admin credentials unavailable or lacking database permissions in this runtime." : !adminDiag.hasServiceAccountEnv ? "FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not configured." : "Firestore connection check has not succeeded yet.";
+  const warning = !firestoreConnected ? isProduction ? "Running in temporary memory fallback mode in production. Set a valid FIREBASE_SERVICE_ACCOUNT_JSON server environment variable to persist subscriptions, orders, credits, and voice history across serverless invocations." : "Running in temporary local memory fallback mode. Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Cloud Firestore persistence." : void 0;
   return {
-    firestoreConnected: !isFirestoreMarkedUnavailable() && Boolean(getAdminFirestore()),
-    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)
+    mode: firestoreConnected ? "firestore" : "memory_fallback",
+    firestoreConnected,
+    hasServiceAccountEnv: adminDiag.hasServiceAccountEnv,
+    credentialSource: adminDiag.credentialSource,
+    isProduction,
+    reason,
+    warning
   };
+}
+async function getPersistenceDiagnosticsAsync() {
+  const adminDiag = getFirebaseAdminDiagnosticState();
+  if (adminDiag.firestoreAvailable === null && !isFirestoreMarkedUnavailable()) {
+    const db = getAdminFirestore();
+    if (db) {
+      let timer;
+      try {
+        await Promise.race([
+          db.collection("subscription_plans").limit(1).get(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Could not load the default credentials (probe timeout)")), 2500);
+          })
+        ]);
+        markFirestoreAvailability(true);
+      } catch (err) {
+        const msg = err?.message || String(err);
+        markFirestoreAvailability(false, msg);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+  }
+  return buildPersistenceDiagnostics();
 }
 async function getPlanCatalog() {
   return withFirestore(
@@ -2681,24 +2933,115 @@ async function updatePlanInCatalog(planId, updates) {
   );
   return merged;
 }
+async function getAdminUnlocks(userId) {
+  const empty = () => ({
+    userId,
+    unlockedPlans: [],
+    unlockedFeatures: [],
+    updatedAt: Date.now()
+  });
+  return withFirestore(
+    async (db) => {
+      const snap = await db.collection("admin_unlocks").doc(userId).get();
+      if (!snap.exists) {
+        return memAdminUnlocks.get(userId) || empty();
+      }
+      const d = snap.data();
+      const state = {
+        userId,
+        unlockedPlans: Array.isArray(d.unlockedPlans) ? d.unlockedPlans.filter((p) => isPaidPlanTier(p)) : [],
+        unlockedFeatures: Array.isArray(d.unlockedFeatures) ? d.unlockedFeatures.filter((k) => isValidLockKey(k) && String(k).startsWith("feature:")) : [],
+        updatedAt: d.updatedAt?.toMillis?.() || Date.now()
+      };
+      memAdminUnlocks.set(userId, state);
+      return state;
+    },
+    () => memAdminUnlocks.get(userId) || empty()
+  );
+}
+async function saveAdminUnlocks(state) {
+  memAdminUnlocks.set(state.userId, state);
+  await withFirestore(
+    async (db) => {
+      await db.collection("admin_unlocks").doc(state.userId).set({
+        userId: state.userId,
+        unlockedPlans: state.unlockedPlans,
+        unlockedFeatures: state.unlockedFeatures,
+        updatedAt: Timestamp.now()
+      });
+    },
+    () => void 0
+  );
+  return state;
+}
+async function unlockAdminKey(userId, key) {
+  if (!isValidLockKey(key)) {
+    throw new Error(`Invalid unlock key: ${String(key)}`);
+  }
+  const current = await getAdminUnlocks(userId);
+  const nextPlans = [...current.unlockedPlans];
+  const nextFeatures = [...current.unlockedFeatures];
+  if (key.startsWith("plan:")) {
+    const planTier = key.slice(5);
+    if (isPaidPlanTier(planTier) && !nextPlans.includes(planTier)) {
+      nextPlans.push(planTier);
+    }
+  } else if (key.startsWith("feature:")) {
+    if (!nextFeatures.includes(key)) {
+      nextFeatures.push(key);
+    }
+  }
+  return saveAdminUnlocks({
+    userId,
+    unlockedPlans: nextPlans,
+    unlockedFeatures: nextFeatures,
+    updatedAt: Date.now()
+  });
+}
+async function lockAdminKey(userId, key) {
+  if (!isValidLockKey(key)) {
+    throw new Error(`Invalid lock key: ${String(key)}`);
+  }
+  const current = await getAdminUnlocks(userId);
+  const nextPlans = key.startsWith("plan:") ? current.unlockedPlans.filter((p) => p !== key.slice(5)) : current.unlockedPlans;
+  const nextFeatures = key.startsWith("feature:") ? current.unlockedFeatures.filter((f) => f !== key) : current.unlockedFeatures;
+  return saveAdminUnlocks({
+    userId,
+    unlockedPlans: nextPlans,
+    unlockedFeatures: nextFeatures,
+    updatedAt: Date.now()
+  });
+}
+async function resetAdminUnlocks(userId) {
+  return saveAdminUnlocks({
+    userId,
+    unlockedPlans: [],
+    unlockedFeatures: [],
+    updatedAt: Date.now()
+  });
+}
 async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
   const now = Date.now();
+  const adminUnlocks = isAdminUser ? await getAdminUnlocks(userId) : null;
+  const highestAdminPlan = isAdminUser ? getHighestUnlockedPlan(adminUnlocks?.unlockedPlans || []) : "free";
   const buildDefaultSub = () => ({
     userId,
     userEmail: email,
-    plan: isAdminUser ? "enterprise" : "free",
+    plan: isAdminUser ? highestAdminPlan : "free",
     status: "active",
-    interval: isAdminUser ? "yearly" : "monthly",
-    gateway: isAdminUser ? "admin_grant" : "system",
+    interval: "monthly",
+    gateway: isAdminUser ? highestAdminPlan === "free" ? "system" : "admin_unlock" : "system",
+    isOwnerUnlimited: false,
     startDateMs: now,
-    expiryDateMs: now + (isAdminUser ? 3650 : 30) * 86400 * 1e3,
+    expiryDateMs: now + 30 * 86400 * 1e3,
     updatedAt: now
   });
-  const starterCredits = isAdminUser ? DEFAULT_PLAN_CATALOG.enterprise.monthlyCredits : DEFAULT_PLAN_CATALOG.free.monthlyCredits;
+  const starterCredits = isAdminUser ? Math.max(DEFAULT_PLAN_CATALOG.free.monthlyCredits, DEFAULT_PLAN_CATALOG[highestAdminPlan]?.monthlyCredits || 100) : DEFAULT_PLAN_CATALOG.free.monthlyCredits;
   const buildDefaultCredits = () => ({
     userId,
     balance: starterCredits,
     monthlyAllowance: starterCredits,
+    isUnlimited: false,
     totalSpent: 0,
     voiceSecondsUsed: 0,
     updatedAt: now
@@ -2717,6 +3060,7 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
           status: sub.status,
           interval: sub.interval,
           gateway: sub.gateway,
+          isOwnerUnlimited: false,
           startDateMs: sub.startDateMs,
           expiryDateMs: sub.expiryDateMs,
           updatedAt: Timestamp.now()
@@ -2736,14 +3080,51 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
           expiryDateMs: Number(d.expiryDateMs) || now + 30 * 86400 * 1e3,
           updatedAt: now
         };
-        if (sub.plan !== "free" && !isAdminUser && sub.expiryDateMs > 0 && now > sub.expiryDateMs) {
-          sub.plan = "free";
-          sub.status = "expired";
-          await subRef.update({
-            plan: "free",
-            status: "expired",
-            updatedAt: Timestamp.now()
-          });
+        if (isAdminUser) {
+          const expectedGateway = highestAdminPlan === "free" ? "system" : "admin_unlock";
+          const needsSync = sub.plan !== highestAdminPlan || sub.gateway === "owner_unlimited" || Boolean(d.isOwnerUnlimited) || sub.gateway !== expectedGateway;
+          sub.plan = highestAdminPlan;
+          sub.status = "active";
+          sub.gateway = expectedGateway;
+          sub.isOwnerUnlimited = false;
+          if (needsSync) {
+            await subRef.set(
+              {
+                userId,
+                plan: highestAdminPlan,
+                status: "active",
+                gateway: expectedGateway,
+                isOwnerUnlimited: false,
+                updatedAt: Timestamp.now()
+              },
+              { merge: true }
+            );
+          }
+        } else {
+          if (sub.gateway === "owner_unlimited" || sub.gateway === "admin_unlock" || d.isOwnerUnlimited) {
+            sub.plan = "free";
+            sub.status = "active";
+            sub.gateway = "system";
+            sub.isOwnerUnlimited = false;
+            await subRef.set(
+              {
+                plan: "free",
+                status: "active",
+                gateway: "system",
+                isOwnerUnlimited: false,
+                updatedAt: Timestamp.now()
+              },
+              { merge: true }
+            );
+          } else if (sub.plan !== "free" && sub.expiryDateMs > 0 && now > sub.expiryDateMs) {
+            sub.plan = "free";
+            sub.status = "expired";
+            await subRef.update({
+              plan: "free",
+              status: "expired",
+              updatedAt: Timestamp.now()
+            });
+          }
         }
       }
       let credits;
@@ -2753,6 +3134,7 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
           userId: credits.userId,
           balance: credits.balance,
           monthlyAllowance: credits.monthlyAllowance,
+          isUnlimited: false,
           totalSpent: credits.totalSpent,
           voiceSecondsUsed: credits.voiceSecondsUsed,
           updatedAt: Timestamp.now()
@@ -2761,8 +3143,9 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
         const c = credSnap.data();
         credits = {
           userId,
-          balance: Number(c.balance) || 0,
-          monthlyAllowance: Number(c.monthlyAllowance) || starterCredits,
+          balance: isAdminUser ? Math.max(Number(c.balance) || 0, starterCredits) : Number(c.balance) || 0,
+          monthlyAllowance: isAdminUser ? starterCredits : Number(c.monthlyAllowance) || starterCredits,
+          isUnlimited: false,
           totalSpent: Number(c.totalSpent) || 0,
           voiceSecondsUsed: Number(c.voiceSecondsUsed) || 0,
           updatedAt: now
@@ -2770,14 +3153,44 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
       }
       memSubs.set(userId, sub);
       memCredits.set(userId, credits);
-      return { subscription: sub, credits };
+      return {
+        subscription: sub,
+        credits,
+        entitlements: resolveUserEntitlements(
+          sub.plan,
+          isAdminUser,
+          DEFAULT_PLAN_CATALOG[sub.plan],
+          adminUnlocks
+        )
+      };
     },
     () => {
       let sub = memSubs.get(userId);
       if (!sub) {
         sub = buildDefaultSub();
         memSubs.set(userId, sub);
-      } else if (sub.plan !== "free" && !isAdminUser && now > sub.expiryDateMs) {
+      } else if (isAdminUser) {
+        sub = {
+          ...sub,
+          userEmail: email || sub.userEmail,
+          plan: highestAdminPlan,
+          status: "active",
+          gateway: highestAdminPlan === "free" ? "system" : "admin_unlock",
+          isOwnerUnlimited: false,
+          updatedAt: now
+        };
+        memSubs.set(userId, sub);
+      } else if (sub.gateway === "owner_unlimited" || sub.gateway === "admin_unlock" || sub.isOwnerUnlimited) {
+        sub = {
+          ...sub,
+          plan: "free",
+          status: "active",
+          gateway: "system",
+          isOwnerUnlimited: false,
+          updatedAt: now
+        };
+        memSubs.set(userId, sub);
+      } else if (sub.plan !== "free" && now > sub.expiryDateMs) {
         sub.plan = "free";
         sub.status = "expired";
         sub.updatedAt = now;
@@ -2786,8 +3199,26 @@ async function getOrInitUserBillingState(userId, email, isAdminUser = false) {
       if (!credits) {
         credits = buildDefaultCredits();
         memCredits.set(userId, credits);
+      } else if (isAdminUser) {
+        credits = {
+          ...credits,
+          balance: Math.max(credits.balance || 0, starterCredits),
+          monthlyAllowance: starterCredits,
+          isUnlimited: false,
+          updatedAt: now
+        };
+        memCredits.set(userId, credits);
       }
-      return { subscription: sub, credits };
+      return {
+        subscription: sub,
+        credits,
+        entitlements: resolveUserEntitlements(
+          sub.plan,
+          isAdminUser,
+          DEFAULT_PLAN_CATALOG[sub.plan],
+          adminUnlocks
+        )
+      };
     }
   );
 }
@@ -3239,8 +3670,11 @@ async function processRefundAtomically(params) {
     }
   );
 }
-async function cancelUserSubscription(userId) {
-  const { subscription } = await getOrInitUserBillingState(userId);
+async function cancelUserSubscription(userId, isAdminUser = false) {
+  const { subscription } = await getOrInitUserBillingState(userId, void 0, isAdminUser);
+  if (isAdminUser || subscription.isOwnerUnlimited) {
+    return subscription;
+  }
   const updated = {
     ...subscription,
     plan: "free",
@@ -3635,12 +4069,12 @@ function buildDailyUsageSummary(userId, utcDate, used, limit) {
     resetDateUtc: getNextUtcMidnightIso()
   };
 }
-async function getDailyChatUsage(rawUserId, planId = "free") {
+async function getDailyChatUsage(rawUserId, planId = "free", isAdminUser = false) {
   const safeUserId = sanitizeDailyUsageUserId(rawUserId);
   const utcDate = getCurrentUtcDateKey();
   const docId = `${safeUserId}_${utcDate}`;
   const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
-  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
+  const limit = isAdminUser ? -1 : planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
   const used = await withFirestore(
     async (db) => {
       const snap = await db.collection("daily_usage").doc(docId).get();
@@ -3661,12 +4095,12 @@ async function getDailyChatUsage(rawUserId, planId = "free") {
   );
   return buildDailyUsageSummary(safeUserId, utcDate, used, limit);
 }
-async function incrementDailyChatUsage(rawUserId, planId = "free") {
+async function incrementDailyChatUsage(rawUserId, planId = "free", isAdminUser = false) {
   const safeUserId = sanitizeDailyUsageUserId(rawUserId);
   const utcDate = getCurrentUtcDateKey();
   const docId = `${safeUserId}_${utcDate}`;
   const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
-  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
+  const limit = isAdminUser ? -1 : planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
   const nextUsed = await withFirestore(
     async (db) => {
       const docRef = db.collection("daily_usage").doc(docId);
@@ -3868,7 +4302,7 @@ var VOICE_MODEL_CATALOG = [
     provider: "gemini",
     providerName: "Gemini Neural HD",
     providerVoiceId: "Kore",
-    name: "Kavya \u2014 Indian Female (Warm & Sweet)",
+    name: "Kaya \u2014 Indian Female (Warm & Sweet)",
     gender: "female",
     language: "Hindi / Hinglish / English",
     languageCode: "en-IN",
@@ -3902,7 +4336,7 @@ var VOICE_MODEL_CATALOG = [
     provider: "gemini",
     providerName: "Gemini Neural HD",
     providerVoiceId: "Fenrir",
-    name: "Aarav \u2014 Indian Male (Deep & Warm)",
+    name: "Kumar \u2014 Indian Male (Deep & Warm)",
     gender: "male",
     language: "Hindi / Hinglish / English",
     languageCode: "en-IN",
@@ -3954,7 +4388,7 @@ var VOICE_MODEL_CATALOG = [
     provider: "sarvam",
     providerName: "Sarvam AI (Bulbul v2)",
     providerVoiceId: "anushka",
-    name: "Anushka \u2014 Native Hindi & Indian Languages",
+    name: "Sanjana \u2014 Native Hindi & Indian Languages",
     gender: "female",
     language: "Hindi / Indian Languages",
     languageCode: "hi-IN",
@@ -4633,7 +5067,8 @@ async function synthesizeSpeechWithFailover(ai2, req) {
   const hasDevanagari = /[\u0900-\u097F]/.test(normalizedText);
   const isHindiText = hasDevanagari || lang.startsWith("hi") || /\b(namaste|kaise|kya|aap|haan|nahi)\b/i.test(normalizedText);
   const { models, providers } = await getAvailableVoiceModels();
-  const excluded = new Set(req.excludeProviders || []);
+  const callerExcluded = new Set(req.excludeProviders || []);
+  const excluded = new Set(callerExcluded);
   const geminiHasEligibleModel = quotaManager.isModelAvailable("gemini-3.8-flash-lite-tts") || quotaManager.isModelAvailable("gemini-3.8-flash-tts");
   if (!geminiHasEligibleModel) {
     excluded.add("gemini");
@@ -4641,10 +5076,11 @@ async function synthesizeSpeechWithFailover(ai2, req) {
   const activeProviders = providers.filter((p) => p.available && !excluded.has(p.id));
   if (activeProviders.length === 0) {
     const snap = quotaManager.getTtsHealthSnapshot(Boolean(process.env.GEMINI_API_KEY));
-    const msg = excluded.has("gemini") && snap.reason ? snap.reason : "No configured cloud TTS providers are currently available.";
+    const geminiExhaustedAutomatically = !callerExcluded.has("gemini") && !geminiHasEligibleModel;
+    const msg = callerExcluded.has("gemini") ? "No other configured TTS providers are currently available." : geminiExhaustedAutomatically && snap.reason ? snap.reason : snap.status === "unconfigured" ? snap.reason : "No configured cloud TTS providers are currently available.";
     const noProvErr = new Error(msg);
-    noProvErr.status = snap.status === "daily_quota_exhausted" || snap.status === "rate_limited" ? 429 : 503;
-    noProvErr.isDailyQuota = snap.status === "daily_quota_exhausted";
+    noProvErr.status = !callerExcluded.has("gemini") && (snap.status === "daily_quota_exhausted" || snap.status === "rate_limited") ? 429 : 503;
+    noProvErr.isDailyQuota = !callerExcluded.has("gemini") && snap.status === "daily_quota_exhausted";
     throw noProvErr;
   }
   let requestedProvider = req.provider;
@@ -4931,18 +5367,368 @@ async function getVoiceHealthReport(ai2, probe = false) {
       }
     },
     tier2Secondary: secondaryProviders,
-    tier3Tertiary: {
-      id: "browser_speech",
-      displayName: "Browser SpeechSynthesis (Free Built-In Voice)",
-      configured: true,
-      note: "Automatic free client-side fallback when cloud neural voices are temporarily busy or quota-limited. Always 100% free."
-    },
     ttsMetrics: quotaManager.getTtsStatus()
   };
 }
 
-// src/server/payment-gateways.ts
+// src/server/pdf-generator.ts
+import fs from "fs";
+import path from "path";
 import crypto6 from "crypto";
+import { fileURLToPath } from "url";
+import PDFDocument from "pdfkit";
+var PDF_TTL_MS = 60 * 60 * 1e3;
+var MAX_STORED_PDFS = 150;
+var generatedPdfStore = /* @__PURE__ */ new Map();
+function resolveFontsDir() {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(process.cwd(), "src/server/assets/fonts"),
+    path.join(process.cwd(), "api/fonts"),
+    path.join(__dirname, "assets/fonts"),
+    path.join(__dirname, "fonts")
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "NotoSans-Regular.ttf")) && fs.existsSync(path.join(dir, "NotoSansDevanagari-Regular.ttf"))) {
+      return dir;
+    }
+  }
+  throw new Error("Unicode font assets (NotoSans & NotoSansDevanagari) not found.");
+}
+function sanitizeFileName(raw) {
+  const base = String(raw || "kyron-document").trim().replace(/\.pdf$/i, "").replace(/[^\w\-\s\u0900-\u097F]+/g, "").replace(/\s+/g, "-").slice(0, 80);
+  return `${base || "kyron-document"}.pdf`;
+}
+function isExplicitPdfGenerationRequest(text) {
+  const normalized = String(text || "").trim().toLowerCase();
+  if (!normalized) return false;
+  return /\b(create|generate|make|export|save|prepare|download|write|build)\b[\s\S]{0,60}\bpdf\b|\bpdf\b[\s\S]{0,40}\b(file|document|notes|report|summary|download|banao|bana|banaye|kardo)\b|पीडीएफ/.test(
+    normalized
+  );
+}
+var DEVANAGARI_CHAR_RE = /[\u0900-\u097F\uA8E0-\uA8FF\u1CD0-\u1CFF]/;
+function splitInlineFormatting(line) {
+  const out = [];
+  const tokenRe = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      out.push({ text: line.slice(lastIndex, match.index), bold: false, code: false });
+    }
+    const raw = match[0];
+    if (raw.startsWith("`") && raw.endsWith("`")) {
+      out.push({ text: raw.slice(1, -1), bold: false, code: true });
+    } else {
+      out.push({ text: raw.slice(2, -2), bold: true, code: false });
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < line.length) {
+    out.push({ text: line.slice(lastIndex), bold: false, code: false });
+  }
+  return out;
+}
+function segmentByScriptAndStyle(line, forceBold = false) {
+  const styledChunks = splitInlineFormatting(line);
+  const segments = [];
+  for (const chunk of styledChunks) {
+    const clean = chunk.text.replace(/\r/g, "");
+    if (!clean) continue;
+    let currentText = "";
+    let currentIsDevanagari = DEVANAGARI_CHAR_RE.test(clean[0]);
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      const isNeutral = /[\s.,;:!?()[\]{}"'\/\-+*%#@&=<>|~^0-9]/.test(ch);
+      const charIsDev = isNeutral ? currentIsDevanagari : DEVANAGARI_CHAR_RE.test(ch);
+      if (charIsDev !== currentIsDevanagari && currentText.length > 0) {
+        segments.push({
+          text: currentText,
+          isDevanagari: currentIsDevanagari,
+          bold: forceBold || chunk.bold,
+          code: chunk.code
+        });
+        currentText = ch;
+        currentIsDevanagari = charIsDev;
+      } else {
+        currentText += ch;
+      }
+    }
+    if (currentText.length > 0) {
+      segments.push({
+        text: currentText,
+        isDevanagari: currentIsDevanagari,
+        bold: forceBold || chunk.bold,
+        code: chunk.code
+      });
+    }
+  }
+  return segments;
+}
+function renderSegmentedLine(doc, text, options) {
+  const segments = segmentByScriptAndStyle(text, Boolean(options.bold));
+  if (segments.length === 0) {
+    doc.moveDown(0.35);
+    return;
+  }
+  const baseColor = options.color || "#111827";
+  const startX = options.x ?? doc.page.margins.left;
+  const maxWidth = options.width ?? doc.page.width - doc.page.margins.left - doc.page.margins.right - (startX - doc.page.margins.left);
+  segments.forEach((seg, idx) => {
+    const isLast = idx === segments.length - 1;
+    const fontName = seg.isDevanagari ? seg.bold ? "NotoDevBold" : "NotoDevRegular" : seg.bold ? "NotoSansBold" : "NotoSansRegular";
+    doc.font(fontName).fontSize(options.fontSize).fillColor(seg.code ? "#0369a1" : baseColor).text(seg.text, idx === 0 ? startX : void 0, idx === 0 ? doc.y : void 0, {
+      width: maxWidth,
+      continued: !isLast,
+      lineGap: options.lineGap ?? 3,
+      align: options.align ?? "left"
+    });
+  });
+}
+function renderMarkdownTable(doc, tableLines) {
+  const rows = tableLines.filter((line) => !/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(line)).map(
+    (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim())
+  ).filter((cells) => cells.length > 0);
+  if (rows.length === 0) return;
+  const usableWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+  const colCount = Math.max(...rows.map((r) => r.length));
+  const colWidth = usableWidth / colCount;
+  const startX = doc.page.margins.left;
+  doc.moveDown(0.3);
+  rows.forEach((cells, rowIdx) => {
+    const isHeader = rowIdx === 0;
+    const rowTextHeights = cells.map((cell) => {
+      const hasDev = DEVANAGARI_CHAR_RE.test(cell);
+      doc.font(hasDev ? isHeader ? "NotoDevBold" : "NotoDevRegular" : isHeader ? "NotoSansBold" : "NotoSansRegular").fontSize(9.5);
+      return doc.heightOfString(cell || " ", { width: colWidth - 10 });
+    });
+    const rowHeight = Math.max(22, Math.max(...rowTextHeights) + 10);
+    if (doc.y + rowHeight > doc.page.height - doc.page.margins.bottom - 18) {
+      doc.addPage();
+    }
+    const rowY = doc.y;
+    doc.save().rect(startX, rowY, usableWidth, rowHeight).fillColor(isHeader ? "#eef2ff" : rowIdx % 2 === 1 ? "#ffffff" : "#f8fafc").fill().strokeColor("#cbd5e1").lineWidth(0.5).rect(startX, rowY, usableWidth, rowHeight).stroke().restore();
+    for (let colIdx = 0; colIdx < colCount; colIdx += 1) {
+      const cellText = cells[colIdx] || "";
+      const cellX = startX + colIdx * colWidth;
+      if (colIdx > 0) {
+        doc.save().moveTo(cellX, rowY).lineTo(cellX, rowY + rowHeight).strokeColor("#cbd5e1").lineWidth(0.5).stroke().restore();
+      }
+      const hasDev = DEVANAGARI_CHAR_RE.test(cellText);
+      doc.font(hasDev ? isHeader ? "NotoDevBold" : "NotoDevRegular" : isHeader ? "NotoSansBold" : "NotoSansRegular").fontSize(9.5).fillColor(isHeader ? "#1e1b4b" : "#1f2937").text(cellText, cellX + 5, rowY + 5, {
+        width: colWidth - 10,
+        lineGap: 2
+      });
+    }
+    doc.y = rowY + rowHeight;
+    doc.x = startX;
+  });
+  doc.moveDown(0.5);
+}
+async function renderUnicodePdfBuffer(input) {
+  const fontsDir = resolveFontsDir();
+  return await new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 54, bottom: 54, left: 50, right: 50 },
+      bufferPages: true,
+      info: {
+        Title: input.title || "KYRON AI Document",
+        Author: "KYRON AI",
+        Creator: "KYRON AI Unicode PDF Engine"
+      }
+    });
+    const chunks = [];
+    doc.on("data", (chunk) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    doc.registerFont("NotoSansRegular", path.join(fontsDir, "NotoSans-Regular.ttf"));
+    doc.registerFont("NotoSansBold", path.join(fontsDir, "NotoSans-Bold.ttf"));
+    doc.registerFont("NotoDevRegular", path.join(fontsDir, "NotoSansDevanagari-Regular.ttf"));
+    doc.registerFont("NotoDevBold", path.join(fontsDir, "NotoSansDevanagari-Bold.ttf"));
+    const usableWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+    renderSegmentedLine(doc, input.title || "KYRON AI Document", {
+      fontSize: 18,
+      color: "#0f172a",
+      bold: true,
+      lineGap: 4
+    });
+    if (input.subtitle) {
+      renderSegmentedLine(doc, input.subtitle, {
+        fontSize: 10,
+        color: "#475569",
+        lineGap: 2
+      });
+    }
+    doc.save().moveTo(doc.page.margins.left, doc.y + 4).lineTo(doc.page.width - doc.page.margins.right, doc.y + 4).strokeColor("#cbd5e1").lineWidth(1).stroke().restore();
+    doc.y += 14;
+    const lines = String(input.markdownContent || "").replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const rawLine = lines[i];
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        doc.moveDown(0.35);
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith("```")) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        i += 1;
+        const blockText = codeLines.join("\n") || " ";
+        doc.font("NotoSansRegular").fontSize(9.5);
+        const boxHeight = Math.max(24, doc.heightOfString(blockText, { width: usableWidth - 16 }) + 14);
+        if (doc.y + boxHeight > doc.page.height - doc.page.margins.bottom - 18) {
+          doc.addPage();
+        }
+        const boxY = doc.y;
+        doc.save().roundedRect(doc.page.margins.left, boxY, usableWidth, boxHeight, 4).fill("#f1f5f9").stroke("#cbd5e1").restore();
+        renderSegmentedLine(doc, blockText, {
+          x: doc.page.margins.left + 8,
+          width: usableWidth - 16,
+          fontSize: 9.5,
+          color: "#0f172a",
+          lineGap: 2
+        });
+        doc.y = Math.max(doc.y + 6, boxY + boxHeight + 6);
+        doc.x = doc.page.margins.left;
+        continue;
+      }
+      if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
+        const tableLines = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          tableLines.push(lines[i]);
+          i += 1;
+        }
+        renderMarkdownTable(doc, tableLines);
+        continue;
+      }
+      const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const size = level === 1 ? 15 : level === 2 ? 13 : 11.5;
+        doc.moveDown(0.35);
+        renderSegmentedLine(doc, headingMatch[2], {
+          fontSize: size,
+          color: "#1e293b",
+          bold: true,
+          lineGap: 3
+        });
+        doc.moveDown(0.2);
+        i += 1;
+        continue;
+      }
+      if (/^([-*_]){3,}$/.test(trimmed)) {
+        doc.save().moveTo(doc.page.margins.left, doc.y + 4).lineTo(doc.page.width - doc.page.margins.right, doc.y + 4).strokeColor("#e2e8f0").lineWidth(0.75).stroke().restore();
+        doc.y += 10;
+        i += 1;
+        continue;
+      }
+      const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+      const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+      if (bulletMatch || numMatch) {
+        const marker = bulletMatch ? "\u2022 " : `${numMatch[1]} `;
+        const body = bulletMatch ? bulletMatch[1] : numMatch[2];
+        renderSegmentedLine(doc, `${marker}${body}`, {
+          x: doc.page.margins.left + 12,
+          width: usableWidth - 12,
+          fontSize: 10.5,
+          color: "#1f2937",
+          lineGap: 3
+        });
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith(">")) {
+        const quoteText = trimmed.replace(/^>\s*/, "");
+        renderSegmentedLine(doc, quoteText, {
+          x: doc.page.margins.left + 12,
+          width: usableWidth - 12,
+          fontSize: 10.5,
+          color: "#475569",
+          lineGap: 3
+        });
+        i += 1;
+        continue;
+      }
+      renderSegmentedLine(doc, trimmed, {
+        fontSize: 10.5,
+        color: "#1f2937",
+        lineGap: 3.5
+      });
+      i += 1;
+    }
+    const pageRange = doc.bufferedPageRange();
+    for (let pageIdx = 0; pageIdx < pageRange.count; pageIdx += 1) {
+      doc.switchToPage(pageRange.start + pageIdx);
+      const footerY = doc.page.height - 36;
+      doc.font("NotoSansRegular").fontSize(8.5).fillColor("#64748b").text(
+        `KYRON AI \u2022 Page ${pageIdx + 1} of ${pageRange.count}`,
+        doc.page.margins.left,
+        footerY,
+        { width: usableWidth, align: "center" }
+      );
+    }
+    doc.end();
+  });
+}
+function pruneExpiredPdfs() {
+  const now = Date.now();
+  for (const [id, rec] of generatedPdfStore.entries()) {
+    if (now - rec.createdAt > PDF_TTL_MS) {
+      generatedPdfStore.delete(id);
+    }
+  }
+  while (generatedPdfStore.size > MAX_STORED_PDFS) {
+    const oldestKey = generatedPdfStore.keys().next().value;
+    if (!oldestKey) break;
+    generatedPdfStore.delete(oldestKey);
+  }
+}
+async function createStoredPdfDocument(input) {
+  pruneExpiredPdfs();
+  const buffer = await renderUnicodePdfBuffer({
+    title: input.title,
+    subtitle: input.subtitle,
+    markdownContent: input.markdownContent
+  });
+  const id = `pdf_${crypto6.randomBytes(12).toString("hex")}`;
+  const fileName = sanitizeFileName(input.fileName || input.title);
+  const record = {
+    id,
+    ownerId: input.ownerId,
+    fileName,
+    title: input.title,
+    subtitle: input.subtitle,
+    buffer,
+    sizeBytes: buffer.length,
+    createdAt: Date.now()
+  };
+  generatedPdfStore.set(id, record);
+  return {
+    record,
+    artifact: {
+      id,
+      title: input.title,
+      fileName,
+      downloadUrl: `/api/pdf/${id}`,
+      sizeBytes: buffer.length,
+      createdAt: record.createdAt
+    }
+  };
+}
+function getStoredPdfDocument(pdfId) {
+  pruneExpiredPdfs();
+  return generatedPdfStore.get(pdfId) || null;
+}
+
+// src/server/payment-gateways.ts
+import crypto7 from "crypto";
 function readEnvConfig(key) {
   const raw = (process.env[key] || "").trim();
   if (!raw) return "";
@@ -5003,7 +5789,7 @@ function getPaymentGatewaysStatus() {
       id: "stripe",
       name: "Stripe",
       region: "International",
-      methods: ["International Cards", "Apple Pay", "Google Pay"],
+      methods: ["International Cards", "Phone Pay", "Google Pay"],
       configured: Boolean(stripeKey),
       isLiveMode: Boolean(stripeKey && stripeKey.startsWith("sk_live_")),
       missingEnvVars: [...!stripeKey ? ["STRIPE_SECRET_KEY"] : []],
@@ -5016,7 +5802,7 @@ function safeTimingEqualHexOrUtf8(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
-  return crypto6.timingSafeEqual(bufA, bufB);
+  return crypto7.timingSafeEqual(bufA, bufB);
 }
 async function createGatewayOrder(params) {
   const { gateway, orderId, userId, userEmail, planId, interval, amountMinor, currency, appOrigin } = params;
@@ -5128,7 +5914,7 @@ async function createGatewayOrder(params) {
       paymentInstrument: { type: "PAY_PAGE" }
     };
     const base64Payload = Buffer.from(JSON.stringify(payloadObj)).toString("base64");
-    const checksum = crypto6.createHash("sha256").update(`${base64Payload}/pg/v1/pay${saltKey}`).digest("hex") + `###${saltIndex}`;
+    const checksum = crypto7.createHash("sha256").update(`${base64Payload}/pg/v1/pay${saltKey}`).digest("hex") + `###${saltIndex}`;
     const ppRes = await fetch(`${baseUrl}/pg/v1/pay`, {
       method: "POST",
       headers: {
@@ -5228,7 +6014,7 @@ async function verifyPaymentWithGatewayServer(params) {
         reason: "Missing razorpay_payment_id or razorpay_signature"
       };
     }
-    const expectedSig = crypto6.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
+    const expectedSig = crypto7.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
     if (!safeTimingEqualHexOrUtf8(signature, expectedSig)) {
       return {
         verified: false,
@@ -5367,9 +6153,9 @@ async function verifyPaymentWithGatewayServer(params) {
     }
     const isProd = readEnvConfig("PHONEPE_ENV") === "production";
     const baseUrl = isProd ? "https://api.phonepe.com/apis/hermes" : "https://api-preprod.phonepe.com/apis/pg-sandbox";
-    const path = `/pg/v1/status/${merchantId}/${orderId}`;
-    const checksum = crypto6.createHash("sha256").update(`${path}${saltKey}`).digest("hex") + `###${saltIndex}`;
-    const ppRes = await fetch(`${baseUrl}${path}`, {
+    const path2 = `/pg/v1/status/${merchantId}/${orderId}`;
+    const checksum = crypto7.createHash("sha256").update(`${path2}${saltKey}`).digest("hex") + `###${saltIndex}`;
+    const ppRes = await fetch(`${baseUrl}${path2}`, {
       headers: {
         "Content-Type": "application/json",
         "X-VERIFY": checksum,
@@ -5466,7 +6252,7 @@ async function verifyPaymentWithGatewayServer(params) {
 function verifyRazorpayWebhookSignature(rawBody, signatureHeader) {
   const secret = readEnvConfig("RAZORPAY_WEBHOOK_SECRET");
   if (!secret || !signatureHeader) return false;
-  const expected = crypto6.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = crypto7.createHmac("sha256", secret).update(rawBody).digest("hex");
   return safeTimingEqualHexOrUtf8(signatureHeader, expected);
 }
 function verifyStripeWebhookSignature(rawBody, stripeSignatureHeader) {
@@ -5483,7 +6269,7 @@ function verifyStripeWebhookSignature(rawBody, stripeSignatureHeader) {
   if (!timestamp || !v1) return false;
   const ageSec = Math.abs(Math.floor(Date.now() / 1e3) - Number(timestamp));
   if (!Number.isFinite(ageSec) || ageSec > 300) return false;
-  const expected = crypto6.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
+  const expected = crypto7.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
   return safeTimingEqualHexOrUtf8(v1, expected);
 }
 function verifyCashfreeWebhookSignature(rawBody, signatureHeader, timestampHeader) {
@@ -5495,14 +6281,14 @@ function verifyCashfreeWebhookSignature(rawBody, signatureHeader, timestampHeade
     const ageSec = Math.abs(Math.floor(Date.now() / 1e3) - tsSec);
     if (!Number.isFinite(ageSec) || ageSec > 300) return false;
   }
-  const expected = crypto6.createHmac("sha256", secret).update(`${timestampHeader}${rawBody}`).digest("base64");
+  const expected = crypto7.createHmac("sha256", secret).update(`${timestampHeader}${rawBody}`).digest("base64");
   return safeTimingEqualHexOrUtf8(signatureHeader, expected);
 }
 function verifyPhonePeWebhookSignature(base64Response, xVerifyHeader) {
   const saltKey = readEnvConfig("PHONEPE_SALT_KEY");
   const saltIndex = readEnvConfig("PHONEPE_SALT_INDEX") || "1";
   if (!saltKey || !xVerifyHeader || !base64Response) return false;
-  const expected = `${crypto6.createHash("sha256").update(`${base64Response}${saltKey}`).digest("hex")}###${saltIndex}`;
+  const expected = `${crypto7.createHash("sha256").update(`${base64Response}${saltKey}`).digest("hex")}###${saltIndex}`;
   return safeTimingEqualHexOrUtf8(xVerifyHeader, expected);
 }
 async function issueGatewayRefund(params) {
@@ -5587,7 +6373,7 @@ async function issueGatewayRefund(params) {
 }
 
 // src/server/task-planner.ts
-import crypto7 from "crypto";
+import crypto8 from "crypto";
 
 // src/server/agent-types.ts
 var ALLOWED_AUTO_TOOLS = [
@@ -5988,7 +6774,7 @@ function buildDeterministicPlanSteps(analysis) {
 async function createExecutionPlan(params) {
   const analysis = analyzeObjectiveComplexity(params.objective);
   const now = Date.now();
-  const planId = `plan_${now}_${crypto7.randomBytes(3).toString("hex")}`;
+  const planId = `plan_${now}_${crypto8.randomBytes(3).toString("hex")}`;
   let steps = null;
   let strategySummary = "";
   if (params.llmCaller && analysis.needsMultiStep) {
@@ -6220,10 +7006,10 @@ function verifyPlanCompletion(plan, _objective) {
 }
 
 // src/server/agent-orchestrator.ts
-import crypto11 from "crypto";
+import crypto12 from "crypto";
 
 // src/server/permission-guard.ts
-import crypto8 from "crypto";
+import crypto9 from "crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 var memAuditLogs = [];
@@ -6452,7 +7238,7 @@ function evaluateToolPermission(params) {
 }
 async function recordToolAudit(entry) {
   const fullEntry = {
-    auditId: `audit_${Date.now()}_${crypto8.randomBytes(3).toString("hex")}`,
+    auditId: `audit_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
     timestamp: Date.now(),
     userId: entry.userId,
     runId: entry.runId,
@@ -6488,10 +7274,10 @@ function listToolAudits(userId, limit = 40) {
 }
 
 // src/server/memory-engine.ts
-import crypto10 from "crypto";
+import crypto11 from "crypto";
 
 // src/server/memory-store.ts
-import crypto9 from "crypto";
+import crypto10 from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 var COLLECTION_RECORDS = "memory_records";
 var COLLECTION_SETTINGS = "memory_settings";
@@ -6657,7 +7443,7 @@ async function saveUserMemorySettings(userId, updates) {
 }
 async function recordMemoryActivity(userId, action, summary, memoryId) {
   const entry = {
-    id: `mact_${Date.now()}_${crypto9.randomBytes(3).toString("hex")}`,
+    id: `mact_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
     userId,
     action,
     summary: summary.slice(0, 260),
@@ -7247,7 +8033,7 @@ function classifyMemorySnippet(text, hintType, hintCategory) {
     normalizedKey = `stack:${keywords.slice(0, 2).join("_") || "general"}`;
     importance = 7;
   } else {
-    normalizedKey = `${category}:${keywords.slice(0, 3).join("_") || crypto10.createHash("sha1").update(lower).digest("hex").slice(0, 8)}`;
+    normalizedKey = `${category}:${keywords.slice(0, 3).join("_") || crypto11.createHash("sha1").update(lower).digest("hex").slice(0, 8)}`;
   }
   if (/\b(remember|always|important|critical|never forget)\b/i.test(lower)) {
     importance = Math.min(10, importance + 1);
@@ -7401,7 +8187,7 @@ async function saveOrResolveMemory(input) {
   const sensitiveCheck = detectSensitivePersonalInfo(cleanContent);
   if (sensitiveCheck.sensitive && settings.askBeforeSensitive && !input.confirmSensitive) {
     const candidate = {
-      candidateId: `pmem_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`,
+      candidateId: `pmem_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
       content: cleanContent,
       memoryType: classified.memoryType,
       category: classified.category,
@@ -7510,7 +8296,7 @@ async function saveOrResolveMemory(input) {
   }
   const now = Date.now();
   const record = {
-    memoryId: `mem_${now}_${crypto10.randomBytes(4).toString("hex")}`,
+    memoryId: `mem_${now}_${crypto11.randomBytes(4).toString("hex")}`,
     userId: input.userId,
     memoryType: classified.memoryType,
     category: classified.category,
@@ -7743,7 +8529,7 @@ async function upsertShortTermConversationSummary(params) {
   }
   const now = Date.now();
   return saveMemoryRecord({
-    memoryId: `mem_st_${now}_${crypto10.randomBytes(3).toString("hex")}`,
+    memoryId: `mem_st_${now}_${crypto11.randomBytes(3).toString("hex")}`,
     userId: params.userId,
     memoryType: "short_term",
     category: "conversation_summary",
@@ -9748,7 +10534,7 @@ async function runWithAbortTimeout(work, timeoutMs, parentSignal, label = "Step 
 }
 function appendLog(run, phase, level, message, stepId, metadata) {
   const entry = {
-    id: `log_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
+    id: `log_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
     timestamp: Date.now(),
     phase,
     level,
@@ -9991,7 +10777,7 @@ async function executeRunLoop(runId) {
             candidateStep.status = "waiting_approval";
             run.status = "waiting_approval";
             run.pendingApproval = {
-              approvalId: `appr_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
+              approvalId: `appr_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
               stepId: candidateStep.id,
               stepTitle: candidateStep.title,
               tool: candidateStep.tool,
@@ -10105,7 +10891,7 @@ async function executeRunLoop(runId) {
             step.attempts = Math.max(0, step.attempts - 1);
             run.status = "waiting_approval";
             run.pendingApproval = {
-              approvalId: `appr_${Date.now()}_${crypto11.randomBytes(3).toString("hex")}`,
+              approvalId: `appr_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
               stepId: step.id,
               stepTitle: step.title,
               tool: rawReason.toolId,
@@ -10287,7 +11073,7 @@ async function startAgentRun(options) {
   if (!cleanObjective) {
     throw new Error("Objective is required to start an agent task.");
   }
-  const runId = `run_${Date.now()}_${crypto11.randomBytes(4).toString("hex")}`;
+  const runId = `run_${Date.now()}_${crypto12.randomBytes(4).toString("hex")}`;
   const llmPlanner = options.llmPlanner ?? createGeminiLlmCaller(options.aiClient, options.preferredModel);
   const toolExecutor = options.toolExecutor ?? createDefaultToolExecutor(options.aiClient, options.preferredModel);
   const memoryLookup = await retrieveRelevantMemories({
@@ -10642,6 +11428,15 @@ var ai = new GoogleGenAI({
     }
   }
 });
+var ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: "v1beta",
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build"
+    }
+  }
+});
 var isGemini4Series = (modelName) => modelName === "gemini-4-hydrogen" || modelName === "gemini-4-argon" || modelName === "gemini-4-carbon" || modelName === "gemini-3.8-flash";
 async function withTimeout(promise, ms, label, onTimeout) {
   let timer;
@@ -10672,10 +11467,10 @@ Support multiple languages natively. Use clear formatting, markdown headers, bol
 
 [CORE CREATOR & DEVELOPER IDENTITY RULES]
 - When and ONLY when the user explicitly asks about who created, developed, made, or owns you (e.g. "Who created you?", "Who developed this AI?", "Who is your developer?", "Tumhe kisne banaya?"):
-  * In English: Respond "I was created by Sachin."
-  * In Hindi/Hinglish: Respond "\u092E\u0941\u091D\u0947 \u0938\u091A\u093F\u0928 (Sachin) \u0928\u0947 \u092C\u0928\u093E\u092F\u093E \u0939\u0948\u0964"
+  * In English: Respond "I was created by Sachin Kumar."
+  * In Hindi/Hinglish: Respond "\u092E\u0941\u091D\u0947 \u0938\u091A\u093F\u0928 (Sachin Kumar) \u0928\u0947 \u092C\u0928\u093E\u092F\u093E \u0939\u0948\u0964"
 - ABSOLUTE PROHIBITION ON AUTOMATIC CREATOR BRANDING:
-  * NEVER automatically append "Created by Sachin", "Developed by Sachin", or any creator signature to normal answers.
+  * NEVER automatically append "Created by Sachin Kumar", "Developed by Sachin Kumar", or any creator signature to normal answers.
   * Do NOT include creator information in every response, voice output, or chat message.
   * For EVERY other question, respond directly according to the user's actual request without mentioning Sachin, branding, or signatures.
 
@@ -10818,8 +11613,10 @@ app.get("/api/test-gemini", async (req, res) => {
     res.json({ success: false, error: err.message, status: err.status });
   }
 });
-app.post("/api/quota/config", (req, res) => {
-  const { dailyLimit } = req.body;
+app.post("/api/quota/config", async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  const { dailyLimit } = req.body || {};
   if (typeof dailyLimit === "number") {
     quotaManager.setDailyLimit(dailyLimit);
   }
@@ -11107,6 +11904,13 @@ app.get("/api/auth/session", async (req, res) => {
         user: null
       });
     }
+    const ownerVerificationRequired = isUnverifiedOwnerSession({
+      email: authUser.email,
+      emailVerified: authUser.emailVerified,
+      authMethod: authUser.authMethod
+    });
+    const isAdminUser = Boolean(authUser.isAdmin);
+    const billingState = await getOrInitUserBillingState(authUser.uid, authUser.email, isAdminUser).catch(() => null);
     return res.json({
       success: true,
       authenticated: true,
@@ -11115,8 +11919,11 @@ app.get("/api/auth/session", async (req, res) => {
         email: authUser.email,
         name: authUser.name,
         emailVerified: authUser.emailVerified,
-        isAdmin: Boolean(authUser.isAdmin),
-        authMethod: authUser.authMethod
+        isAdmin: isAdminUser,
+        authMethod: authUser.authMethod,
+        unlockedPlans: billingState?.entitlements?.unlockedPlans || [],
+        unlockedFeatures: billingState?.entitlements?.unlockedFeatures || [],
+        ...ownerVerificationRequired ? { ownerVerificationRequired: true } : {}
       }
     });
   } catch (err) {
@@ -11213,18 +12020,22 @@ app.get("/api/subscription/status", async (req, res) => {
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
     if (!authUser) {
       const now = Date.now();
-      const dailyUsage2 = await getDailyChatUsage(usageIdentity, "free");
+      const dailyUsage2 = await getDailyChatUsage(usageIdentity, "free", false);
+      const entitlements2 = resolveUserEntitlements("free", false, plansMap.free);
       return res.json({
         success: true,
         authenticated: false,
         isAdmin: false,
+        isOwnerUnlimited: false,
         user: null,
+        entitlements: entitlements2,
         subscription: {
           userId: "guest",
           plan: "free",
           status: "active",
           interval: "monthly",
           gateway: "system",
+          isOwnerUnlimited: false,
           startDateMs: now,
           expiryDateMs: now + 30 * 86400 * 1e3,
           renewalDate: new Date(now + 30 * 86400 * 1e3).toISOString().split("T")[0],
@@ -11234,6 +12045,7 @@ app.get("/api/subscription/status", async (req, res) => {
           userId: "guest",
           balance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
           monthlyAllowance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
+          isUnlimited: false,
           totalSpent: 0,
           voiceSecondsUsed: 0,
           updatedAt: now
@@ -11243,26 +12055,32 @@ app.get("/api/subscription/status", async (req, res) => {
         gateways
       });
     }
-    const { subscription, credits } = await getOrInitUserBillingState(
+    const isOwnerAdmin = Boolean(authUser.isAdmin);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(
       authUser.uid,
       authUser.email,
-      authUser.isAdmin
+      isOwnerAdmin
     );
-    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan, isOwnerAdmin);
     res.json({
       success: true,
       authenticated: true,
-      isAdmin: Boolean(authUser.isAdmin),
+      isAdmin: isOwnerAdmin,
+      isOwnerUnlimited: false,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
       user: {
         uid: authUser.uid,
         email: authUser.email,
         name: authUser.name,
         emailVerified: authUser.emailVerified,
-        isAdmin: Boolean(authUser.isAdmin),
+        isAdmin: isOwnerAdmin,
         authMethod: authUser.authMethod
       },
+      entitlements,
       subscription: {
         ...subscription,
+        isOwnerUnlimited: false,
         renewalDate: new Date(subscription.expiryDateMs).toISOString().split("T")[0]
       },
       credits,
@@ -11278,20 +12096,26 @@ app.get("/api/usage/daily", async (req, res) => {
   try {
     const authUser = await verifyRequestAuthUser(req.headers);
     const usageIdentity = resolveDailyUsageIdentity(req, authUser?.uid);
+    const isOwnerAdmin = Boolean(authUser?.isAdmin);
     let planId = "free";
+    let entitlements = resolveUserEntitlements("free", false);
     if (authUser) {
-      const { subscription } = await getOrInitUserBillingState(
+      const billing = await getOrInitUserBillingState(
         authUser.uid,
         authUser.email,
-        authUser.isAdmin
+        isOwnerAdmin
       );
-      planId = subscription.plan;
+      planId = billing.subscription.plan;
+      entitlements = billing.entitlements;
     }
-    const dailyUsage = await getDailyChatUsage(usageIdentity, planId);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, planId, isOwnerAdmin);
     res.json({
       success: true,
       authenticated: Boolean(authUser),
+      isAdmin: isOwnerAdmin,
+      isOwnerUnlimited: false,
       plan: planId,
+      entitlements,
       dailyUsage
     });
   } catch (err) {
@@ -11304,18 +12128,32 @@ app.get("/api/credits", async (req, res) => {
     return res.json({
       success: true,
       authenticated: false,
+      isOwnerUnlimited: false,
+      entitlements: resolveUserEntitlements("free", false),
       credits: {
         userId: "guest",
         balance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
         monthlyAllowance: DEFAULT_PLAN_CATALOG.free.monthlyCredits,
+        isUnlimited: false,
         totalSpent: 0,
         voiceSecondsUsed: 0,
         updatedAt: Date.now()
       }
     });
   }
-  const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin);
-  res.json({ success: true, authenticated: true, credits });
+  const isOwnerAdmin = Boolean(authUser.isAdmin);
+  const { credits, entitlements } = await getOrInitUserBillingState(
+    authUser.uid,
+    authUser.email,
+    isOwnerAdmin
+  );
+  res.json({
+    success: true,
+    authenticated: true,
+    isOwnerUnlimited: false,
+    entitlements,
+    credits
+  });
 });
 app.get("/api/transactions", async (req, res) => {
   const authUser = await requireAuthUser(req, res);
@@ -11330,6 +12168,13 @@ app.get("/api/transactions", async (req, res) => {
 app.post("/api/payment/create-order", async (req, res) => {
   const authUser = await requireAuthUser(req, res);
   if (!authUser) return;
+  if (authUser.isAdmin) {
+    return res.status(400).json({
+      error: "Verified Admin accounts unlock individual plans directly via Click to Unlock without payment or checkout.",
+      code: "ADMIN_USE_UNLOCK",
+      bypassPayment: true
+    });
+  }
   try {
     const {
       plan: planId,
@@ -11371,7 +12216,7 @@ app.post("/api/payment/create-order", async (req, res) => {
         code: "DUPLICATE_ORDER_IN_PROGRESS"
       });
     }
-    const localOrderId = `ord_${Date.now()}_${crypto12.randomBytes(5).toString("hex")}`;
+    const localOrderId = `ord_${Date.now()}_${crypto13.randomBytes(5).toString("hex")}`;
     const gatewayResult = await createGatewayOrder({
       gateway: validGateway,
       orderId: localOrderId,
@@ -11610,7 +12455,13 @@ app.post("/api/payment/cancel", async (req, res) => {
       }
       return res.json({ success: true, orderId, status: "cancelled" });
     }
-    const updatedSub = await cancelUserSubscription(authUser.uid);
+    if (authUser.isAdmin) {
+      return res.status(400).json({
+        error: "Verified Admin accounts do not use paid subscription billing renewals.",
+        code: "ADMIN_USE_UNLOCK"
+      });
+    }
+    const updatedSub = await cancelUserSubscription(authUser.uid, Boolean(authUser.isAdmin));
     res.json({
       success: true,
       message: "Subscription renewal cancelled cleanly.",
@@ -11754,12 +12605,14 @@ app.get("/api/admin/overview", async (req, res) => {
   const admin = await requireAdminUser(req, res);
   if (!admin) return;
   try {
-    const [plans, voiceProviders, voiceAvail, audit, voiceHistory] = await Promise.all([
+    const [plans, voiceProviders, voiceAvail, audit, voiceHistory, persistence, adminUnlocks] = await Promise.all([
       getPlanCatalog(),
       getVoiceProvidersStatus(),
       getAvailableVoiceModels(),
       getAdminPaymentAudit(),
-      getVoiceUsageHistory(void 0, 60)
+      getVoiceUsageHistory(void 0, 60),
+      getPersistenceDiagnosticsAsync(),
+      getAdminUnlocks(admin.uid)
     ]);
     res.json({
       success: true,
@@ -11769,7 +12622,8 @@ app.get("/api/admin/overview", async (req, res) => {
       activeVoiceModels: voiceAvail.models,
       audit,
       voiceHistory,
-      persistence: getPersistenceDiagnostics(),
+      persistence,
+      adminUnlocks,
       quota: {
         metrics: quotaManager.getMetrics(),
         resetEstimate: quotaManager.getResetEstimate()
@@ -11777,6 +12631,70 @@ app.get("/api/admin/overview", async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message || "Failed to load admin overview" });
+  }
+});
+app.post("/api/admin/unlock-feature", async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const { key } = req.body || {};
+    if (!isValidLockKey(key)) {
+      return res.status(400).json({ error: "Invalid plan or feature lock key.", code: "INVALID_LOCK_KEY" });
+    }
+    await unlockAdminKey(admin.uid, key);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      unlockedKey: key,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
+      subscription,
+      credits,
+      entitlements
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Failed to unlock feature" });
+  }
+});
+app.post("/api/admin/lock-feature", async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const { key } = req.body || {};
+    if (!isValidLockKey(key)) {
+      return res.status(400).json({ error: "Invalid plan or feature lock key.", code: "INVALID_LOCK_KEY" });
+    }
+    await lockAdminKey(admin.uid, key);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      lockedKey: key,
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
+      subscription,
+      credits,
+      entitlements
+    });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Failed to lock feature" });
+  }
+});
+app.post("/api/admin/reset-unlocks", async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    await resetAdminUnlocks(admin.uid);
+    const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
+    res.json({
+      success: true,
+      unlockedPlans: [],
+      unlockedFeatures: [],
+      subscription,
+      credits,
+      entitlements
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Failed to reset admin unlocks" });
   }
 });
 app.put("/api/admin/plans/:planId", async (req, res) => {
@@ -11881,6 +12799,78 @@ app.get("/api/admin/transactions", async (req, res) => {
   if (!admin) return;
   const audit = await getAdminPaymentAudit();
   res.json({ success: true, transactions: audit.transactions, orders: audit.orders, webhooks: audit.webhooks });
+});
+async function resolvePdfCallerOwnerId(req) {
+  const authUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+  if (authUser?.uid) return authUser.uid;
+  const rawSess = req.headers["x-kyron-session-id"];
+  const sess = typeof rawSess === "string" ? rawSess.trim() : "";
+  if (/^[a-zA-Z0-9_-]{12,64}$/.test(sess)) {
+    return `session:${sess}`;
+  }
+  return null;
+}
+app.post("/api/pdf/generate", async (req, res) => {
+  const ownerId = await resolvePdfCallerOwnerId(req);
+  if (!ownerId) {
+    return res.status(401).json({
+      error: "Authentication or active workspace session required to generate a PDF.",
+      code: "AUTH_REQUIRED"
+    });
+  }
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const title = typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 140) : "KYRON AI Document";
+    const subtitle = typeof body.subtitle === "string" ? body.subtitle.trim().slice(0, 180) : void 0;
+    const content = typeof body.content === "string" ? body.content : "";
+    const fileName = typeof body.fileName === "string" ? body.fileName : title;
+    if (!content.trim()) {
+      return res.status(400).json({ error: "Document content is required to generate a PDF.", code: "INVALID_REQUEST" });
+    }
+    const format = req.query.format === "binary" || body.format === "binary" ? "binary" : "json";
+    if (format === "binary") {
+      const buffer = await renderUnicodePdfBuffer({
+        title,
+        subtitle,
+        markdownContent: content
+      });
+      const safeName = `${fileName.replace(/\.pdf$/i, "").replace(/[^\w\-\s\u0900-\u097F]+/g, "").trim() || "kyron-document"}.pdf`;
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(safeName)}"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      return res.send(buffer);
+    }
+    const { artifact } = await createStoredPdfDocument({
+      ownerId,
+      title,
+      subtitle,
+      markdownContent: content,
+      fileName
+    });
+    return res.status(201).json({ success: true, pdf: artifact });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to generate Unicode PDF." });
+  }
+});
+app.get("/api/pdf/:pdfId", async (req, res) => {
+  const callerOwnerId = await resolvePdfCallerOwnerId(req);
+  if (!callerOwnerId) {
+    return res.status(401).json({
+      error: "Authentication or active workspace session required to download PDF.",
+      code: "AUTH_REQUIRED"
+    });
+  }
+  const record = getStoredPdfDocument(String(req.params.pdfId || ""));
+  if (!record) {
+    return res.status(404).json({ error: "PDF document not found or expired.", code: "PDF_NOT_FOUND" });
+  }
+  if (record.ownerId !== callerOwnerId) {
+    return res.status(403).json({ error: "Access denied to this PDF document.", code: "PDF_FORBIDDEN" });
+  }
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(record.fileName)}"`);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  return res.send(record.buffer);
 });
 async function streamAlternativeProvider(messages, effectiveSystemPrompt, temperature, res, isClientConnected, cacheKey, mode = "immediate") {
   const lastUserMsg = messages.slice().reverse().find((m) => m.role === "user");
@@ -12171,16 +13161,8 @@ app.post("/api/chat", async (req, res) => {
         error: "No AI provider API key is configured on the server. Please configure GEMINI_API_KEY (or GROQ_API_KEY / OPENAI_API_KEY) in environment variables."
       });
     }
-    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    if (typeof res.flushHeaders === "function") {
-      res.flushHeaders();
-    }
     let memoryCallerUid = null;
-    let verifiedAuthUser = null;
-    verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+    const verifiedAuthUser = await verifyRequestAuthUser(req.headers).catch(() => null);
     if (verifiedAuthUser?.uid) memoryCallerUid = verifiedAuthUser.uid;
     if (!memoryCallerUid) {
       const rawSess = req.headers["x-kyron-session-id"];
@@ -12189,24 +13171,76 @@ app.post("/api/chat", async (req, res) => {
         memoryCallerUid = `session:${sess}`;
       }
     }
+    const callerIsAdmin = Boolean(verifiedAuthUser?.isAdmin);
     const usageIdentity = resolveDailyUsageIdentity(req, verifiedAuthUser?.uid);
     let callerPlan = "free";
+    let callerEntitlements = resolveUserEntitlements("free", false);
     if (verifiedAuthUser) {
       const billing = await getOrInitUserBillingState(
         verifiedAuthUser.uid,
         verifiedAuthUser.email,
-        verifiedAuthUser.isAdmin
+        callerIsAdmin
       ).catch(() => null);
       if (billing?.subscription?.plan) {
         callerPlan = billing.subscription.plan;
       }
+      if (billing?.entitlements) {
+        callerEntitlements = billing.entitlements;
+      }
+    }
+    if (mode === "research") {
+      const hasResearch = isFeatureUnlockedForCaller({
+        featureId: "research_mode",
+        isAdmin: callerIsAdmin,
+        currentPlan: callerPlan,
+        unlockedFeatures: callerEntitlements.unlockedFeatures
+      });
+      if (!hasResearch) {
+        return res.status(403).json({
+          error: callerIsAdmin ? "Deep Research Mode is locked. Click to Unlock it from the mode selector." : "Deep Research Mode requires a Pro plan or higher.",
+          code: "FEATURE_LOCKED",
+          lockedKey: "feature:research_mode"
+        });
+      }
+    }
+    if (mode === "deep-reasoning") {
+      const hasReasoning = isFeatureUnlockedForCaller({
+        featureId: "deep_reasoning",
+        isAdmin: callerIsAdmin,
+        currentPlan: callerPlan,
+        unlockedFeatures: callerEntitlements.unlockedFeatures
+      });
+      if (!hasReasoning) {
+        return res.status(403).json({
+          error: callerIsAdmin ? "Deep Reasoning Mode is locked. Click to Unlock it from the mode selector." : "Deep Reasoning Mode requires a Basic plan or higher.",
+          code: "FEATURE_LOCKED",
+          lockedKey: "feature:deep_reasoning"
+        });
+      }
+    }
+    if (!callerIsAdmin) {
+      const currentDaily = await getDailyChatUsage(usageIdentity, callerPlan, false);
+      if (!currentDaily.isUnlimited && currentDaily.limit > 0 && currentDaily.used >= currentDaily.limit) {
+        return res.status(429).json({
+          error: `Daily AI message limit (${currentDaily.limit}) reached for your ${callerPlan} plan. Upgrade your plan or wait until Midnight UTC reset.`,
+          code: "DAILY_LIMIT_EXCEEDED",
+          dailyUsage: currentDaily
+        });
+      }
+    }
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
     }
     let usageIncrementedForTurn = false;
     const recordAndEmitDailyUsageOnce = async () => {
       if (usageIncrementedForTurn || res.writableEnded) return;
       usageIncrementedForTurn = true;
       try {
-        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan);
+        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin);
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify({ type: "usage", dailyUsage })}
 
@@ -12321,6 +13355,13 @@ app.post("/api/chat", async (req, res) => {
       effectiveSystemPrompt = `${memoryLookup.promptBlock}
 
 ${effectiveSystemPrompt}`;
+    }
+    if (isExplicitPdfGenerationRequest(userPromptRaw)) {
+      effectiveSystemPrompt += `
+
+[UNICODE PDF DOCUMENT GENERATION ACTIVE]
+The KYRON AI server automatically compiles your complete Markdown response into a downloadable Unicode PDF file (with full English and Hindi Devanagari support).
+Write well-structured Markdown content (headings, lists, tables, and explanations) directly in the requested language. NEVER claim you cannot generate or export PDF files.`;
     }
     const lastUserPrompt = (lastUserMsg?.content || "").toLowerCase();
     if (lastUserPrompt.includes("hard work") || lastUserPrompt.includes("smart work")) {
@@ -12672,7 +13713,7 @@ ${decodedText}
         mode
       );
       if (altSuccess) {
-        await incrementDailyChatUsage(usageIdentity, callerPlan).catch(() => {
+        await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin).catch(() => {
         });
         return;
       }
@@ -12763,6 +13804,24 @@ ${decodedText}
         console.warn("Chat memory extraction warning:", memErr);
       }
     }
+    if (accumulatedFullText && isExplicitPdfGenerationRequest(userPromptRaw) && isClientConnected && memoryCallerUid) {
+      try {
+        const cleanTitle = userPromptRaw.replace(/\b(create|generate|make|export|save|prepare|download|write|build|pdf|file|a|an|for|me|of|in)\b/gi, " ").replace(/\s+/g, " ").trim();
+        const { artifact } = await createStoredPdfDocument({
+          ownerId: memoryCallerUid,
+          title: cleanTitle ? cleanTitle.slice(0, 80) : "KYRON AI Document",
+          subtitle: "Generated by KYRON AI",
+          markdownContent: accumulatedFullText
+        });
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: "pdf_artifact", pdfArtifact: artifact })}
+
+`);
+        }
+      } catch (pdfErr) {
+        console.warn("Auto PDF generation warning:", pdfErr);
+      }
+    }
     await recordAndEmitDailyUsageOnce();
     if (!res.writableEnded) {
       res.write(`data: ${JSON.stringify({ type: "done", model: selectedModel })}
@@ -12815,12 +13874,46 @@ var STYLE_PROMPT_ENHANCERS = {
   social_creative: "high-impact modern social media creative, vibrant dynamic colors, sharp focus, striking clean composition",
   advertising: "award-winning corporate advertising creative, billboard clarity, pristine commercial aesthetic, elegant visual hierarchy"
 };
-app.post("/api/enhance-prompt", async (req, res) => {
-  try {
-    const { prompt, style = "photorealistic", aspectRatio = "1:1" } = req.body;
-    if (!prompt || typeof prompt !== "string") {
-      return res.status(400).json({ error: "Prompt is required" });
+async function requireFeatureUnlocked(req, res, featureId) {
+  const authUser = await verifyRequestAuthUser(req.headers).catch(() => null);
+  const isAdmin = Boolean(authUser?.isAdmin);
+  let plan = "free";
+  let entitlements = resolveUserEntitlements("free", false);
+  if (authUser) {
+    const billing = await getOrInitUserBillingState(authUser.uid, authUser.email, isAdmin).catch(() => null);
+    if (billing) {
+      plan = billing.subscription.plan;
+      entitlements = billing.entitlements;
     }
+  }
+  const unlocked = isFeatureUnlockedForCaller({
+    featureId,
+    isAdmin,
+    currentPlan: plan,
+    unlockedFeatures: entitlements.unlockedFeatures
+  });
+  if (!unlocked) {
+    const def = PREMIUM_FEATURE_DEFINITIONS[featureId];
+    res.status(403).json({
+      error: isAdmin ? `${def.label} is locked. Click to Unlock (${def.key}) to enable this feature.` : `${def.label} requires the ${def.minimumNormalPlan.toUpperCase()} plan or higher.`,
+      code: "FEATURE_LOCKED",
+      lockedKey: def.key,
+      featureId,
+      isAdmin
+    });
+    return null;
+  }
+  return { authUser, isAdmin, plan, entitlements };
+}
+app.post("/api/enhance-prompt", async (req, res) => {
+  const safeBody = req.body && typeof req.body === "object" ? req.body : {};
+  try {
+    const { prompt, style = "photorealistic", aspectRatio = "1:1" } = safeBody;
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
+      return res.status(400).json({ error: "Prompt is required", code: "PROMPT_REQUIRED" });
+    }
+    const access = await requireFeatureUnlocked(req, res, "image_studio");
+    if (!access) return;
     const systemPrompt = `You are an elite Prompt Engineer for state-of-the-art AI image generation models (DALL-E 3, Midjourney v6, Flux.1 Pro, SANA).
 Your job is to transform user concepts into breathtaking, high-fidelity, photorealistic image generation prompts comparable to ChatGPT DALL-E 3 master prompts.
 
@@ -12882,32 +13975,46 @@ Aspect Ratio: ${aspectRatio}`,
     });
   } catch (err) {
     console.error("Prompt enhancement route error:", err);
+    const fallbackPrompt = typeof safeBody.prompt === "string" ? safeBody.prompt.trim() : "";
+    if (!fallbackPrompt) {
+      return res.status(400).json({ error: "Prompt is required", code: "PROMPT_REQUIRED" });
+    }
     res.json({
-      originalPrompt: req.body.prompt,
-      enhancedPrompt: `${req.body.prompt}, award-winning photorealistic photograph, Hasselblad 8k, natural volumetric lighting, ultra-detailed textures, sharp focus`,
+      originalPrompt: fallbackPrompt,
+      enhancedPrompt: `${fallbackPrompt}, award-winning photorealistic photograph, Hasselblad 8k, natural volumetric lighting, ultra-detailed textures, sharp focus`,
       negativePrompt: "blurry, deformed, bad anatomy, plastic skin, watermark",
       cameraSettings: "85mm lens, natural lighting",
       styleSummary: "Enhanced Photography"
     });
   }
 });
-var geminiImageQuotaExhausted = false;
+var geminiImageCooldownUntil = 0;
 app.post("/api/generate-image", async (req, res) => {
   try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
     const {
       prompt,
       aspectRatio = "1:1",
       style = "photorealistic",
       negativePrompt = "",
-      quality = "2K",
-      seed = Math.floor(Math.random() * 1e7),
-      enhanceWithAi = true
-    } = req.body;
-    if (!prompt || typeof prompt !== "string") {
-      return res.status(400).json({ error: "A prompt is required to generate an image" });
+      quality = "1K",
+      seed = Math.floor(Math.random() * 1e7)
+    } = body;
+    if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
+      return res.status(400).json({
+        error: "A prompt is required to generate an image",
+        code: "PROMPT_REQUIRED"
+      });
     }
+    const studioAccess = await requireFeatureUnlocked(req, res, "image_studio");
+    if (!studioAccess) return;
+    if (quality === "2K" || quality === "4K") {
+      const uhdAccess = await requireFeatureUnlocked(req, res, "image_4k");
+      if (!uhdAccess) return;
+    }
+    const entitlements = studioAccess.entitlements;
     let finalPrompt = prompt.trim();
-    let finalNegativePrompt = negativePrompt.trim();
+    let finalNegativePrompt = typeof negativePrompt === "string" ? negativePrompt.trim() : "";
     if (!finalNegativePrompt) {
       finalNegativePrompt = "blurry, deformed, bad anatomy, bad hands, extra fingers, plastic skin, distorted face, low quality, watermark, grain artifacts";
     }
@@ -12933,43 +14040,57 @@ app.post("/api/generate-image", async (req, res) => {
     let imageUrl = null;
     let descriptionText = "";
     let activeEngine = "Flux.1 Pro / SANA Deep Diffusion Engine";
-    if (process.env.GEMINI_API_KEY && !geminiImageQuotaExhausted) {
-      try {
-        const timeoutPromise = new Promise(
-          (_, reject) => setTimeout(() => reject(new Error("Gemini image generation timeout")), 22e3)
-        );
-        const geminiPromise = ai.models.generateContent({
-          model: "gemini-3.1-flash-lite-image",
-          contents: {
-            parts: [{ text: finalPrompt }]
-          },
-          config: {
-            imageConfig: {
-              aspectRatio
+    if (process.env.GEMINI_API_KEY && Date.now() >= geminiImageCooldownUntil) {
+      const candidateImageModels = quality === "4K" || quality === "2K" ? ["gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image"] : ["gemini-3.1-flash-lite-image"];
+      for (const imgModel of candidateImageModels) {
+        try {
+          const timeoutPromise = new Promise(
+            (_, reject) => setTimeout(() => reject(new Error("Gemini image generation timeout")), 22e3)
+          );
+          const imageConfig = {
+            aspectRatio
+          };
+          if (imgModel === "gemini-nano-banana-2.1" && (quality === "2K" || quality === "4K")) {
+            imageConfig.imageSize = quality;
+          }
+          const geminiPromise = ai.models.generateContent({
+            model: imgModel,
+            contents: {
+              parts: [{ text: finalPrompt }]
+            },
+            config: {
+              imageConfig
+            }
+          });
+          const response = await Promise.race([geminiPromise, timeoutPromise]);
+          const candidate = response.candidates?.[0];
+          if (candidate?.content?.parts) {
+            for (const part of candidate.content.parts) {
+              if (part.inlineData?.data) {
+                const mimeType = part.inlineData.mimeType || "image/png";
+                imageUrl = `data:${mimeType};base64,${part.inlineData.data}`;
+                descriptionText = `Native Gemini Image Engine generation for: "${prompt.trim()}"`;
+                activeEngine = imgModel === "gemini-nano-banana-2.1" ? "Gemini Nano Banana 2.1" : "Gemini 3.1 Flash-Lite Image";
+                break;
+              } else if (part.text) {
+                descriptionText += part.text;
+              }
             }
           }
-        });
-        const response = await Promise.race([geminiPromise, timeoutPromise]);
-        const candidate = response.candidates?.[0];
-        if (candidate?.content?.parts) {
-          for (const part of candidate.content.parts) {
-            if (part.inlineData?.data) {
-              const mimeType = part.inlineData.mimeType || "image/png";
-              imageUrl = `data:${mimeType};base64,${part.inlineData.data}`;
-              descriptionText = `Native Gemini Image Engine generation for: "${prompt}"`;
-              activeEngine = "Gemini 3.1 Flash-Lite Image";
-              break;
-            } else if (part.text) {
-              descriptionText += part.text;
-            }
+          if (imageUrl) break;
+        } catch (geminiImgErr) {
+          const msg = geminiImgErr?.message || "";
+          if (msg.includes("403") || msg.includes("SCOPE_INSUFFICIENT")) {
+            geminiImageCooldownUntil = Date.now() + 10 * 6e4;
+            console.log("Gemini native image model requires paid/scoped API key. Routing to Flux.1/SANA diffusion.");
+            break;
+          } else if (msg.includes("429") || msg.includes("quota") || msg.includes("RESOURCE_EXHAUSTED")) {
+            geminiImageCooldownUntil = Date.now() + 6e4;
+            console.warn(`Gemini image quota cooldown on ${imgModel}; falling back cleanly.`);
+            break;
+          } else {
+            console.warn(`Gemini image model (${imgModel}) attempt:`, msg);
           }
-        }
-      } catch (geminiImgErr) {
-        if (geminiImgErr?.message?.includes("429") || geminiImgErr?.message?.includes("403") || geminiImgErr?.message?.includes("quota") || geminiImgErr?.message?.includes("RESOURCE_EXHAUSTED") || geminiImgErr?.message?.includes("SCOPE_INSUFFICIENT")) {
-          geminiImageQuotaExhausted = true;
-          console.log("Gemini native image model requires paid API key. Routing to high-definition Flux.1/SANA deep diffusion model.");
-        } else {
-          console.warn("Gemini image model attempt:", geminiImgErr.message);
         }
       }
     }
@@ -12983,7 +14104,7 @@ app.post("/api/generate-image", async (req, res) => {
             generativeUrl += `&negative=${encodeURIComponent(finalNegativePrompt)}`;
           }
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 12e3);
+          const timeoutId = setTimeout(() => controller.abort(), 14e3);
           const imgFetch = await fetch(generativeUrl, {
             signal: controller.signal,
             headers: {
@@ -12992,13 +14113,16 @@ app.post("/api/generate-image", async (req, res) => {
           });
           clearTimeout(timeoutId);
           if (imgFetch.ok) {
+            const rawMime = (imgFetch.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
             const arrayBuffer = await imgFetch.arrayBuffer();
-            const base64 = Buffer.from(arrayBuffer).toString("base64");
-            const mime = imgFetch.headers.get("content-type") || "image/jpeg";
-            imageUrl = `data:${mime};base64,${base64}`;
-            descriptionText = `High-definition ${style} generation rendered with ${diffModel.toUpperCase()} at ${width}x${height}px`;
-            activeEngine = `${diffModel.toUpperCase()} Deep Diffusion Engine (DALL-E 3 Grade)`;
-            break;
+            if (rawMime.startsWith("image/") && arrayBuffer.byteLength > 256) {
+              const base64 = Buffer.from(arrayBuffer).toString("base64");
+              imageUrl = `data:${rawMime};base64,${base64}`;
+              descriptionText = `High-definition ${style} generation rendered with ${diffModel.toUpperCase()} at ${width}x${height}px`;
+              activeEngine = `${diffModel.toUpperCase()} Deep Diffusion Engine`;
+              break;
+            }
+            console.warn(`Diffusion model ${diffModel} returned non-image response (${rawMime}, ${arrayBuffer.byteLength} bytes)`);
           } else {
             console.warn(`Diffusion model ${diffModel} returned status ${imgFetch.status}`);
           }
@@ -13009,12 +14133,13 @@ app.post("/api/generate-image", async (req, res) => {
     }
     if (!imageUrl) {
       return res.status(502).json({
-        error: "Unable to render image at this moment because the upstream image engine is temporarily busy. Please retry in a few seconds."
+        error: "Unable to render image right now because the upstream image engine is temporarily busy or unavailable. Please retry in a few seconds.",
+        code: "IMAGE_UPSTREAM_UNAVAILABLE"
       });
     }
     res.json({
       imageUrl,
-      prompt,
+      prompt: prompt.trim(),
       enhancedPrompt: finalPrompt,
       negativePrompt: finalNegativePrompt,
       aspectRatio,
@@ -13024,37 +14149,46 @@ app.post("/api/generate-image", async (req, res) => {
       height,
       seed,
       engine: activeEngine,
-      description: descriptionText || `Image created for "${prompt}"`
+      description: descriptionText || `Image created for "${prompt.trim()}"`,
+      entitlements
     });
   } catch (err) {
     console.error("Image generation route error:", err);
-    res.status(500).json({ error: err.message || "Failed to generate image" });
+    res.status(500).json({ error: err.message || "Failed to generate image", code: "IMAGE_GENERATION_FAILED" });
   }
 });
 app.post("/api/edit-image", async (req, res) => {
   try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
     const {
       image,
       // base64 data URL
       instruction,
       action = "edit",
       // 'edit' | 'remove_background' | 'replace_background' | 'upscale' | 'style_transfer'
-      style = "photorealistic",
-      aspectRatio = "1:1"
-    } = req.body;
-    if (!image) {
-      return res.status(400).json({ error: "Source image is required for editing" });
+      style = "photorealistic"
+    } = body;
+    if (!image || typeof image !== "string") {
+      return res.status(400).json({ error: "Source image is required for editing", code: "IMAGE_REQUIRED" });
     }
-    const editPrompt = instruction || (action === "remove_background" ? "Remove background completely, isolate subject on clean white background" : action === "replace_background" ? "Replace the background with cinematic modern aesthetic" : action === "upscale" ? "High-definition 4K enhancement, restore details, sharp focus" : "Edit this image with enhanced artistic details");
+    const mimeMatch = image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!mimeMatch || !mimeMatch[2]) {
+      return res.status(400).json({
+        error: "Source image must be a valid base64 image data URL.",
+        code: "INVALID_IMAGE_DATA"
+      });
+    }
+    const editAccess = await requireFeatureUnlocked(req, res, "image_studio");
+    if (!editAccess) return;
+    const mimeType = mimeMatch[1];
+    const base64Data = mimeMatch[2];
+    const editPrompt = typeof instruction === "string" && instruction.trim() || (action === "remove_background" ? "Remove background completely, isolate subject on clean white background" : action === "replace_background" ? "Replace the background with cinematic modern aesthetic" : action === "upscale" ? "High-definition 4K enhancement, restore details, sharp focus" : "Edit this image with enhanced artistic details");
     let editedImageUrl = null;
     let descriptionText = "";
-    const mimeMatch = image.match(/^data:([^;]+);base64,/);
-    const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
-    const base64Data = image.replace(/^data:[^;]+;base64,/, "");
-    if (process.env.GEMINI_API_KEY && !geminiImageQuotaExhausted) {
+    if (process.env.GEMINI_API_KEY && Date.now() >= geminiImageCooldownUntil) {
       try {
         const timeoutPromise = new Promise(
-          (_, reject) => setTimeout(() => reject(new Error("Gemini image edit timeout")), 4500)
+          (_, reject) => setTimeout(() => reject(new Error("Gemini image edit timeout")), 15e3)
         );
         const geminiPromise = ai.models.generateContent({
           model: "gemini-3.1-flash-lite-image",
@@ -13087,7 +14221,11 @@ app.post("/api/edit-image", async (req, res) => {
           }
         }
       } catch (geminiEditErr) {
-        console.warn("Gemini image edit fallback:", geminiEditErr.message);
+        const msg = geminiEditErr?.message || "";
+        if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+          geminiImageCooldownUntil = Date.now() + 6e4;
+        }
+        console.warn("Gemini image edit fallback:", msg);
       }
     }
     if (!editedImageUrl) {
@@ -13096,23 +14234,27 @@ app.post("/api/edit-image", async (req, res) => {
         const encodedPrompt = encodeURIComponent(`${editPrompt}, ${STYLE_PROMPT_ENHANCERS[style] || ""}`);
         const generativeUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=768&height=768&nologo=true&seed=${seed}`;
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 9e3);
+        const timeoutId = setTimeout(() => controller.abort(), 12e3);
         const imgFetch = await fetch(generativeUrl, { signal: controller.signal });
         clearTimeout(timeoutId);
         if (imgFetch.ok) {
+          const rawMime = (imgFetch.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
           const arrayBuffer = await imgFetch.arrayBuffer();
-          const base64 = Buffer.from(arrayBuffer).toString("base64");
-          const mime = imgFetch.headers.get("content-type") || "image/jpeg";
-          editedImageUrl = `data:${mime};base64,${base64}`;
-          descriptionText = `AI transformation applied: "${editPrompt}"`;
+          if (rawMime.startsWith("image/") && arrayBuffer.byteLength > 256) {
+            const base64 = Buffer.from(arrayBuffer).toString("base64");
+            editedImageUrl = `data:${rawMime};base64,${base64}`;
+            descriptionText = `AI transformation applied: "${editPrompt}"`;
+          }
         }
       } catch (fallbackErr) {
         console.warn("Neural edit fallback timed out:", fallbackErr.message);
       }
     }
     if (!editedImageUrl) {
-      editedImageUrl = image;
-      descriptionText = `Processed image with filter presets: "${editPrompt}"`;
+      return res.status(502).json({
+        error: "Image editing service is temporarily busy or unavailable. Your original image was not modified. Please retry in a few seconds.",
+        code: "IMAGE_EDIT_UNAVAILABLE"
+      });
     }
     res.json({
       imageUrl: editedImageUrl,
@@ -13122,7 +14264,7 @@ app.post("/api/edit-image", async (req, res) => {
     });
   } catch (err) {
     console.error("Image edit error:", err);
-    res.status(500).json({ error: err.message || "Failed to edit image" });
+    res.status(500).json({ error: err.message || "Failed to edit image", code: "IMAGE_EDIT_FAILED" });
   }
 });
 app.post("/api/generate-video-story", async (req, res) => {
@@ -13135,6 +14277,8 @@ app.post("/api/generate-video-story", async (req, res) => {
   if (!prompt || typeof prompt !== "string") {
     return res.status(400).json({ error: "A prompt is required to generate a video" });
   }
+  const videoAccess = await requireFeatureUnlocked(req, res, "video_studio");
+  if (!videoAccess) return;
   const sceneCount = duration <= 3 ? 2 : duration <= 6 ? 3 : 4;
   let storyboard = null;
   const candidateModels = process.env.GEMINI_API_KEY ? quotaManager.getEligibleModels(["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]) : [];
@@ -13294,6 +14438,8 @@ app.post("/api/ai-video-edit-assistant", async (req, res) => {
   if (!instruction || typeof instruction !== "string") {
     return res.status(400).json({ error: "Instruction is required for AI video editor assistant" });
   }
+  const editorAccess = await requireFeatureUnlocked(req, res, "video_editor");
+  if (!editorAccess) return;
   const duration = currentVideo?.duration || 10;
   const currentAspectRatio = currentVideo?.aspectRatio || "16:9";
   let editPlan = null;
@@ -13396,6 +14542,8 @@ app.post("/api/multiverse-simulate", async (req, res) => {
     if (!scenarioQuestion || typeof scenarioQuestion !== "string") {
       return res.status(400).json({ error: "A scenario or what-if question is required" });
     }
+    const mvAccess = await requireFeatureUnlocked(req, res, "multiverse");
+    if (!mvAccess) return;
     const systemPrompt = `You are an elite Theoretical Physicist, Cosmologist, and Multiverse Simulation Engine.
 The user poses a "What If?" alternate reality or physical law divergence scenario.
 Analyze the profound implications on cosmology, astrophysics, biology, human civilization, and technology.
@@ -13515,6 +14663,8 @@ app.post("/api/multiverse/parallel-query", async (req, res) => {
     if (!prompt || typeof prompt !== "string") {
       return res.status(400).json({ error: "Prompt is required for multiverse query" });
     }
+    const mvAccess = await requireFeatureUnlocked(req, res, "multiverse");
+    if (!mvAccess) return;
     const AGENT_PROFILES = {
       "gemini-3.1-flash-lite": {
         name: "Flash-Lite Engine",
@@ -13676,7 +14826,7 @@ app.get("/api/voice/providers", async (_req, res) => {
 app.get("/api/voice/health", async (req, res) => {
   try {
     const probe = req.query.probe === "true" || req.query.probe === "1";
-    const health = await getVoiceHealthReport(ai, probe);
+    const health = await getVoiceHealthReport(ttsAi, probe);
     res.json({ success: true, ...health });
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorForMonitoring(err) || "Failed to inspect voice provider health" });
@@ -13741,7 +14891,7 @@ app.post("/api/voice/preview", async (req, res) => {
     const resolvedVoiceId = matched?.id || targetVoiceId;
     const resolvedGender = matched?.gender || gender || (resolvedVoiceId.includes("Fenrir") ? "male" : "female");
     const sampleText = typeof text === "string" && text.trim() || matched?.samplePreviewText || (resolvedGender === "male" ? "\u0928\u092E\u0938\u094D\u0924\u0947! \u092E\u0948\u0902 \u0906\u092A\u0915\u093E KYRON \u0935\u0949\u0907\u0938 \u0905\u0938\u093F\u0938\u094D\u091F\u0947\u0902\u091F \u0939\u0942\u0901\u0964 Let us talk naturally in Hindi, Hinglish, or English\u2014aaj main aapki kya madad karoon?" : "\u0928\u092E\u0938\u094D\u0924\u0947! \u092E\u0948\u0902 \u0906\u092A\u0915\u0940 KYRON \u0935\u0949\u0907\u0938 \u0938\u093E\u0925\u0940 \u0939\u0942\u0901\u0964 Tell me what is on your mind, aaj hum kis topic par baat karein?");
-    const previewCacheKey = crypto12.createHash("sha256").update(`preview:${resolvedVoiceId}:${resolvedGender}:${lang}:${tone}:${sampleText}`).digest("hex");
+    const previewCacheKey = crypto13.createHash("sha256").update(`preview:${resolvedVoiceId}:${resolvedGender}:${lang}:${tone}:${sampleText}`).digest("hex");
     const cachedEntry = ttsAudioCache.get(previewCacheKey);
     if (cachedEntry?.audioUrl) {
       quotaManager.recordTtsSuccess(cachedEntry.providerUsed, cachedEntry.modelUsed || null, { cached: true });
@@ -13756,7 +14906,7 @@ app.post("/api/voice/preview", async (req, res) => {
         latencyMs: Date.now() - t0
       });
     }
-    const result = await synthesizeSpeechWithFailover(ai, {
+    const result = await synthesizeSpeechWithFailover(ttsAi, {
       text: sampleText.slice(0, 260),
       voiceId: resolvedVoiceId,
       provider: matched?.provider || provider,
@@ -13795,7 +14945,7 @@ app.post("/api/voice/preview", async (req, res) => {
     res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
       error: reason,
       reason,
-      publicMessage: cls.is429 ? "Cloud neural voice limit reached \u2014 using free Browser Voice automatically." : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       code: cls.isDailyQuota ? "TTS_QUOTA_EXHAUSTED" : cls.is429 ? "TTS_RATE_LIMITED" : cls.isAuthError ? "TTS_AUTH_ERROR" : "TTS_UNAVAILABLE",
       errorCategory: quotaManager.getTtsStatus().lastErrorCategory,
       isDailyQuota: cls.isDailyQuota,
@@ -13831,7 +14981,7 @@ app.post("/api/tts", async (req, res) => {
     }
     quotaManager.recordTtsRequest();
     const requestedVoiceId = voiceId || voiceName || "gemini:Kore";
-    const cacheKey = crypto12.createHash("sha256").update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ""}_${gender || ""}_${lang}_${tone}_${speed}_${pitch}`).digest("hex");
+    const cacheKey = crypto13.createHash("sha256").update(`${text.slice(0, 1200)}_${requestedVoiceId}_${provider || ""}_${gender || ""}_${lang}_${tone}_${speed}_${pitch}`).digest("hex");
     let currentWalletBalance;
     if (authUser) {
       const { credits } = await getOrInitUserBillingState(authUser.uid, authUser.email, authUser.isAdmin).catch(
@@ -13856,7 +15006,7 @@ app.post("/api/tts", async (req, res) => {
     let synthesisPromise = inFlightTtsRequests.get(cacheKey);
     const joinedExisting = Boolean(synthesisPromise);
     if (!synthesisPromise) {
-      synthesisPromise = synthesizeSpeechWithFailover(ai, {
+      synthesisPromise = synthesizeSpeechWithFailover(ttsAi, {
         text,
         voiceId: requestedVoiceId,
         provider,
@@ -13889,7 +15039,7 @@ app.post("/api/tts", async (req, res) => {
     const remainingCredits = currentWalletBalance;
     if (!joinedExisting) {
       await logVoiceUsageEvent({
-        usageId: `vuse_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
+        usageId: `vuse_${Date.now()}_${crypto13.randomBytes(3).toString("hex")}`,
         userId: uid,
         providerId: entry.providerUsed,
         voiceId: entry.voiceIdUsed,
@@ -13921,7 +15071,7 @@ app.post("/api/tts", async (req, res) => {
     const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
     console.warn("[TTS] Synthesis unavailable:", reason);
     await logVoiceUsageEvent({
-      usageId: `vuse_err_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_err_${Date.now()}_${crypto13.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: req.body?.provider || "unknown",
       voiceId: req.body?.voiceId || req.body?.voiceName || "unknown",
@@ -13938,7 +15088,7 @@ app.post("/api/tts", async (req, res) => {
     res.status(cls.is429 ? 429 : cls.isAuthError ? 403 : 503).json({
       error: reason,
       reason,
-      publicMessage: cls.is429 ? "Cloud neural voice limit reached \u2014 using free Browser Voice automatically." : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       code: cls.isDailyQuota ? "TTS_QUOTA_EXHAUSTED" : cls.is429 ? "TTS_RATE_LIMITED" : cls.isAuthError ? "TTS_AUTH_ERROR" : "TTS_UNAVAILABLE",
       errorCategory: quotaManager.getTtsStatus().lastErrorCategory,
       isDailyQuota: cls.isDailyQuota,
@@ -13994,7 +15144,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const fallbackByGender = gender === "male" ? "gemini:Fenrir" : "gemini:Kore";
     const requestedVoice = voiceId || (gender ? fallbackByGender : voiceName) || "gemini:Kore";
     const requestedProv = provider || (requestedVoice.includes(":") ? requestedVoice.split(":")[0] : "gemini");
-    const streamCacheKey = crypto12.createHash("sha256").update(
+    const streamCacheKey = crypto13.createHash("sha256").update(
       `stream:${text.slice(0, 1800)}:${requestedVoice}:${requestedProv}:${gender || ""}:${lang}:${tone}:${speed}:${pitch}`
     ).digest("hex");
     const cachedStream = ttsAudioCache.get(streamCacheKey);
@@ -14057,7 +15207,7 @@ app.post("/api/tts/stream", async (req, res) => {
       let chosenModel = "gemini-3.8-flash-lite-tts";
       const collectedPcmChunks = [];
       try {
-        for await (const evt of streamGeminiPcmAudio(ai, {
+        for await (const evt of streamGeminiPcmAudio(ttsAi, {
           text,
           voiceId: requestedVoice,
           provider: "gemini",
@@ -14107,7 +15257,7 @@ app.post("/api/tts/stream", async (req, res) => {
         const remainingCredits2 = currentWalletBalance;
         const deducted2 = 0;
         await logVoiceUsageEvent({
-          usageId: `vuse_str_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
+          usageId: `vuse_str_${Date.now()}_${crypto13.randomBytes(3).toString("hex")}`,
           userId: uid,
           providerId: "gemini",
           voiceId: `gemini:${chosenVoice}`,
@@ -14131,7 +15281,7 @@ app.post("/api/tts/stream", async (req, res) => {
         return;
       }
     }
-    const result = await synthesizeSpeechWithFailover(ai, {
+    const result = await synthesizeSpeechWithFailover(ttsAi, {
       text,
       voiceId: requestedVoice,
       provider: requestedProv,
@@ -14156,7 +15306,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const remainingCredits = currentWalletBalance;
     const deducted = 0;
     await logVoiceUsageEvent({
-      usageId: `vuse_str_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_str_${Date.now()}_${crypto13.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: result.providerUsed,
       voiceId: result.voiceIdUsed,
@@ -14191,7 +15341,7 @@ app.post("/api/tts/stream", async (req, res) => {
     const reason = cls.userDiagnostic || safeError || TTS_UNAVAILABLE_CLIENT_MESSAGE;
     console.warn("[TTS Stream] All cloud TTS providers unavailable:", reason);
     await logVoiceUsageEvent({
-      usageId: `vuse_err_${Date.now()}_${crypto12.randomBytes(3).toString("hex")}`,
+      usageId: `vuse_err_${Date.now()}_${crypto13.randomBytes(3).toString("hex")}`,
       userId: uid,
       providerId: req.body?.provider || "gemini",
       voiceId: req.body?.voiceId || req.body?.voiceName || "unknown",
@@ -14215,7 +15365,7 @@ app.post("/api/tts/stream", async (req, res) => {
       retryAfterMs: snap.retryAfterMs || cls.retryDelayMs,
       retryUntilIso: snap.retryUntilIso,
       resetEstimate: snap.resetEstimate,
-      publicMessage: cls.is429 ? "Cloud neural voice limit reached \u2014 using free Browser Voice automatically." : TTS_UNAVAILABLE_CLIENT_MESSAGE,
+      publicMessage: TTS_UNAVAILABLE_CLIENT_MESSAGE,
       error: reason,
       reason
     });
@@ -14720,6 +15870,31 @@ app.all("/api/*", (req, res) => {
     error: `API route not found: ${req.method} ${req.originalUrl}`,
     code: "API_ROUTE_NOT_FOUND"
   });
+});
+app.use((err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  const status = Number(err?.status || err?.statusCode) || 500;
+  if (err?.type === "entity.too.large" || status === 413) {
+    return res.status(413).json({
+      error: "Uploaded payload exceeds the maximum allowed size. Try a smaller or compressed image.",
+      code: "PAYLOAD_TOO_LARGE"
+    });
+  }
+  if (err instanceof SyntaxError && status === 400 && "body" in err) {
+    return res.status(400).json({
+      error: "Invalid JSON request body.",
+      code: "INVALID_JSON"
+    });
+  }
+  if (req.originalUrl.startsWith("/api/") || req.path.startsWith("/api/")) {
+    return res.status(status).json({
+      error: err?.message || "Internal server error",
+      code: err?.code || "INTERNAL_SERVER_ERROR"
+    });
+  }
+  return next(err);
 });
 var app_default = app;
 export {
