@@ -193,6 +193,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   const [localCredits, setLocalCredits] = useState<CreditWallet | undefined>(credits);
   const [gatewayLoadState, setGatewayLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [gatewayLoadError, setGatewayLoadError] = useState<string | null>(null);
+  const [verifyingMessage, setVerifyingMessage] = useState<string | null>(null);
 
   // Store callback props in refs so loadSubscriptionAndGateways never loops infinitely on parent re-renders
   const getAuthHeadersRef = useRef(getAuthHeaders);
@@ -355,16 +356,20 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     }
 
     if (!hasConfiguredGateway) {
-      setPaymentError('Online checkout is currently unavailable. Please try again later.');
+      setPaymentError(
+        'Payments coming soon. No payment gateway is configured on the server yet — Free Starter and Voice Mode remain active.'
+      );
       return;
     }
 
     setPaymentStatus('idle');
+    setVerifyingMessage(null);
     setSelectedPlanForCheckout(tier);
   };
 
   const verifyRazorpayCheckout = async (orderId: string, paymentId: string, signature: string) => {
     setPaymentStatus('verifying');
+    setVerifyingMessage('Verifying cryptographic signature & gateway status on server...');
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -385,16 +390,56 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         throw new Error(verifyData.error || 'Server verification rejected the payment.');
       }
 
+      let finalActivationData = verifyData;
+
+      if (verifyData.pendingWebhook || verifyData.status === 'pending_webhook') {
+        setVerifyingMessage('Payment received. Waiting for signed gateway webhook confirmation...');
+        let webhookConfirmed = false;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          const latestHeaders = getAuthHeaders ? await getAuthHeaders() : {};
+          const pollRes = await fetch(`/api/payment/status/${encodeURIComponent(orderId)}`, {
+            headers: latestHeaders,
+          });
+          if (!pollRes.ok) continue;
+          const pollData = await pollRes.json();
+          if (pollData.status === 'paid') {
+            finalActivationData = pollData;
+            webhookConfirmed = true;
+            break;
+          }
+          if (pollData.status === 'failed' || pollData.status === 'cancelled' || pollData.status === 'refunded') {
+            throw new Error(pollData.reason || `Payment ${pollData.status} during webhook verification.`);
+          }
+        }
+
+        if (!webhookConfirmed) {
+          setPaymentStatus('idle');
+          setVerifyingMessage(null);
+          setIsProcessingCheckout(false);
+          setSelectedPlanForCheckout(null);
+          setPaymentSuccessNote(
+            'Payment confirmed with Razorpay. Your subscription and credits will activate automatically as soon as the server webhook completes.'
+          );
+          await loadSubscriptionAndGateways();
+          setActiveTab('billing');
+          return;
+        }
+      }
+
       setPaymentStatus('succeeded');
-      setPaymentSuccessNote(verifyData.message || 'Payment cryptographically verified and subscription activated.');
-      onUpdateSubscription(
-        verifyData.subscription?.plan || selectedPlanForCheckout!,
-        verifyData.subscription?.interval || interval,
-        verifyData.subscription?.status || 'active'
+      setVerifyingMessage(null);
+      setPaymentSuccessNote(
+        finalActivationData.message || 'Payment cryptographically verified and subscription activated.'
       );
-      if (verifyData.credits) {
-        setLocalCredits(verifyData.credits);
-        onCreditsUpdated?.(verifyData.credits);
+      onUpdateSubscription(
+        finalActivationData.subscription?.plan || selectedPlanForCheckout!,
+        finalActivationData.subscription?.interval || interval,
+        finalActivationData.subscription?.status || 'active'
+      );
+      if (finalActivationData.credits) {
+        setLocalCredits(finalActivationData.credits);
+        onCreditsUpdated?.(finalActivationData.credits);
       }
 
       await loadSubscriptionAndGateways();
@@ -407,6 +452,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       }, 1500);
     } catch (err: any) {
       setPaymentStatus('failed');
+      setVerifyingMessage(null);
       setPaymentError(err?.message || 'Verification failed on server.');
       setIsProcessingCheckout(false);
     }
@@ -639,10 +685,10 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-6xl w-full max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
+      <div className="bg-slate-900 border-0 sm:border sm:border-slate-800 rounded-none sm:rounded-3xl max-w-6xl w-full h-[100dvh] sm:h-auto sm:max-h-[92vh] overflow-y-auto overflow-x-hidden shadow-2xl flex flex-col">
         {/* Header */}
-        <div className="p-5 sm:p-6 border-b border-slate-800 flex flex-wrap items-center justify-between gap-4 sticky top-0 bg-slate-900/95 backdrop-blur z-20">
+        <div className="p-4 sm:p-6 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 sm:gap-4 sticky top-0 bg-slate-900/95 backdrop-blur z-20">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-600/30">
               <Crown className="w-5 h-5" />
@@ -744,9 +790,33 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         )}
 
         {activeTab === 'plans' ? (
-          <div className="p-6 flex flex-col gap-6">
+          <div className="p-4 sm:p-6 flex flex-col gap-5 sm:gap-6">
+            {!isAdmin && gatewayLoadState === 'ready' && !hasConfiguredGateway && (
+              <div className="p-4 rounded-2xl bg-slate-950/90 border border-indigo-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-300 shrink-0">
+                    <CreditCard className="w-4 h-4" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-bold text-white">Payments Coming Soon</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                        Gateway Setup Pending
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] text-slate-300 leading-relaxed">
+                      Paid plan checkout will unlock as soon as server gateway keys are configured for Razorpay, Cashfree, PhonePe, or Stripe. Free Starter and Voice Mode (Aarav &amp; Kavya) remain active.
+                    </p>
+                  </div>
+                </div>
+                <div className="text-[10.5px] text-slate-400 font-mono bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 shrink-0 max-w-full overflow-x-auto">
+                  Required env: RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET (or STRIPE / CASHFREE / PHONEPE)
+                </div>
+              </div>
+            )}
+
             {/* Controls Bar: Billing Cycle & Currency */}
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
               <div className="flex items-center gap-3">
                 <div className="inline-flex items-center p-1 bg-slate-950 border border-slate-800 rounded-2xl">
                   <button
@@ -1018,24 +1088,25 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                         <button
                           type="button"
                           disabled
-                          className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-400 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-80"
+                          aria-label={`${plan.name} — Payments Coming Soon`}
+                          className="w-full min-h-[44px] py-2.5 px-3 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-85"
                         >
-                          <Lock className="w-3.5 h-3.5 shrink-0" />
-                          <span>{isLoadingData ? 'Checking...' : 'Unavailable'}</span>
+                          <Lock className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                          <span>{isLoadingData ? 'Checking...' : 'Payments Coming Soon'}</span>
                         </button>
                       ) : (
                         <button
                           type="button"
                           onClick={() => void handleSelectPlan(plan.id)}
-                          className={`w-full min-h-[42px] py-2.5 px-3 rounded-xl text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          className={`w-full min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-semibold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                             plan.id === 'premium'
                               ? 'bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white'
                               : plan.id === 'pro'
                               ? 'bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white'
-                              : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+                              : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                           }`}
                         >
-                          <span>{plan.id === 'free' ? 'Manage / Cancel Paid Plan' : `Select ${plan.name}`}</span>
+                          <span>{plan.id === 'free' ? 'Manage / Cancel Paid Plan' : `Buy Now — Subscribe`}</span>
                           <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                         </button>
                       )}
@@ -1092,7 +1163,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                               : isCurrent || !hasConfiguredGateway
                           }
                           onClick={() => void handleSelectPlan(plan.id)}
-                          className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1.5 ${
+                          className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors shrink-0 flex items-center gap-1.5 ${
                             isAdmin && isPlanIndividuallyUnlocked(plan.id)
                               ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-default'
                               : isAdmin
@@ -1100,8 +1171,8 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                               : isCurrent
                               ? 'bg-slate-800 text-slate-500 cursor-default'
                               : !hasConfiguredGateway
-                              ? 'bg-slate-800/80 text-slate-500 border border-slate-700 cursor-not-allowed'
-                              : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 cursor-pointer'
+                              ? 'bg-slate-800/80 text-slate-400 border border-slate-700 cursor-not-allowed'
+                              : 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer shadow-sm'
                           }`}
                         >
                           {isAdmin ? (
@@ -1123,9 +1194,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                           ) : isLoadingData ? (
                             'Checking...'
                           ) : !hasConfiguredGateway ? (
-                            'Unavailable'
+                            'Payments Coming Soon'
                           ) : (
-                            'Upgrade'
+                            'Buy Now'
                           )}
                         </button>
                       </div>
@@ -1137,7 +1208,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           </div>
         ) : (
           /* Wallet, Credits & Verified Transactions Tab */
-          <div className="p-6 flex flex-col gap-6">
+          <div className="p-4 sm:p-6 flex flex-col gap-6">
             {/* Active Membership & Wallet Overview */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               <div className="lg:col-span-2 p-5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
@@ -1336,8 +1407,8 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
         {/* Real Gateway Checkout Sub-Overlay */}
         {selectedPlanForCheckout && selectedPlanEntry && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl flex flex-col gap-4 max-h-[92vh] overflow-y-auto">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-4 sm:p-6 shadow-2xl flex flex-col gap-4 max-h-[92dvh] overflow-y-auto">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -1482,8 +1553,10 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
               {paymentStatus === 'verifying' && (
                 <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-800/60 text-xs text-amber-300 flex items-center gap-2">
-                  <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
-                  <span>Verifying cryptographic signature & gateway status on server...</span>
+                  <RefreshCw className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+                  <span>
+                    {verifyingMessage || 'Verifying cryptographic signature & gateway status on server...'}
+                  </span>
                 </div>
               )}
 
@@ -1512,13 +1585,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   !isAuthenticatedAccount ||
                   !activeGatewayStatus?.configured
                 }
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                <Lock className="w-3.5 h-3.5" />
+                <Lock className="w-3.5 h-3.5 shrink-0" />
                 <span>
                   {activeGatewayStatus?.configured
-                    ? `Proceed to Pay securely via ${activeGatewayStatus.name}`
-                    : `${activeGatewayStatus?.name || selectedGateway} Currently Unavailable`}
+                    ? `Buy Now — Pay via ${activeGatewayStatus.name}`
+                    : `${activeGatewayStatus?.name || selectedGateway} — Payments Coming Soon`}
                 </span>
               </button>
 

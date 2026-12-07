@@ -948,6 +948,8 @@ export default function App() {
     const isCancelled = params.get('cancelled') === 'true';
     if (!orderId || !gatewayParam) return;
 
+    let isCancelledEffect = false;
+
     (async () => {
       try {
         const headers = await getAuthHeaders();
@@ -957,13 +959,42 @@ export default function App() {
             headers: { 'Content-Type': 'application/json', ...headers },
             body: JSON.stringify({ orderId }),
           }).catch(() => {});
-          showToast('Checkout was cancelled before payment. Your plan was not charged.', 'error');
+          if (!isCancelledEffect) {
+            showToast('Checkout was cancelled before payment. Your plan was not charged.', 'error');
+          }
           return;
         }
         const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
-        const res = await fetch(`/api/payment/status/${encodeURIComponent(orderId)}${q}`, { headers });
-        const data = await res.json();
-        if (res.ok && data.status === 'paid') {
+        let latestResOk = false;
+        let data: any = null;
+
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (isCancelledEffect) return;
+          const reqHeaders = attempt === 0 ? headers : await getAuthHeaders();
+          const res = await fetch(`/api/payment/status/${encodeURIComponent(orderId)}${q}`, {
+            headers: reqHeaders,
+          });
+          latestResOk = res.ok;
+          data = await res.json().catch(() => ({}));
+          if (
+            !res.ok ||
+            data.status === 'paid' ||
+            data.status === 'failed' ||
+            data.status === 'cancelled' ||
+            data.status === 'refunded'
+          ) {
+            break;
+          }
+          if (data.status === 'pending' || data.status === 'pending_webhook' || data.status === 'created') {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            continue;
+          }
+          break;
+        }
+
+        if (isCancelledEffect) return;
+
+        if (latestResOk && data?.status === 'paid') {
           if (data.subscription?.plan) {
             setSubscription((prev) => ({
               ...prev,
@@ -975,18 +1006,24 @@ export default function App() {
           }
           if (data.credits) setCredits(data.credits);
           showToast('Payment cryptographically verified! Your KYRON plan is now active.', 'success');
-        } else if (data.status === 'failed' || data.status === 'cancelled' || data.status === 'refunded') {
+        } else if (data?.status === 'failed' || data?.status === 'cancelled' || data?.status === 'refunded') {
           showToast(data.reason || `Payment ${data.status}. Plan was not charged.`, 'error');
         } else {
-          showToast('Payment confirmation pending with gateway. Check Wallet & Invoices shortly.', 'error');
+          showToast('Payment awaiting gateway webhook confirmation. Check Wallet & Invoices shortly.', 'error');
         }
       } catch {
-        showToast('Could not verify payment return URL. Please check Wallet & Invoices.', 'error');
+        if (!isCancelledEffect) {
+          showToast('Could not verify payment return URL. Please check Wallet & Invoices.', 'error');
+        }
       } finally {
         const cleanUrl = window.location.pathname + window.location.hash;
         window.history.replaceState({}, document.title, cleanUrl);
       }
     })();
+
+    return () => {
+      isCancelledEffect = true;
+    };
   }, [isAccountAuthenticated, getAuthHeaders]);
 
   // Sync perf monitor preference to localStorage

@@ -323,6 +323,8 @@ export interface PaymentGatewayStatus {
   configured: boolean;
   isLiveMode: boolean;
   missingEnvVars: string[];
+  webhookConfigured?: boolean;
+  missingWebhookEnvVars?: string[];
   recommendedCurrency: 'INR' | 'USD';
 }
 

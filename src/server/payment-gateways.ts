@@ -18,14 +18,24 @@ export function readEnvConfig(key: string): string {
   return raw;
 }
 
+export function isWebhookActivationRequired(gateway: PaymentGatewayId): boolean {
+  if (gateway === 'razorpay') return Boolean(readEnvConfig('RAZORPAY_WEBHOOK_SECRET'));
+  if (gateway === 'stripe') return Boolean(readEnvConfig('STRIPE_WEBHOOK_SECRET'));
+  if (gateway === 'cashfree') return Boolean(readEnvConfig('CASHFREE_WEBHOOK_SECRET'));
+  return false;
+}
+
 export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
   const rzpKey = readEnvConfig('RAZORPAY_KEY_ID');
   const rzpSecret = readEnvConfig('RAZORPAY_KEY_SECRET');
+  const rzpWebhook = readEnvConfig('RAZORPAY_WEBHOOK_SECRET');
   const cfApp = readEnvConfig('CASHFREE_APP_ID');
   const cfSecret = readEnvConfig('CASHFREE_SECRET_KEY');
+  const cfWebhook = readEnvConfig('CASHFREE_WEBHOOK_SECRET');
   const ppMerchant = readEnvConfig('PHONEPE_MERCHANT_ID');
   const ppSalt = readEnvConfig('PHONEPE_SALT_KEY');
   const stripeKey = readEnvConfig('STRIPE_SECRET_KEY');
+  const stripeWebhook = readEnvConfig('STRIPE_WEBHOOK_SECRET');
 
   return [
     {
@@ -39,6 +49,8 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
         ...(!rzpKey ? ['RAZORPAY_KEY_ID'] : []),
         ...(!rzpSecret ? ['RAZORPAY_KEY_SECRET'] : []),
       ],
+      webhookConfigured: Boolean(rzpWebhook),
+      missingWebhookEnvVars: rzpWebhook ? [] : ['RAZORPAY_WEBHOOK_SECRET'],
       recommendedCurrency: 'INR',
     },
     {
@@ -52,6 +64,8 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
         ...(!cfApp ? ['CASHFREE_APP_ID'] : []),
         ...(!cfSecret ? ['CASHFREE_SECRET_KEY'] : []),
       ],
+      webhookConfigured: Boolean(cfWebhook || cfSecret),
+      missingWebhookEnvVars: cfWebhook ? [] : ['CASHFREE_WEBHOOK_SECRET'],
       recommendedCurrency: 'INR',
     },
     {
@@ -65,6 +79,8 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
         ...(!ppMerchant ? ['PHONEPE_MERCHANT_ID'] : []),
         ...(!ppSalt ? ['PHONEPE_SALT_KEY'] : []),
       ],
+      webhookConfigured: Boolean(ppSalt),
+      missingWebhookEnvVars: ppSalt ? [] : ['PHONEPE_SALT_KEY'],
       recommendedCurrency: 'INR',
     },
     {
@@ -75,6 +91,8 @@ export function getPaymentGatewaysStatus(): PaymentGatewayStatus[] {
       configured: Boolean(stripeKey),
       isLiveMode: Boolean(stripeKey && stripeKey.startsWith('sk_live_')),
       missingEnvVars: [...(!stripeKey ? ['STRIPE_SECRET_KEY'] : [])],
+      webhookConfigured: Boolean(stripeWebhook),
+      missingWebhookEnvVars: stripeWebhook ? [] : ['STRIPE_WEBHOOK_SECRET'],
       recommendedCurrency: 'USD',
     },
   ];

@@ -89,6 +89,7 @@ import {
 } from '../utils/feature-locks.ts';
 import {
   getPaymentGatewaysStatus,
+  isWebhookActivationRequired,
   createGatewayOrder,
   verifyPaymentWithGatewayServer,
   verifyRazorpayWebhookSignature,
@@ -1341,7 +1342,9 @@ app.post('/api/payment/verify', async (req, res) => {
       const billing = await getOrInitUserBillingState(order.userId, authUser.email, authUser.isAdmin);
       return res.json({
         success: true,
+        activated: true,
         alreadyProcessed: true,
+        status: 'paid',
         message: 'Payment already verified (idempotent confirmation).',
         subscription: {
           ...billing.subscription,
@@ -1374,6 +1377,23 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
+    if (isWebhookActivationRequired(order.gateway)) {
+      await updatePaymentOrderStatus(
+        order.orderId,
+        'pending',
+        'Gateway confirmed; awaiting signed webhook activation'
+      );
+      return res.status(202).json({
+        success: true,
+        activated: false,
+        pendingWebhook: true,
+        status: 'pending_webhook',
+        orderId: order.orderId,
+        message:
+          'Payment confirmed with gateway. Waiting for verified server webhook before activating your subscription...',
+      });
+    }
+
     const finalized = await finalizeVerifiedPaymentAtomically({
       orderId: order.orderId,
       userId: order.userId,
@@ -1389,7 +1409,9 @@ app.post('/api/payment/verify', async (req, res) => {
 
     res.json({
       success: true,
+      activated: true,
       alreadyProcessed: finalized.alreadyProcessed,
+      status: 'paid',
       message: finalized.alreadyProcessed
         ? 'Payment already verified (idempotent confirmation).'
         : 'Payment cryptographically verified and subscription activated.',
@@ -1441,6 +1463,7 @@ app.get('/api/payment/status/:orderId', async (req, res) => {
       const billing = await getOrInitUserBillingState(order.userId, authUser.email, authUser.isAdmin);
       return res.json({
         success: true,
+        activated: true,
         status: 'paid',
         order,
         subscription: {
@@ -1461,6 +1484,22 @@ app.get('/api/payment/status/:orderId', async (req, res) => {
         stripeSessionId: typeof req.query.session_id === 'string' ? req.query.session_id : undefined,
       });
       if (gwCheck.verified) {
+        if (isWebhookActivationRequired(order.gateway)) {
+          await updatePaymentOrderStatus(
+            order.orderId,
+            'pending',
+            'Gateway confirmed; awaiting signed webhook activation'
+          );
+          return res.json({
+            success: true,
+            activated: false,
+            pendingWebhook: true,
+            status: 'pending_webhook',
+            order: { ...order, status: 'pending' },
+            message:
+              'Payment confirmed with gateway. Waiting for verified server webhook before activating your subscription...',
+          });
+        }
         const finalized = await finalizeVerifiedPaymentAtomically({
           orderId: order.orderId,
           userId: order.userId,
@@ -1475,6 +1514,7 @@ app.get('/api/payment/status/:orderId', async (req, res) => {
         });
         return res.json({
           success: true,
+          activated: true,
           status: 'paid',
           order: { ...order, status: 'paid' },
           subscription: {
@@ -1491,7 +1531,13 @@ app.get('/api/payment/status/:orderId', async (req, res) => {
       }
     }
 
-    res.json({ success: true, status: order.status, order });
+    res.json({
+      success: true,
+      activated: false,
+      pendingWebhook: isWebhookActivationRequired(order.gateway) && order.status === 'pending',
+      status: isWebhookActivationRequired(order.gateway) && order.status === 'pending' ? 'pending_webhook' : order.status,
+      order,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Status check failed' });
   }
@@ -1564,6 +1610,8 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
     let isFailedEvent = false;
     let isRefundEvent = false;
     let failureReason = '';
+    let webhookAmountMinor: number | undefined;
+    let webhookCurrency: string | undefined;
 
     if (gateway === 'razorpay') {
       const sig = req.headers['x-razorpay-signature'] as string | undefined;
@@ -1573,14 +1621,23 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
       eventType = payload.event || '';
       const paymentEntity = payload.payload?.payment?.entity;
       const refundEntity = payload.payload?.refund?.entity;
-      eventId = (req.headers['x-razorpay-event-id'] as string) || `rzp_${eventType}_${paymentEntity?.id || refundEntity?.id || Date.now()}`;
-      orderId = paymentEntity?.order_id || '';
+      const orderEntity = payload.payload?.order?.entity;
+      eventId = (req.headers['x-razorpay-event-id'] as string) || `rzp_${eventType}_${paymentEntity?.id || refundEntity?.id || orderEntity?.id || Date.now()}`;
+      orderId = paymentEntity?.order_id || orderEntity?.id || '';
       gatewayPaymentId = paymentEntity?.id || refundEntity?.payment_id || '';
       method = `Razorpay (${paymentEntity?.method || 'Webhook'})`;
       isPaidEvent = eventType === 'payment.captured' || eventType === 'order.paid';
       isFailedEvent = eventType === 'payment.failed';
       isRefundEvent = eventType === 'refund.processed';
       failureReason = paymentEntity?.error_description || 'Razorpay payment failed';
+      webhookAmountMinor =
+        typeof paymentEntity?.amount === 'number'
+          ? paymentEntity.amount
+          : typeof orderEntity?.amount_paid === 'number'
+          ? orderEntity.amount_paid
+          : undefined;
+      const rawCurr = paymentEntity?.currency || orderEntity?.currency;
+      webhookCurrency = rawCurr ? String(rawCurr).toUpperCase() : undefined;
     } else if (gateway === 'stripe') {
       const sig = req.headers['stripe-signature'] as string | undefined;
       signatureValid = verifyStripeWebhookSignature(rawBody, sig);
@@ -1596,6 +1653,9 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
       isFailedEvent = eventType === 'payment_intent.payment_failed' || eventType === 'checkout.session.expired';
       isRefundEvent = eventType === 'charge.refunded';
       failureReason = obj.last_payment_error?.message || 'Stripe payment failed';
+      const rawAmt = obj.amount_total ?? obj.amount_received ?? obj.amount;
+      webhookAmountMinor = typeof rawAmt === 'number' ? rawAmt : undefined;
+      webhookCurrency = obj.currency ? String(obj.currency).toUpperCase() : undefined;
     } else if (gateway === 'cashfree') {
       const sig = req.headers['x-webhook-signature'] as string | undefined;
       const ts = req.headers['x-webhook-timestamp'] as string | undefined;
@@ -1613,6 +1673,13 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
       isFailedEvent = eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK';
       isRefundEvent = eventType === 'REFUND_STATUS_WEBHOOK';
       failureReason = dataPay.payment_message || 'Cashfree payment failed';
+      if (dataPay?.payment_amount !== undefined) {
+        webhookAmountMinor = Math.round(Number(dataPay.payment_amount) * 100);
+      } else if (dataOrder?.order_amount !== undefined) {
+        webhookAmountMinor = Math.round(Number(dataOrder.order_amount) * 100);
+      }
+      const rawCurr = dataPay?.payment_currency || dataOrder?.order_currency;
+      webhookCurrency = rawCurr ? String(rawCurr).toUpperCase() : undefined;
     } else if (gateway === 'phonepe') {
       const xVerify = req.headers['x-verify'] as string | undefined;
       const b64 = payload.response || '';
@@ -1628,6 +1695,26 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
       isPaidEvent = decoded.success === true && decoded.code === 'PAYMENT_SUCCESS';
       isFailedEvent = decoded.success === false || decoded.code === 'PAYMENT_ERROR' || decoded.code === 'PAYMENT_DECLINED';
       failureReason = decoded.message || 'PhonePe payment failed';
+      webhookAmountMinor = typeof decoded.data?.amount === 'number' ? decoded.data.amount : undefined;
+      webhookCurrency = webhookAmountMinor !== undefined ? 'INR' : undefined;
+    }
+
+    const existingOrder = orderId ? await getPaymentOrder(orderId) : null;
+    if (isPaidEvent && existingOrder) {
+      if (existingOrder.gateway !== gateway) {
+        return res.status(400).json({ error: 'Webhook gateway mismatch' });
+      }
+      if (
+        (typeof webhookAmountMinor === 'number' && webhookAmountMinor !== existingOrder.amountMinor) ||
+        (webhookCurrency && webhookCurrency !== existingOrder.currency)
+      ) {
+        await updatePaymentOrderStatus(
+          existingOrder.orderId,
+          'failed',
+          'Webhook amount or currency mismatch'
+        );
+        return res.status(400).json({ error: 'Webhook amount or currency mismatch' });
+      }
     }
 
     const isNewEvent = await recordWebhookEvent({
@@ -1643,25 +1730,27 @@ async function handleGatewayWebhook(gateway: PaymentGatewayId, req: express.Requ
     }
 
     if (isPaidEvent && orderId) {
-      const order = await getPaymentOrder(orderId);
-      if (order) {
+      if (existingOrder && existingOrder.status !== 'refunded' && existingOrder.status !== 'cancelled') {
         await finalizeVerifiedPaymentAtomically({
-          orderId: order.orderId,
-          userId: order.userId,
-          userEmail: order.userEmail,
-          gateway: order.gateway,
-          gatewayPaymentId: gatewayPaymentId || order.orderId,
-          planId: order.planId,
-          interval: order.interval,
-          amountMinor: order.amountMinor,
-          currency: order.currency,
+          orderId: existingOrder.orderId,
+          userId: existingOrder.userId,
+          userEmail: existingOrder.userEmail,
+          gateway: existingOrder.gateway,
+          gatewayPaymentId: gatewayPaymentId || existingOrder.orderId,
+          planId: existingOrder.planId,
+          interval: existingOrder.interval,
+          amountMinor:
+            typeof webhookAmountMinor === 'number' ? webhookAmountMinor : existingOrder.amountMinor,
+          currency: (webhookCurrency as 'INR' | 'USD') || existingOrder.currency,
           method,
           webhookEventId: eventId,
           webhookEventType: eventType,
         });
       }
     } else if (isFailedEvent && orderId) {
-      await updatePaymentOrderStatus(orderId, 'failed', failureReason);
+      if (existingOrder && existingOrder.status !== 'paid' && existingOrder.status !== 'refunded') {
+        await updatePaymentOrderStatus(orderId, 'failed', failureReason);
+      }
     } else if (isRefundEvent) {
       await processRefundAtomically({
         orderId: orderId || undefined,
