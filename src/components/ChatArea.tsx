@@ -22,13 +22,13 @@ import {
   Edit3,
   FileText,
   GraduationCap,
-  ChevronDown,
   Bot,
   Pause,
   Play,
   Square,
   X,
   Loader2,
+  Eye,
 } from 'lucide-react';
 import {
   ChatSession,
@@ -45,18 +45,12 @@ import { useNeuralVoice, KYRON_VOICE_PROFILES } from '../hooks/useNeuralVoice';
 import { LiveStreamMetrics } from './PerformanceMonitor';
 import { KyronLogo, KyronLoader } from './KyronLogo';
 import { AgentExecutionPanel } from './AgentExecutionPanel';
-import {
-  exportSessionAsMarkdown,
-  exportSessionAsTxt,
-  exportSessionAsPdf,
-} from '../utils/export-conversation';
 
 interface ChatAreaProps {
   session: ChatSession;
   isLoading: boolean;
   onSendMessage: (content: string, attachments: any[], mode: AIMode, aspectRatio?: string) => void;
   onEditMessage: (messageId: string, newContent: string) => void;
-  onRegenerate: () => void;
   onOpenArtifact: (artifact: Artifact) => void;
   isArtifactPanelOpen: boolean;
   onToggleArtifactPanel: () => void;
@@ -113,17 +107,16 @@ interface ChatMessageItemProps {
   onSetRate: (r: number) => void;
   isArtifactPanelOpen: boolean;
   onToggleArtifactPanel: () => void;
-  onRegenerate?: () => void;
   onOpenSubscription?: () => void;
   subtitlesEnabled?: boolean;
   onDownloadMessagePdf?: (message: Message) => void;
+  onPreviewMessagePdf?: (message: Message) => void;
   downloadingPdfMsgId?: string | null;
 }
 
 const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
   ({
     message,
-    isLatestAssistant,
     isLoading,
     isCopied,
     onCopy,
@@ -140,10 +133,10 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
     onSetRate,
     isArtifactPanelOpen,
     onToggleArtifactPanel,
-    onRegenerate,
     onOpenSubscription,
     subtitlesEnabled = false,
     onDownloadMessagePdf,
+    onPreviewMessagePdf,
     downloadingPdfMsgId,
   }) => {
     const isUser = message.role === 'user';
@@ -409,20 +402,9 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                             </span>
                           </div>
                           <p className="text-sm font-semibold leading-relaxed">
-                            Your AI request limit has been reached. Please retry or check your plan.
+                            Your AI request limit has been reached. Please review your plan limits or try again later.
                           </p>
                           <div className="flex flex-wrap items-center gap-2 mt-3">
-                            {onRegenerate && (
-                              <button
-                                type="button"
-                                onClick={onRegenerate}
-                                disabled={isLoading}
-                                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                              >
-                                <RefreshCw className="w-3.5 h-3.5" />
-                                <span>Retry Request</span>
-                              </button>
-                            )}
                             {onOpenSubscription && (
                               <button
                                 type="button"
@@ -466,7 +448,72 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             </div>
           )}
 
-          {/* Assistant Bottom Action Bar: Time, Word count, Copy, Regenerate, Listen, conditional PDF */}
+          {/* Conditional PDF Document Preview & Download Card */}
+          {!isUser && !message.isStreaming && message.pdfArtifact?.downloadUrl && (
+            <div className="mt-3 w-full max-w-xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/75 p-3 sm:p-3.5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 shrink-0">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {message.pdfArtifact.title || 'KYRON AI Document'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    {message.pdfArtifact.fileName}
+                    {typeof message.pdfArtifact.pageCount === 'number'
+                      ? ` • ${message.pdfArtifact.pageCount} ${message.pdfArtifact.pageCount === 1 ? 'page' : 'pages'}`
+                      : ''}
+                    {typeof message.pdfArtifact.sizeBytes === 'number'
+                      ? ` • ${Math.max(1, Math.round(message.pdfArtifact.sizeBytes / 1024))} KB`
+                      : ''}
+                  </div>
+                  {message.pdfArtifact.previewExcerpt && (
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 line-clamp-1 mt-1">
+                      {message.pdfArtifact.previewExcerpt}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {onPreviewMessagePdf && (
+                  <button
+                    type="button"
+                    onClick={() => onPreviewMessagePdf(message)}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    aria-label="Preview generated PDF"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Preview</span>
+                  </button>
+                )}
+                {onDownloadMessagePdf && (
+                  <button
+                    type="button"
+                    onClick={() => onDownloadMessagePdf(message)}
+                    disabled={downloadingPdfMsgId === message.id}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 text-xs font-semibold inline-flex items-center gap-1.5 transition-opacity cursor-pointer disabled:opacity-50"
+                    aria-label="Download generated PDF document"
+                  >
+                    {downloadingPdfMsgId === message.id ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Preparing...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download PDF</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Assistant Bottom Action Bar: Time, Word count, Copy, Listen */}
           {!isUser && !message.isStreaming && (
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 mt-2 px-1 text-[11px] text-slate-500 dark:text-slate-400">
               <span>{formatTimestamp(message.timestamp)}</span>
@@ -493,20 +540,6 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                   </>
                 )}
               </button>
-
-              {/* Regenerate */}
-              {isLatestAssistant && onRegenerate && (
-                <button
-                  type="button"
-                  onClick={onRegenerate}
-                  disabled={isLoading}
-                  className="min-h-[30px] px-1.5 hover:text-violet-600 dark:hover:text-cyan-400 transition-colors flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                  aria-label="Regenerate response"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Regenerate</span>
-                </button>
-              )}
 
               {/* Listen / Playback Controls */}
               <button
@@ -592,28 +625,6 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                   </div>
                 </div>
               )}
-
-              {message.pdfArtifact?.downloadUrl && onDownloadMessagePdf && (
-                <button
-                  type="button"
-                  onClick={() => onDownloadMessagePdf(message)}
-                  disabled={downloadingPdfMsgId === message.id}
-                  className="min-h-[30px] px-2 py-0.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 transition-colors flex items-center gap-1 font-medium cursor-pointer disabled:opacity-50"
-                  aria-label="Download generated PDF document"
-                >
-                  {downloadingPdfMsgId === message.id ? (
-                    <>
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                      <span>Preparing PDF...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-3 h-3" />
-                      <span>Download PDF</span>
-                    </>
-                  )}
-                </button>
-              )}
             </div>
           )}
         </div>
@@ -627,7 +638,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   isLoading,
   onSendMessage,
   onEditMessage,
-  onRegenerate,
   onOpenArtifact,
   isArtifactPanelOpen,
   onToggleArtifactPanel,
@@ -655,9 +665,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
-  const [isExportOpen, setIsExportOpen] = useState(false);
   const [downloadingPdfMsgId, setDownloadingPdfMsgId] = useState<string | null>(null);
   const [pdfDownloadError, setPdfDownloadError] = useState<string | null>(null);
+  const [previewPdfModal, setPreviewPdfModal] = useState<{
+    message: Message;
+    blobUrl: string | null;
+    isLoading: boolean;
+    error: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (previewPdfModal?.blobUrl) {
+        URL.revokeObjectURL(previewPdfModal.blobUrl);
+      }
+    };
+  }, [previewPdfModal?.blobUrl]);
 
   const {
     voiceGender,
@@ -730,20 +753,25 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setDownloadingPdfMsgId(message.id);
     try {
       const headers = getAgentHeaders ? await getAgentHeaders().catch(() => ({})) : {};
-      const res = await fetch(downloadUrl, { headers });
+      const res = await fetch(downloadUrl, { headers, credentials: 'include' });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `PDF download failed (HTTP ${res.status})`);
       }
       const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
+      if (!blob || blob.size === 0) {
+        throw new Error('Generated PDF was empty.');
+      }
+      const pdfBlob =
+        blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+      const objUrl = URL.createObjectURL(pdfBlob);
       const a = document.createElement('a');
       a.href = objUrl;
       a.download = message.pdfArtifact?.fileName || 'kyron-document.pdf';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
     } catch (err: any) {
       setPdfDownloadError(err?.message || 'Unable to download PDF right now.');
     } finally {
@@ -751,7 +779,43 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
   };
 
-  const hasArtifacts = sessionMessages.some((m) => m.artifacts && m.artifacts.length > 0);
+  const handleClosePdfPreview = () => {
+    setPreviewPdfModal((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return null;
+    });
+  };
+
+  const handleOpenPdfPreview = async (message: Message) => {
+    const downloadUrl = message.pdfArtifact?.downloadUrl;
+    if (!downloadUrl) return;
+    setPreviewPdfModal((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return { message, blobUrl: null, isLoading: true, error: null };
+    });
+    try {
+      const headers = getAgentHeaders ? await getAgentHeaders().catch(() => ({})) : {};
+      const inlineUrl = `${downloadUrl}${downloadUrl.includes('?') ? '&' : '?'}inline=1`;
+      const res = await fetch(inlineUrl, { headers, credentials: 'include' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Unable to load PDF preview (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const pdfBlob =
+        blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      setPreviewPdfModal({ message, blobUrl, isLoading: false, error: null });
+    } catch (err: any) {
+      setPreviewPdfModal({
+        message,
+        blobUrl: null,
+        isLoading: false,
+        error: err?.message || 'Unable to render inline preview. Use Download PDF below.',
+      });
+    }
+  };
+
   const lastModelMsgId = [...sessionMessages].reverse().find((m) => m.role === 'model')?.id;
 
   return (
@@ -817,79 +881,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               <Radio className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Voice</span>
             </button>
-          </div>
-
-          {hasArtifacts && (
-            <button
-              type="button"
-              onClick={onToggleArtifactPanel}
-              className={`flex items-center justify-center gap-1.5 min-w-[38px] min-h-[38px] sm:min-h-[34px] px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                isArtifactPanelOpen
-                  ? 'bg-violet-600 text-white'
-                  : 'bg-slate-100 dark:bg-slate-900 text-violet-700 dark:text-violet-300 border border-violet-500/30 hover:bg-slate-200 dark:hover:bg-slate-800'
-              }`}
-            >
-              <FileCode className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Artifact</span>
-            </button>
-          )}
-
-          {/* Export Dropdown (PDF, TXT, Markdown) */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setIsExportOpen((p) => !p)}
-              disabled={sessionMessages.length === 0}
-              title="Export conversation (PDF, TXT, Markdown)"
-              aria-label="Export conversation"
-              className="flex items-center justify-center gap-1 min-w-[38px] min-h-[38px] p-2 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors disabled:opacity-40 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              <ChevronDown className="w-3 h-3 hidden sm:inline" />
-            </button>
-
-            {isExportOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setIsExportOpen(false)} />
-                <div className="absolute right-0 mt-1.5 w-44 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-1.5 z-40 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void exportSessionAsPdf(session, getAgentHeaders).catch((err: any) => {
-                        setPdfDownloadError(err?.message || 'Unable to export conversation PDF.');
-                      });
-                      setIsExportOpen(false);
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-2.5 sm:py-2 rounded-lg text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-rose-500" />
-                    <span>Export PDF (.pdf)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      exportSessionAsTxt(session);
-                      setIsExportOpen(false);
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-2.5 sm:py-2 rounded-lg text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-cyan-500" />
-                    <span>Export Text (.txt)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      exportSessionAsMarkdown(session);
-                      setIsExportOpen(false);
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-2.5 sm:py-2 rounded-lg text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    <FileCode className="w-3.5 h-3.5 text-violet-500" />
-                    <span>Export Markdown (.md)</span>
-                  </button>
-                </div>
-              </>
-            )}
           </div>
         </div>
       </div>
@@ -1284,10 +1275,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               }}
               isArtifactPanelOpen={isArtifactPanelOpen}
               onToggleArtifactPanel={onToggleArtifactPanel}
-              onRegenerate={onRegenerate}
               onOpenSubscription={onOpenSubscription}
               subtitlesEnabled={subtitlesEnabled}
               onDownloadMessagePdf={handleDownloadMessagePdf}
+              onPreviewMessagePdf={handleOpenPdfPreview}
               downloadingPdfMsgId={downloadingPdfMsgId}
             />
           ))
@@ -1306,6 +1297,78 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
         <div ref={messagesEndRef} />
       </div>
+
+      {/* In-App PDF Document Preview Modal */}
+      {previewPdfModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5">
+          <div className="w-full max-w-4xl h-[90dvh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FileText className="w-4 h-4 text-rose-500 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                    {previewPdfModal.message.pdfArtifact?.title || 'PDF Preview'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {previewPdfModal.message.pdfArtifact?.fileName}
+                    {typeof previewPdfModal.message.pdfArtifact?.pageCount === 'number'
+                      ? ` • ${previewPdfModal.message.pdfArtifact.pageCount} ${
+                          previewPdfModal.message.pdfArtifact.pageCount === 1 ? 'page' : 'pages'
+                        }`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadMessagePdf(previewPdfModal.message)}
+                  disabled={downloadingPdfMsgId === previewPdfModal.message.id}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClosePdfPreview}
+                  aria-label="Close PDF preview"
+                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 p-3 sm:p-4 bg-slate-100 dark:bg-slate-950 flex flex-col gap-3 overflow-y-auto">
+              {previewPdfModal.isLoading ? (
+                <div className="flex-1 flex items-center justify-center text-xs text-slate-500 dark:text-slate-400 gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading PDF preview...</span>
+                </div>
+              ) : previewPdfModal.error || !previewPdfModal.blobUrl ? (
+                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-300 space-y-2">
+                  <p>{previewPdfModal.error || 'Preview unavailable in this browser view.'}</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadMessagePdf(previewPdfModal.message)}
+                    className="min-h-[38px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download PDF</span>
+                  </button>
+                </div>
+              ) : (
+                <iframe
+                  src={previewPdfModal.blobUrl}
+                  title={previewPdfModal.message.pdfArtifact?.title || 'KYRON PDF Preview'}
+                  className="w-full flex-1 min-h-[420px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

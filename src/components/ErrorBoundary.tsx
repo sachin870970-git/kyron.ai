@@ -46,22 +46,25 @@ export class ErrorBoundary extends Component<Props, State> {
 
   private handleSafeMode = () => {
     try {
-      // Keep existing sessions but verify and sanitize array
-      const stored = localStorage.getItem('ultimate_ai_sessions_v2');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed)) {
-          const sanitized = parsed.map((s) => ({
-            id: s.id || `session-${Date.now()}`,
-            title: s.title || 'Recovered Chat',
-            createdAt: s.createdAt || Date.now(),
-            updatedAt: Date.now(),
-            messages: Array.isArray(s.messages)
-              ? s.messages.filter((m: any) => m && typeof m.content === 'string')
-              : [],
-            mode: s.mode || 'immediate',
-          }));
-          localStorage.setItem('ultimate_ai_sessions_v2', JSON.stringify(sanitized));
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('kyron_chats_v3_')) {
+          const stored = localStorage.getItem(key);
+          if (!stored) continue;
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed)) {
+            const sanitized = parsed.map((s) => ({
+              id: s.id || `session-${Date.now()}`,
+              title: s.title || 'Recovered Chat',
+              createdAt: s.createdAt || Date.now(),
+              updatedAt: Date.now(),
+              messages: Array.isArray(s.messages)
+                ? s.messages.filter((m: any) => m && typeof m.content === 'string')
+                : [],
+              mode: s.mode || 'immediate',
+            }));
+            localStorage.setItem(key, JSON.stringify(sanitized));
+          }
         }
       }
     } catch (e) {
@@ -76,9 +79,14 @@ export class ErrorBoundary extends Component<Props, State> {
       return;
     }
     try {
-      localStorage.removeItem('ultimate_ai_sessions_v2');
-      localStorage.removeItem('ultimate_ai_settings_v2');
-      localStorage.removeItem('ultimate_ai_perf_monitor_v2');
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('kyron_chats_v3_') || k.startsWith('ultimate_ai_'))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
     } catch (e) {
       console.error('Error clearing storage:', e);
     }

@@ -63,4 +63,23 @@ describe('Firestore Security Rules — Dirty Dozen & Eight Pillars Audit', () =>
   it('restricts webhook event logs exclusively to verified admins', () => {
     assert.match(activeRules, /match \/payment_webhook_events\/\{eventId\}[\s\S]*?allow get, list: if isAdmin\(\);/);
   });
+
+  it('enforces strict ownerUid isolation on user_conversations without blanket reads', () => {
+    assert.match(
+      activeRules,
+      /match \/user_conversations\/\{conversationId\}[\s\S]*?allow get: if isValidId\(conversationId\) && isVerifiedUser\(\) && existing\(\)\.ownerUid == request\.auth\.uid;/
+    );
+    assert.match(
+      activeRules,
+      /match \/user_conversations\/\{conversationId\}[\s\S]*?allow list: if isVerifiedUser\(\) && existing\(\)\.ownerUid == request\.auth\.uid;/
+    );
+    assert.match(
+      activeRules,
+      /match \/user_conversations\/\{conversationId\}[\s\S]*?incoming\(\)\.ownerUid == request\.auth\.uid/
+    );
+    assert.match(
+      activeRules,
+      /match \/user_conversations\/\{conversationId\}[\s\S]*?incoming\(\)\.ownerUid == existing\(\)\.ownerUid/
+    );
+  });
 });

@@ -5,8 +5,11 @@ import { getAuth, Auth } from 'firebase-admin/auth';
 import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 import { verifyOtpSessionToken } from '../server/otp-session.ts';
 
-export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+export const CONFIGURED_FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_PROJECT_ID =
+  process.env.FIREBASE_PROJECT_ID?.trim() || firebaseConfig.projectId;
+export const FIRESTORE_DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID?.trim() || firebaseConfig.firestoreDatabaseId || '(default)';
 export const AUTH_SESSION_COOKIE_NAME = 'kyron_auth_session';
 
 let adminApp: App | null = null;
@@ -15,8 +18,10 @@ let adminAuth: Auth | null = null;
 let firestoreAvailable: boolean | null = null;
 let firestoreRetryAfterMs = 0;
 let credentialSource: 'service_account_json' | 'application_default' | 'none' = 'none';
+let effectiveProjectId: string = FIREBASE_PROJECT_ID;
 let lastInitError: string | null = null;
 let lastFirestoreFailureReason: string | null = null;
+let lastFirestoreFailureCode: string | number | null = null;
 
 // Cached Google public X.509 certs for fallback Firebase JWT signature verification on serverless hosts
 let cachedCerts: Record<string, string> = {};
@@ -74,6 +79,12 @@ export async function checkIsOwnerAdmin(params: {
   return true;
 }
 
+function isPlaceholderServiceAccountValue(raw?: string): boolean {
+  if (!raw || !raw.trim()) return true;
+  const trimmed = raw.trim();
+  return /^MY_|^YOUR_|^REPLACE_|^PLACEHOLDER/i.test(trimmed);
+}
+
 function parseServiceAccountFromEnv(raw: string): Record<string, any> {
   const trimmed = raw.trim();
   let jsonText = trimmed;
@@ -93,13 +104,59 @@ function parseServiceAccountFromEnv(raw: string): Record<string, any> {
   return parsed;
 }
 
+export function sanitizeFirestoreDiagnosticMessage(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw || 'Unknown Firestore error');
+  return str
+    .replace(/ya29\.[a-zA-Z0-9_\-.]+/g, '[redacted-token]')
+    .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[redacted-key]')
+    .slice(0, 320);
+}
+
+export function isFirestoreConnectivityError(err: unknown): {
+  isUnavailable: boolean;
+  code: string | number | null;
+  message: string;
+} {
+  const anyErr = err as any;
+  const code: string | number | null =
+    typeof anyErr?.code === 'number' || typeof anyErr?.code === 'string'
+      ? anyErr.code
+      : null;
+  const msg = sanitizeFirestoreDiagnosticMessage(err);
+  const upper = msg.toUpperCase();
+
+  const isUnavailable =
+    code === 7 ||
+    code === 16 ||
+    code === 5 ||
+    code === 14 ||
+    code === 4 ||
+    code === 'permission-denied' ||
+    code === 'unauthenticated' ||
+    code === 'unavailable' ||
+    code === 'not-found' ||
+    msg.includes('Could not load the default credentials') ||
+    msg.includes('default credentials') ||
+    msg.includes('Getting metadata from plugin failed') ||
+    msg.includes('Could not refresh access token') ||
+    msg.includes('MetadataLookup') ||
+    msg.includes('Unable to detect a Project Id') ||
+    msg.includes('probe timeout') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('UNAUTHENTICATED') ||
+    upper.includes('DEADLINE_EXCEEDED');
+
+  return { isUnavailable, code, message: msg };
+}
+
 function initAdminApp(): App {
   if (adminApp) return adminApp;
   const existing = getApps();
   if (existing.length > 0) {
     adminApp = existing[0];
+    effectiveProjectId = adminApp.options.projectId || FIREBASE_PROJECT_ID;
     if (credentialSource === 'none') {
-      credentialSource = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()
+      credentialSource = !isPlaceholderServiceAccountValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)
         ? 'service_account_json'
         : 'application_default';
     }
@@ -107,13 +164,15 @@ function initAdminApp(): App {
   }
 
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (serviceAccountJson && serviceAccountJson.trim()) {
+  if (!isPlaceholderServiceAccountValue(serviceAccountJson)) {
     try {
-      const parsed = parseServiceAccountFromEnv(serviceAccountJson);
+      const parsed = parseServiceAccountFromEnv(serviceAccountJson!);
+      const targetProjectId = parsed.project_id || FIREBASE_PROJECT_ID;
       adminApp = initializeApp({
         credential: cert(parsed),
-        projectId: parsed.project_id || FIREBASE_PROJECT_ID,
+        projectId: targetProjectId,
       });
+      effectiveProjectId = targetProjectId;
       credentialSource = 'service_account_json';
       lastInitError = null;
       return adminApp;
@@ -128,9 +187,11 @@ function initAdminApp(): App {
       credential: applicationDefault(),
       projectId: FIREBASE_PROJECT_ID,
     });
+    effectiveProjectId = FIREBASE_PROJECT_ID;
     credentialSource = 'application_default';
   } catch (err: any) {
     credentialSource = 'none';
+    effectiveProjectId = FIREBASE_PROJECT_ID;
     if (!lastInitError) {
       lastInitError = err?.message || 'Missing Firebase Admin credentials';
     }
@@ -145,13 +206,16 @@ export function getAdminFirestore(): Firestore | null {
   try {
     const app = initAdminApp();
     if (!adminDb) {
-      adminDb = getFirestore(app, FIRESTORE_DATABASE_ID);
+      adminDb =
+        FIRESTORE_DATABASE_ID && FIRESTORE_DATABASE_ID !== '(default)'
+          ? getFirestore(app, FIRESTORE_DATABASE_ID)
+          : getFirestore(app);
       adminDb.settings({ ignoreUndefinedProperties: true });
     }
     return adminDb;
   } catch (err: any) {
-    lastInitError = err?.message || 'Firestore init skipped';
-    console.warn('[Firebase Admin] Firestore initialization skipped:', err.message);
+    lastInitError = sanitizeFirestoreDiagnosticMessage(err);
+    console.warn('[Firebase Admin] Firestore initialization skipped:', lastInitError);
     return null;
   }
 }
@@ -178,14 +242,25 @@ export function isFirestoreMarkedUnavailable(): boolean {
   return true;
 }
 
-export function markFirestoreAvailability(ok: boolean, reason?: string) {
+export function resetFirestoreAvailabilityForProbe() {
+  firestoreAvailable = null;
+  firestoreRetryAfterMs = 0;
+}
+
+export function markFirestoreAvailability(
+  ok: boolean,
+  reason?: string,
+  code?: string | number | null
+) {
   firestoreAvailable = ok;
   if (ok) {
     firestoreRetryAfterMs = 0;
     lastFirestoreFailureReason = null;
+    lastFirestoreFailureCode = null;
   } else {
     firestoreRetryAfterMs = Date.now() + 20_000;
-    if (reason) lastFirestoreFailureReason = reason;
+    if (reason) lastFirestoreFailureReason = sanitizeFirestoreDiagnosticMessage(reason);
+    if (code !== undefined) lastFirestoreFailureCode = code;
   }
 }
 
@@ -193,9 +268,19 @@ export function getFirebaseAdminDiagnosticState() {
   return {
     firestoreAvailable,
     credentialSource,
-    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()),
+    hasServiceAccountEnv: !isPlaceholderServiceAccountValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+    configuredProjectId: CONFIGURED_FIREBASE_PROJECT_ID,
+    effectiveProjectId,
+    runtimeProjectId:
+      process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+      process.env.GCLOUD_PROJECT?.trim() ||
+      null,
+    databaseId: FIRESTORE_DATABASE_ID,
+    isCloudRun: Boolean(process.env.K_SERVICE),
+    cloudRunService: process.env.K_SERVICE || null,
     lastInitError,
     lastFirestoreFailureReason,
+    lastFirestoreFailureCode,
   };
 }
 

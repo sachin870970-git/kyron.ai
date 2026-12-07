@@ -50,6 +50,7 @@ interface ChatInputProps {
   userPlan?: PlanTier;
   onUnlockFeature?: (key: string) => Promise<void> | void;
   unlockingKey?: string | null;
+  onTypingActivityChange?: (isTyping: boolean) => void;
 }
 
 const SUPPORTED_MODES: {
@@ -106,14 +107,20 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   userPlan = 'free',
   onUnlockFeature,
   unlockingKey = null,
+  onTypingActivityChange,
 }) => {
   const [input, setInput] = useState('');
+  const [isInputFocused, setIsInputFocused] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedLang, setSelectedLang] = useState('en-US');
   const [isMobileToolsOpen, setIsMobileToolsOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    onTypingActivityChange?.(isInputFocused || input.trim().length > 0 || attachments.length > 0);
+  }, [isInputFocused, input, attachments.length, onTypingActivityChange]);
 
   const { isLoadingAudio, isSpeaking, isPaused, stop: stopSpeaking, unlock: unlockSpeech } = useNeuralVoice();
 
@@ -276,15 +283,10 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     });
   };
 
-  const handleSelectMode = async (modeId: AIMode) => {
+  const handleSelectMode = (modeId: AIMode) => {
     const fId = getModeFeatureId(modeId);
     if (fId && isModeLocked(modeId)) {
-      if (isAdmin && onUnlockFeature) {
-        await onUnlockFeature(featureLockKey(fId));
-        onModeChange(modeId);
-      } else if (onOpenSubscription) {
-        onOpenSubscription();
-      }
+      onOpenSubscription?.();
       return;
     }
     onModeChange(modeId);
@@ -387,6 +389,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           ref={textareaRef}
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onFocus={() => setIsInputFocused(true)}
+          onBlur={() => setIsInputFocused(false)}
           onKeyDown={handleKeyDown}
           placeholder={
             isListening
@@ -497,7 +501,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                     title={
                       locked
                         ? isAdmin
-                          ? `${m.label} is locked — Click to Unlock Free`
+                          ? `${m.label} is locked — Select and confirm a plan to unlock`
                           : `${m.label} requires upgrade`
                         : m.title
                     }

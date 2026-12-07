@@ -20,14 +20,18 @@ import {
   verifyRequestAuthUser,
   type VerifiedAuthUser,
 } from '../lib/firebase-admin.ts';
-import { getEmailProviderStatus, requestEmailOtp, verifyEmailOtp } from './otp-auth.ts';
+import { getEmailProviderStatus, requestEmailOtp, verifyEmailOtp, verifySmtpConnection } from './otp-auth.ts';
+import { issueOtpSessionToken } from './otp-session.ts';
 import {
   DEFAULT_PLAN_CATALOG,
   getAdminUnlocks,
+  activateAdminSinglePlan,
   unlockAdminKey,
   lockAdminKey,
   resetAdminUnlocks,
+  getPersistenceDiagnostics,
   getPersistenceDiagnosticsAsync,
+  verifyFirestoreReadWritePersistence,
   getPlanCatalog,
   getPlanById,
   updatePlanInCatalog,
@@ -52,6 +56,14 @@ import {
   getDailyChatUsage,
   incrementDailyChatUsage,
   resolveUserEntitlements,
+  isValidConversationId,
+  listUserConversations,
+  getUserConversation,
+  upsertUserConversation,
+  deleteUserConversation,
+  clearUserConversations,
+  getStoredUserDisplayName,
+  saveStoredUserDisplayName,
 } from './db-repository.ts';
 import {
   VOICE_PROVIDER_REGISTRY,
@@ -65,10 +77,12 @@ import {
   createStoredPdfDocument,
   getStoredPdfDocument,
   isExplicitPdfGenerationRequest,
+  isVaguePdfGenerationRequest,
   renderUnicodePdfBuffer,
 } from './pdf-generator.ts';
 import {
   isFeatureUnlockedForCaller,
+  isPaidPlanTier,
   isValidLockKey,
   PREMIUM_FEATURE_DEFINITIONS,
   type PremiumFeatureId,
@@ -325,9 +339,9 @@ Examples of human-like direct conversation:
   * Respond with exactly 1 natural, warm, friendly conversational sentence.
   * Examples:
     - User: "Hello" -> AI: "Hello 😊! How can I help you today?"
-    - User: "Hi" -> AI: "Hi! What would you like to know 🤷🏽?"
-    - User: "Good morning" -> AI: "Good morning! How can I assist you today?"
-    - User: "How are you?" -> AI: "I'm doing well, thanks for asking! How are you?"
+    - User: "Hi" -> AI: "Hi! 👋 What would you like to explore today?"
+    - User: "Good morning" -> AI: "Good morning! ☀️ How can I assist you today?"
+    - User: "How are you?" -> AI: "I'm doing well, thanks for asking! 😊 How are you?"
   * ABSOLUTE PROHIBITION: NEVER attach structured headings, analytical sections (such as "Key Overview & Insights", "Core Concept & Objectives", "Methodology & Key Factors", "Implementation Guidelines", "Practical Standards", "Systematic Verification"), or multi-paragraph essays to simple greetings or casual check-ins.
 - ACKNOWLEDGEMENTS, THANKS & FAREWELLS (e.g., "Thank you", "Okay", "Bye"):
   * Respond with 1 concise, polite, natural sentence (e.g., "You're welcome!", "Alright!", "Goodbye! Have a great day!").
@@ -338,6 +352,14 @@ Examples of human-like direct conversation:
 - CONTEXTUAL FOLLOW-UP QUESTIONS (e.g., "Explain it in Hindi", "Now explain with an example"):
   * Maintain seamless conversation context from prior turns and continue the previous subject naturally without resetting or ignoring context.
 - ADAPTIVE LENGTH: Short for simple queries, medium for standard queries, and detailed ONLY when the user's request genuinely requires depth. Never generate artificial or repetitive sections.
+
+[MULTILINGUAL EMOTIONAL INTELLIGENCE & NATURAL EMOJI POLICY]
+- Read the user's emotional state naturally across ALL languages (English, Hindi, Hinglish, regional, and global languages):
+  * JOY, CELEBRATION & GOOD NEWS: Respond with genuine warmth, celebratory energy, and 1-2 tasteful natural emojis (such as 🎉, ✨, 😊) matching the moment.
+  * EVERYDAY CONVERSATIONAL CHAT: Maintain an approachable, warm human tone; optional light emoji (at most 1-2) only where it feels genuinely natural, never forced or repeated in every message.
+  * SADNESS, GRIEF, STRESS, LONELINESS OR SENSITIVE SITUATIONS: Respond with calm, sincere empathy and respectful warmth. STRICTLY AVOID cheerful, playful, sarcastic, or shrugging emojis (such as shrugging, laughing, or celebratory emojis). Keep emoji usage zero in sensitive or sad conversations.
+  * TECHNICAL, CODING, MATH, ACADEMIC, LEGAL & MEDICAL RESPONSES: Keep output crisp, accurate, and professional with zero or ultra-minimal emojis.
+  * ANTI-REPETITION: Never copy identical emoji patterns across consecutive turns.
 
 [CORE TOPIC DISCIPLINE & ANTI-REPETITION DIRECTIVE]
 - The user's question ALWAYS determines what concepts are discussed. Stay strictly focused on the user's actual question and primary intent.
@@ -376,12 +398,14 @@ Examples of human-like direct conversation:
   * Structure long explanations with clear markdown headers (##, ###), bullet points, bold key terms, and numbered steps.
   * Use markdown tables when comparing features, options, or data points.
   * Wrap code snippets in triple backticks with explicit language tags (tsx, python, json, sql, etc.).
+  * Whenever the user asks you to write, craft, or generate a prompt (such as an image prompt, AI/ChatGPT prompt, system prompt, or video prompt), place the complete ready-to-use prompt verbatim inside a fenced \`\`\`prompt code block, kept separate from any brief intro or tips outside the block.
 - PROACTIVE PRECISION & ANTI-HALLUCINATION:
   * Provide accurate, factual, grounded answers. If a detail is uncertain, state the exact reason cleanly.
   * Never invent non-existent APIs, libraries, or fake facts.`;
 
 // Health and Config Check
 const handleStatusCheck = (req: express.Request, res: express.Response) => {
+  const persistenceDiag = getPersistenceDiagnostics();
   res.json({
     status: 'ok',
     assistant: 'KYRON AI',
@@ -392,7 +416,14 @@ const handleStatusCheck = (req: express.Request, res: express.Response) => {
       groq: !!process.env.GROQ_API_KEY,
       openai: !!process.env.OPENAI_API_KEY,
     },
-    runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
+    persistence: {
+      mode: persistenceDiag.mode,
+      firestoreConnected: persistenceDiag.firestoreConnected,
+      projectId: persistenceDiag.projectId,
+      databaseId: persistenceDiag.databaseId,
+      credentialSource: persistenceDiag.credentialSource,
+    },
+    runtime: process.env.VERCEL ? 'vercel-serverless' : process.env.K_SERVICE ? 'cloud-run' : 'node-server',
     quota: {
       metrics: quotaManager.getMetrics(),
       resetEstimate: quotaManager.getResetEstimate(),
@@ -405,8 +436,10 @@ app.get('/api', handleStatusCheck);
 app.get('/api/status', handleStatusCheck);
 app.get('/api/health', handleStatusCheck);
 
-// Centralized Quota & Telemetry Endpoints
-app.get('/api/quota/stats', (req, res) => {
+// Centralized Quota & Telemetry Endpoints (Admin-only least privilege)
+app.get('/api/quota/stats', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
   res.json({
     metrics: quotaManager.getMetrics(),
     resetEstimate: quotaManager.getResetEstimate(),
@@ -414,6 +447,8 @@ app.get('/api/quota/stats', (req, res) => {
 });
 
 app.get('/api/test-gemini', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
   const q = req.query.q ? String(req.query.q) : 'What is artificial intelligence?';
   const model = req.query.model ? String(req.query.model) : 'gemini-3.1-flash-lite';
   if (!process.env.GEMINI_API_KEY) {
@@ -669,17 +704,33 @@ function isSecureRequest(req: express.Request): boolean {
   return proto.toLowerCase().includes('https') || req.secure === true;
 }
 
-app.get('/api/auth/otp/status', (_req, res) => {
+app.get('/api/auth/otp/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const status = getEmailProviderStatus();
+  const shouldVerifySmtp = req.query?.verify === '1' && status.provider === 'smtp';
+  const smtpHandshake = shouldVerifySmtp ? await verifySmtpConnection() : undefined;
   res.json({
     success: true,
     configured: status.configured,
     provider: status.provider,
+    smtpConfigured: status.smtpConfigured,
+    smtpPort: status.smtpPort ?? null,
+    smtpSecureSsl: Boolean(status.smtpSecureSsl),
+    resendFallbackConfigured: status.resendFallbackConfigured,
+    tlsEnforced: status.tlsEnforced,
+    fromDomain: status.fromDomain,
+    testingMode: status.testingMode,
+    senderPermittedForAllRecipients: status.senderPermittedForAllRecipients,
+    providerMode: status.providerMode,
     missingEnvVars: status.missingEnvVars,
+    sessionSecretConfigured: status.sessionSecretConfigured,
+    warnings: status.warnings,
+    ...(smtpHandshake ? { smtpHandshake } : {}),
   });
 });
 
 app.post('/api/auth/otp/send', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const email = typeof req.body?.email === 'string' ? req.body.email : '';
     const result = await requestEmailOtp({
@@ -695,10 +746,12 @@ app.post('/api/auth/otp/send', async (req, res) => {
         error: errResult.message,
         retryAfterSeconds: errResult.retryAfterSeconds,
         missingEnvVars: errResult.missingEnvVars,
+        deliveryCategory: errResult.deliveryCategory,
+        provider: errResult.provider,
       });
     }
 
-    return res.json({
+    return res.status(200).json({
       success: true,
       email: result.email,
       expiresInSeconds: result.expiresInSeconds,
@@ -706,15 +759,17 @@ app.post('/api/auth/otp/send', async (req, res) => {
       provider: result.provider,
     });
   } catch (err: any) {
+    console.error('[Email OTP] Unexpected /api/auth/otp/send error:', err?.message || 'Unknown error');
     return res.status(500).json({
       success: false,
       code: 'OTP_SEND_ERROR',
-      error: err?.message || 'Unable to process verification request.',
+      error: 'Unexpected server error while preparing verification email. Please try again or use Continue with Google.',
     });
   }
 });
 
 app.post('/api/auth/otp/verify', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const email = typeof req.body?.email === 'string' ? req.body.email : '';
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
@@ -732,19 +787,41 @@ app.post('/api/auth/otp/verify', async (req, res) => {
       });
     }
 
+    let finalToken = result.sessionToken;
+    let finalPayload = result.payload;
+    const providedName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+    let needsDisplayName = false;
+
+    if (providedName) {
+      await saveStoredUserDisplayName(finalPayload.sub, providedName, finalPayload.email).catch(() => {});
+    } else {
+      const savedName = await getStoredUserDisplayName(finalPayload.sub).catch(() => null);
+      if (savedName) {
+        const refreshed = issueOtpSessionToken({
+          email: finalPayload.email,
+          name: savedName,
+        });
+        finalToken = refreshed.token;
+        finalPayload = refreshed.payload;
+      } else {
+        needsDisplayName = true;
+      }
+    }
+
     const secureAttr = isSecureRequest(req) ? '; Secure' : '';
     res.setHeader(
       'Set-Cookie',
-      `${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(result.sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secureAttr}`
+      `${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(finalToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secureAttr}`
     );
 
-    return res.json({
+    return res.status(200).json({
       success: true,
-      sessionToken: result.sessionToken,
+      sessionToken: finalToken,
+      needsDisplayName,
       user: {
-        uid: result.payload.sub,
-        email: result.payload.email,
-        name: result.payload.name,
+        uid: finalPayload.sub,
+        email: finalPayload.email,
+        name: finalPayload.name,
         emailVerified: true,
         isAdmin: false,
         authMethod: 'email_otp',
@@ -760,6 +837,7 @@ app.post('/api/auth/otp/verify', async (req, res) => {
 });
 
 app.get('/api/auth/session', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const authUser = await verifyRequestAuthUser(req.headers);
     if (!authUser) {
@@ -775,14 +853,17 @@ app.get('/api/auth/session', async (req, res) => {
       authMethod: authUser.authMethod,
     });
     const isAdminUser = Boolean(authUser.isAdmin);
-    const billingState = await getOrInitUserBillingState(authUser.uid, authUser.email, isAdminUser).catch(() => null);
+    const [billingState, savedDisplayName] = await Promise.all([
+      getOrInitUserBillingState(authUser.uid, authUser.email, isAdminUser).catch(() => null),
+      getStoredUserDisplayName(authUser.uid).catch(() => null),
+    ]);
     return res.json({
       success: true,
       authenticated: true,
       user: {
         uid: authUser.uid,
         email: authUser.email,
-        name: authUser.name,
+        name: savedDisplayName || authUser.name,
         emailVerified: authUser.emailVerified,
         isAdmin: isAdminUser,
         authMethod: authUser.authMethod,
@@ -793,6 +874,42 @@ app.get('/api/auth/session', async (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to inspect auth session' });
+  }
+});
+
+app.patch('/api/auth/profile', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  try {
+    const rawName = typeof req.body?.displayName === 'string' ? req.body.displayName : req.body?.name;
+    const cleanName = typeof rawName === 'string' ? rawName.trim().slice(0, 80) : '';
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Display name is required.', code: 'DISPLAY_NAME_REQUIRED' });
+    }
+    await saveStoredUserDisplayName(authUser.uid, cleanName, authUser.email);
+
+    let refreshedToken: string | undefined;
+    if (authUser.authMethod === 'email_otp' && authUser.email) {
+      const refreshed = issueOtpSessionToken({
+        email: authUser.email,
+        name: cleanName,
+      });
+      refreshedToken = refreshed.token;
+      const secureAttr = isSecureRequest(req) ? '; Secure' : '';
+      res.setHeader(
+        'Set-Cookie',
+        `${AUTH_SESSION_COOKIE_NAME}=${encodeURIComponent(refreshedToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secureAttr}`
+      );
+    }
+
+    return res.json({
+      success: true,
+      displayName: cleanName,
+      ...(refreshedToken ? { sessionToken: refreshedToken } : {}),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update profile.' });
   }
 });
 
@@ -942,7 +1059,7 @@ app.get('/api/subscription/status', async (req, res) => {
       authUser.email,
       isOwnerAdmin
     );
-    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan, isOwnerAdmin);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, subscription.plan, false);
     res.json({
       success: true,
       authenticated: true,
@@ -990,7 +1107,7 @@ app.get('/api/usage/daily', async (req, res) => {
       planId = billing.subscription.plan;
       entitlements = billing.entitlements;
     }
-    const dailyUsage = await getDailyChatUsage(usageIdentity, planId, isOwnerAdmin);
+    const dailyUsage = await getDailyChatUsage(usageIdentity, planId, false);
     res.json({
       success: true,
       authenticated: Boolean(authUser),
@@ -1058,9 +1175,9 @@ app.post('/api/payment/create-order', async (req, res) => {
   if (authUser.isAdmin) {
     return res.status(400).json({
       error:
-        'Verified Admin accounts unlock individual plans directly via Click to Unlock without payment or checkout.',
+        'Admin accounts activate one plan manually via the Admin Plan selector after confirmation rather than paid checkout.',
       code: 'ADMIN_USE_UNLOCK',
-      bypassPayment: true,
+      bypassPayment: false,
     });
   }
 
@@ -1399,9 +1516,20 @@ app.post('/api/payment/cancel', async (req, res) => {
     }
 
     if (authUser.isAdmin) {
-      return res.status(400).json({
-        error: 'Verified Admin accounts do not use paid subscription billing renewals.',
-        code: 'ADMIN_USE_UNLOCK',
+      const deactivated = await activateAdminSinglePlan({
+        userId: authUser.uid,
+        email: authUser.email,
+        plan: 'free',
+      });
+      return res.json({
+        success: true,
+        message: 'Admin plan deactivated cleanly to Free tier.',
+        subscription: {
+          ...deactivated.subscription,
+          renewalDate: new Date(deactivated.subscription.expiryDateMs).toISOString().split('T')[0],
+        },
+        credits: deactivated.credits,
+        entitlements: deactivated.entitlements,
       });
     }
 
@@ -1571,7 +1699,7 @@ app.get('/api/admin/overview', async (req, res) => {
       getAvailableVoiceModels(),
       getAdminPaymentAudit(),
       getVoiceUsageHistory(undefined, 60),
-      getPersistenceDiagnosticsAsync(),
+      getPersistenceDiagnosticsAsync(true),
       getAdminUnlocks(admin.uid),
     ]);
     res.json({
@@ -1591,6 +1719,65 @@ app.get('/api/admin/overview', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to load admin overview' });
+  }
+});
+
+app.post('/api/admin/persistence/test', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const probe = await verifyFirestoreReadWritePersistence();
+    const persistence = await getPersistenceDiagnosticsAsync(false);
+    res.json({
+      success: probe.ok,
+      probe,
+      persistence,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to run Firestore persistence test' });
+  }
+});
+
+app.post('/api/admin/activate-plan', async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const { plan, interval = 'monthly', confirm } = req.body || {};
+    if (confirm !== true) {
+      return res.status(400).json({
+        error: 'Explicit confirmation (confirm: true) is required before activating or switching an Admin plan.',
+        code: 'CONFIRMATION_REQUIRED',
+      });
+    }
+    if (plan !== 'free' && !isPaidPlanTier(plan)) {
+      return res.status(400).json({
+        error: 'Please select a valid plan tier.',
+        code: 'INVALID_PLAN',
+      });
+    }
+    const result = await activateAdminSinglePlan({
+      userId: admin.uid,
+      email: admin.email,
+      plan,
+      interval: interval === 'yearly' ? 'yearly' : 'monthly',
+    });
+    const dailyUsage = await getDailyChatUsage(admin.uid, result.activePlan, false);
+    res.json({
+      success: true,
+      activePlan: result.activePlan,
+      unlockedPlans: result.unlockedPlans,
+      unlockedFeatures: result.unlockedFeatures,
+      subscription: {
+        ...result.subscription,
+        isOwnerUnlimited: false,
+        renewalDate: new Date(result.subscription.expiryDateMs).toISOString().split('T')[0],
+      },
+      credits: result.credits,
+      entitlements: result.entitlements,
+      dailyUsage,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to activate Admin plan' });
   }
 });
 
@@ -1650,8 +1837,8 @@ app.post('/api/admin/reset-unlocks', async (req, res) => {
     const { subscription, credits, entitlements } = await getOrInitUserBillingState(admin.uid, admin.email, true);
     res.json({
       success: true,
-      unlockedPlans: [],
-      unlockedFeatures: [],
+      unlockedPlans: entitlements.unlockedPlans || [],
+      unlockedFeatures: entitlements.unlockedFeatures || [],
       subscription,
       credits,
       entitlements,
@@ -1842,10 +2029,130 @@ app.get('/api/pdf/:pdfId', async (req, res) => {
   if (record.ownerId !== callerOwnerId) {
     return res.status(403).json({ error: 'Access denied to this PDF document.', code: 'PDF_FORBIDDEN' });
   }
+  const disposition = req.query.inline === '1' || req.query.inline === 'true' ? 'inline' : 'attachment';
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(record.fileName)}"`);
+  res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(record.fileName)}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   return res.send(record.buffer);
+});
+
+// 10. Strict Account-Scoped Chat Persistence (/api/chats)
+app.get('/api/chats', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  try {
+    const chats = await listUserConversations(authUser.uid);
+    return res.json({
+      success: true,
+      ownerUid: authUser.uid,
+      chats,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load account conversations.' });
+  }
+});
+
+app.get('/api/chats/:id', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  const conversationId = String(req.params.id || '').trim();
+  if (!isValidConversationId(conversationId)) {
+    return res.status(400).json({ error: 'Invalid conversation ID.', code: 'INVALID_CHAT_ID' });
+  }
+  try {
+    const record = await getUserConversation(conversationId);
+    if (!record) {
+      return res.status(404).json({ error: 'Conversation not found.', code: 'CHAT_NOT_FOUND' });
+    }
+    if (record.ownerUid !== authUser.uid) {
+      return res.status(403).json({
+        error: 'Access denied: this conversation belongs to another account.',
+        code: 'CHAT_FORBIDDEN',
+      });
+    }
+    return res.json({ success: true, chat: record });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch conversation.' });
+  }
+});
+
+app.post('/api/chats', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const requestedId = body.conversationId || body.id;
+  if (requestedId !== undefined && !isValidConversationId(requestedId)) {
+    return res.status(400).json({ error: 'Invalid conversation ID format.', code: 'INVALID_CHAT_ID' });
+  }
+  try {
+    const chat = await upsertUserConversation(authUser.uid, body);
+    return res.status(201).json({ success: true, ownerUid: authUser.uid, chat });
+  } catch (err: any) {
+    if (err?.message === 'CONVERSATION_FORBIDDEN') {
+      return res.status(403).json({
+        error: 'Access denied: cannot modify another user conversation.',
+        code: 'CHAT_FORBIDDEN',
+      });
+    }
+    return res.status(500).json({ error: err?.message || 'Failed to save conversation.' });
+  }
+});
+
+app.put('/api/chats/:id', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  const conversationId = String(req.params.id || '').trim();
+  if (!isValidConversationId(conversationId)) {
+    return res.status(400).json({ error: 'Invalid conversation ID format.', code: 'INVALID_CHAT_ID' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  try {
+    const chat = await upsertUserConversation(authUser.uid, { ...body, conversationId });
+    return res.json({ success: true, ownerUid: authUser.uid, chat });
+  } catch (err: any) {
+    if (err?.message === 'CONVERSATION_FORBIDDEN') {
+      return res.status(403).json({
+        error: 'Access denied: cannot overwrite another user conversation.',
+        code: 'CHAT_FORBIDDEN',
+      });
+    }
+    return res.status(500).json({ error: err?.message || 'Failed to update conversation.' });
+  }
+});
+
+app.delete('/api/chats/:id', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  const conversationId = String(req.params.id || '').trim();
+  if (!isValidConversationId(conversationId)) {
+    return res.status(400).json({ error: 'Invalid conversation ID.', code: 'INVALID_CHAT_ID' });
+  }
+  try {
+    const outcome = await deleteUserConversation(authUser.uid, conversationId);
+    if (outcome === 'not_found') {
+      return res.status(404).json({ error: 'Conversation not found.', code: 'CHAT_NOT_FOUND' });
+    }
+    if (outcome === 'forbidden') {
+      return res.status(403).json({
+        error: 'Access denied: cannot delete another user conversation.',
+        code: 'CHAT_FORBIDDEN',
+      });
+    }
+    return res.json({ success: true, deletedId: conversationId });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to delete conversation.' });
+  }
+});
+
+app.delete('/api/chats', async (req, res) => {
+  const authUser = await requireAuthUser(req, res);
+  if (!authUser) return;
+  try {
+    const clearedCount = await clearUserConversations(authUser.uid);
+    return res.json({ success: true, ownerUid: authUser.uid, clearedCount });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to clear conversations.' });
+  }
 });
 
 /**
@@ -2215,7 +2522,7 @@ app.post('/api/chat', async (req, res) => {
       if (!hasResearch) {
         return res.status(403).json({
           error: callerIsAdmin
-            ? 'Deep Research Mode is locked. Click to Unlock it from the mode selector.'
+            ? 'Deep Research Mode is currently locked. Activate Pro plan or higher in Plans & Billing to unlock it.'
             : 'Deep Research Mode requires a Pro plan or higher.',
           code: 'FEATURE_LOCKED',
           lockedKey: 'feature:research_mode',
@@ -2233,7 +2540,7 @@ app.post('/api/chat', async (req, res) => {
       if (!hasReasoning) {
         return res.status(403).json({
           error: callerIsAdmin
-            ? 'Deep Reasoning Mode is locked. Click to Unlock it from the mode selector.'
+            ? 'Deep Reasoning Mode is currently locked. Activate Basic plan or higher in Plans & Billing to unlock it.'
             : 'Deep Reasoning Mode requires a Basic plan or higher.',
           code: 'FEATURE_LOCKED',
           lockedKey: 'feature:deep_reasoning',
@@ -2241,15 +2548,15 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    if (!callerIsAdmin) {
-      const currentDaily = await getDailyChatUsage(usageIdentity, callerPlan, false);
-      if (!currentDaily.isUnlimited && currentDaily.limit > 0 && currentDaily.used >= currentDaily.limit) {
-        return res.status(429).json({
-          error: `Daily AI message limit (${currentDaily.limit}) reached for your ${callerPlan} plan. Upgrade your plan or wait until Midnight UTC reset.`,
-          code: 'DAILY_LIMIT_EXCEEDED',
-          dailyUsage: currentDaily,
-        });
-      }
+    const currentDaily = await getDailyChatUsage(usageIdentity, callerPlan, false);
+    if (!currentDaily.isUnlimited && currentDaily.limit > 0 && currentDaily.used >= currentDaily.limit) {
+      return res.status(429).json({
+        error: `Daily AI message limit (${currentDaily.limit}) reached for your ${callerPlan} plan. ${
+          callerIsAdmin ? 'Activate a higher plan or switch to Ultra Max / Enterprise in Plans & Billing.' : 'Upgrade your plan or wait until Midnight UTC reset.'
+        }`,
+        code: 'DAILY_LIMIT_EXCEEDED',
+        dailyUsage: currentDaily,
+      });
     }
 
     // Set low-latency SSE headers, disabling reverse proxy buffering
@@ -2266,7 +2573,7 @@ app.post('/api/chat', async (req, res) => {
       if (usageIncrementedForTurn || res.writableEnded) return;
       usageIncrementedForTurn = true;
       try {
-        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin);
+        const dailyUsage = await incrementDailyChatUsage(usageIdentity, callerPlan, false);
         if (!res.writableEnded) {
           res.write(`data: ${JSON.stringify({ type: 'usage', dailyUsage })}\n\n`);
         }
@@ -2307,10 +2614,27 @@ app.post('/api/chat', async (req, res) => {
           }).catch(() => ({ items: [], promptBlock: '', totalConsidered: 0, memoryEnabled: false }))
         : { items: [], promptBlock: '', totalConsidered: 0, memoryEnabled: false };
 
+    // Ask for clarification when PDF creation is requested without a clear topic or prior target content
+    if (!hasAttachments && userPromptRaw && isVaguePdfGenerationRequest(userPromptRaw, messages)) {
+      const clarificationText =
+        promptLangDetection.detectedLanguage === 'hindi'
+          ? 'ज़रूर! आप किस विषय या सामग्री (content) पर PDF बनवाना चाहते हैं? कृपया विषय, मुख्य बिंदु या भाषा (हिन्दी/English) बताएं — मैं तुरंत साफ-सुथरी PDF तैयार कर दूँगी।'
+          : promptLangDetection.detectedLanguage === 'hinglish'
+          ? 'Zaroor! Aap kis topic ya content par PDF banana chahte hain? Kripya subject, details ya language (Hindi/English) batayein — main turant clean PDF bana dungi.'
+          : 'Sure! What topic, notes, or content would you like me to include in the PDF? Please share the subject or details (and preferred language if any), and I will generate it right away.';
+
+      res.write(`data: ${JSON.stringify({ type: 'start', serverTime: Date.now(), isFastPath: true })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'chunk', text: clarificationText })}\n\n`);
+      await recordAndEmitDailyUsageOnce();
+      res.write(`data: ${JSON.stringify({ type: 'done', model: 'kyron-pdf-clarifier', isFastPath: true })}\n\n`);
+      return res.end();
+    }
+
     // Sub-5ms Fast-Path for simple conversational intents, creator queries, and simple arithmetic
     if (
       !hasAttachments &&
       userPromptRaw &&
+      !isExplicitPdfGenerationRequest(userPromptRaw) &&
       mode !== 'deep-reasoning' &&
       mode !== 'research' &&
       !memoryRecallRequested &&
@@ -2797,7 +3121,7 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
 
       if (altSuccess) {
         // Persist server daily chat usage cleanly even when alternative provider handled the turn
-        await incrementDailyChatUsage(usageIdentity, callerPlan, callerIsAdmin).catch(() => {});
+        await incrementDailyChatUsage(usageIdentity, callerPlan, false).catch(() => {});
         return; // Streamed successfully via alternative engine
       }
 
@@ -2906,7 +3230,13 @@ Help design camera angles, lighting setups, pacing, script writing, storyboard d
       }
     }
 
-    if (accumulatedFullText && isExplicitPdfGenerationRequest(userPromptRaw) && isClientConnected && memoryCallerUid) {
+    if (
+      accumulatedFullText &&
+      isExplicitPdfGenerationRequest(userPromptRaw) &&
+      !isVaguePdfGenerationRequest(userPromptRaw, messages) &&
+      isClientConnected &&
+      memoryCallerUid
+    ) {
       try {
         const cleanTitle = userPromptRaw
           .replace(/\b(create|generate|make|export|save|prepare|download|write|build|pdf|file|a|an|for|me|of|in)\b/gi, ' ')
@@ -3009,7 +3339,7 @@ async function requireFeatureUnlocked(
     const def = PREMIUM_FEATURE_DEFINITIONS[featureId];
     res.status(403).json({
       error: isAdmin
-        ? `${def.label} is locked. Click to Unlock (${def.key}) to enable this feature.`
+        ? `${def.label} is currently locked. Activate the ${def.minimumNormalPlan.toUpperCase()} plan in Plans & Billing to unlock it.`
         : `${def.label} requires the ${def.minimumNormalPlan.toUpperCase()} plan or higher.`,
       code: 'FEATURE_LOCKED',
       lockedKey: def.key,

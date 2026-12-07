@@ -10,6 +10,12 @@ import {
   getOrInitUserBillingState,
   incrementDailyChatUsage,
 } from './db-repository.ts';
+import {
+  createStoredPdfDocument,
+  isExplicitPdfGenerationRequest,
+  isVaguePdfGenerationRequest,
+} from './pdf-generator.ts';
+import { isPlanUnlockedForCaller } from '../utils/feature-locks.ts';
 
 async function startTestServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const server: Server = await new Promise((resolve) => {
@@ -86,7 +92,7 @@ function withEnvBackup(
     });
 }
 
-test('Verified Admin Individual Click-to-Unlock across billing, chat, image & payment routes (starts locked, no fake payments)', async () => {
+test('Verified Admin starts locked on Free tier, activates ONE plan after confirmation, and enforces zero fake payments + least-privilege telemetry', async () => {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
     publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -122,7 +128,7 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
     name: 'Ordinary User',
   });
 
-  await getOrInitUserBillingState(ownerUid, 'kumarsachin870970@gmail.com', false);
+  await getOrInitUserBillingState(ownerUid, 'kumarsachin870970@gmail.com', true);
   const drained = await deductCreditsAtomically({
     userId: ownerUid,
     cost: 100,
@@ -176,7 +182,7 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
     },
     async () => {
       try {
-        // 1) Verified Admin starts with ALL paid plans & ALL premium features LOCKED
+        // 1) Verified Admin starts LOCKED on Free tier (no silent auto-unlock or unlimited bypass)
         const ownerSubRes = await prevFetch(`${baseUrl}/api/subscription/status`, {
           headers: { Authorization: `Bearer ${ownerJwt}` },
         });
@@ -187,13 +193,13 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         assert.equal(ownerSub.isOwnerUnlimited, false);
         assert.equal(ownerSub.subscription.plan, 'free');
         assert.deepEqual(ownerSub.unlockedPlans, []);
-        assert.deepEqual(ownerSub.unlockedFeatures, []);
+        assert.equal(ownerSub.credits.isUnlimited, false);
         assert.equal(ownerSub.entitlements.allPlansUnlocked, false);
-        assert.equal(ownerSub.entitlements.bypassPayment, true);
-        assert.equal(ownerSub.entitlements.unlimitedVoice, true);
+        assert.equal(ownerSub.entitlements.bypassPayment, false);
         assert.equal(ownerSub.entitlements.allow4k, false);
+        assert.equal(ownerSub.entitlements.allow8k, false);
 
-        // 2) Before unlock, /api/generate-image returns 403 FEATURE_LOCKED (feature:image_studio)
+        // Image studio / 4K must stay locked (403) before Admin activates a plan
         delete process.env.GEMINI_API_KEY;
         const lockedImgRes = await prevFetch(`${baseUrl}/api/generate-image`, {
           method: 'POST',
@@ -201,28 +207,75 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
             Authorization: `Bearer ${ownerJwt}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ prompt: 'glowing crystal lotus', quality: '1K' }),
+          body: JSON.stringify({ prompt: 'minimalist glowing crystal lotus', aspectRatio: '1:1', quality: '4K' }),
         });
         assert.equal(lockedImgRes.status, 403);
         const lockedImgJson = (await lockedImgRes.json()) as any;
         assert.equal(lockedImgJson.code, 'FEATURE_LOCKED');
-        assert.equal(lockedImgJson.lockedKey, 'feature:image_studio');
 
-        // 3) Admin clicks unlock on feature:image_studio -> unlocks ONLY feature:image_studio
-        const unlockStudioRes = await prevFetch(`${baseUrl}/api/admin/unlock-feature`, {
+        // 1b) Admin activation without confirm: true must fail with 400 CONFIRMATION_REQUIRED
+        const unconfirmedActivate = await prevFetch(`${baseUrl}/api/admin/activate-plan`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${ownerJwt}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ key: 'feature:image_studio' }),
+          body: JSON.stringify({ plan: 'pro', interval: 'monthly' }),
         });
-        assert.equal(unlockStudioRes.status, 200);
-        const unlockStudioJson = (await unlockStudioRes.json()) as any;
-        assert.deepEqual(unlockStudioJson.unlockedFeatures, ['feature:image_studio']);
-        assert.deepEqual(unlockStudioJson.unlockedPlans, []);
+        assert.equal(unconfirmedActivate.status, 400);
+        const unconfirmedJson = (await unconfirmedActivate.json()) as any;
+        assert.equal(unconfirmedJson.code, 'CONFIRMATION_REQUIRED');
 
-        // 1K generation now succeeds, while 4K still returns 403 feature:image_4k
+        // 1c) Activating 'pro' with confirm: true unlocks ONLY 'pro' while keeping 'ultra' & 'enterprise' locked
+        const proActivate = await prevFetch(`${baseUrl}/api/admin/activate-plan`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ownerJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ plan: 'pro', interval: 'monthly', confirm: true }),
+        });
+        assert.equal(proActivate.status, 200);
+        const proJson = (await proActivate.json()) as any;
+        assert.equal(proJson.activePlan, 'pro');
+        assert.deepEqual(proJson.unlockedPlans, ['pro']);
+        assert.equal(
+          isPlanUnlockedForCaller({
+            planId: 'pro',
+            isAdmin: true,
+            currentPlan: proJson.activePlan,
+            unlockedPlans: proJson.unlockedPlans,
+          }),
+          true
+        );
+        assert.equal(
+          isPlanUnlockedForCaller({
+            planId: 'enterprise',
+            isAdmin: true,
+            currentPlan: proJson.activePlan,
+            unlockedPlans: proJson.unlockedPlans,
+          }),
+          false
+        );
+
+        // 1d) Switching to 'enterprise' with confirm: true unlocks enterprise entitlements & replaces prior tier
+        const entActivate = await prevFetch(`${baseUrl}/api/admin/activate-plan`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ownerJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ plan: 'enterprise', interval: 'monthly', confirm: true }),
+        });
+        assert.equal(entActivate.status, 200);
+        const entJson = (await entActivate.json()) as any;
+        assert.equal(entJson.activePlan, 'enterprise');
+        assert.deepEqual(entJson.unlockedPlans, ['enterprise']);
+        assert.equal(entJson.entitlements.allow4k, true);
+        assert.equal(entJson.entitlements.allow8k, true);
+        assert.equal(entJson.entitlements.unlimitedAiUsage, true);
+
+        // 2) Owner 1K & 4K image generation succeed once Enterprise plan is explicitly activated
         const img1kRes = await prevFetch(`${baseUrl}/api/generate-image`, {
           method: 'POST',
           headers: {
@@ -235,30 +288,6 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         const img1kJson = (await img1kRes.json()) as any;
         assert.match(img1kJson.imageUrl || '', /^data:image\/(png|jpeg|webp);base64,/);
 
-        const img4kLockedRes = await prevFetch(`${baseUrl}/api/generate-image`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${ownerJwt}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ prompt: 'minimalist glowing crystal lotus', aspectRatio: '1:1', quality: '4K' }),
-        });
-        assert.equal(img4kLockedRes.status, 403);
-        const img4kLockedJson = (await img4kLockedRes.json()) as any;
-        assert.equal(img4kLockedJson.code, 'FEATURE_LOCKED');
-        assert.equal(img4kLockedJson.lockedKey, 'feature:image_4k');
-
-        // Unlocking feature:image_4k unlocks 4K generation
-        const unlock4kRes = await prevFetch(`${baseUrl}/api/admin/unlock-feature`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${ownerJwt}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ key: 'feature:image_4k' }),
-        });
-        assert.equal(unlock4kRes.status, 200);
-
         const img4kRes = await prevFetch(`${baseUrl}/api/generate-image`, {
           method: 'POST',
           headers: {
@@ -269,22 +298,7 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         });
         assert.equal(img4kRes.status, 200);
 
-        // 4) Unlocking plan:pro unlocks ONLY plan:pro (not basic, premium, enterprise, or other features)
-        const unlockProRes = await prevFetch(`${baseUrl}/api/admin/unlock-feature`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${ownerJwt}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ key: 'plan:pro' }),
-        });
-        assert.equal(unlockProRes.status, 200);
-        const unlockProJson = (await unlockProRes.json()) as any;
-        assert.deepEqual(unlockProJson.unlockedPlans, ['pro']);
-        assert.equal(unlockProJson.subscription.plan, 'pro');
-        assert.equal(unlockProJson.entitlements.allPlansUnlocked, false);
-
-        // Admin credits bypass & ZERO fake payment orders/transactions
+        // 3) Admin credits deduction against Enterprise allowance & ZERO fake payment orders/transactions
         const ownerPostDeduct = await deductCreditsAtomically({
           userId: ownerUid,
           cost: 5000,
@@ -305,7 +319,7 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         assert.equal(ownerOrderRes.status, 400);
         const ownerOrderJson = (await ownerOrderRes.json()) as any;
         assert.equal(ownerOrderJson.code, 'ADMIN_USE_UNLOCK');
-        assert.equal(ownerOrderJson.bypassPayment, true);
+        assert.equal(ownerOrderJson.bypassPayment, false);
 
         const ownerCancelRes = await prevFetch(`${baseUrl}/api/payment/cancel`, {
           method: 'POST',
@@ -315,9 +329,10 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
           },
           body: JSON.stringify({}),
         });
-        assert.equal(ownerCancelRes.status, 400);
+        assert.equal(ownerCancelRes.status, 200);
         const ownerCancelJson = (await ownerCancelRes.json()) as any;
-        assert.equal(ownerCancelJson.code, 'ADMIN_USE_UNLOCK');
+        assert.equal(ownerCancelJson.success, true);
+        assert.equal(ownerCancelJson.subscription.plan, 'free');
 
         const ownerTxRes = await prevFetch(`${baseUrl}/api/transactions`, {
           headers: { Authorization: `Bearer ${ownerJwt}` },
@@ -330,21 +345,21 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         assert.equal(audit.orders.some((o) => o.userId === ownerUid), false);
         assert.equal(audit.transactions.some((t) => t.userId === ownerUid), false);
 
-        // Reset unlocks restores clean all-locked state
-        const resetRes = await prevFetch(`${baseUrl}/api/admin/reset-unlocks`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${ownerJwt}` },
-        });
-        assert.equal(resetRes.status, 200);
-        const resetJson = (await resetRes.json()) as any;
-        assert.deepEqual(resetJson.unlockedPlans, []);
-        assert.deepEqual(resetJson.unlockedFeatures, []);
-
-        // 5) Ordinary & unverified users get 403 on admin endpoints and unlock routes
+        // 4) Ordinary & unverified users get 403 on admin & diagnostic endpoints (least privilege)
         const adminOverviewRes = await prevFetch(`${baseUrl}/api/admin/overview`, {
           headers: { Authorization: `Bearer ${ownerJwt}` },
         });
         assert.equal(adminOverviewRes.status, 200);
+
+        const unauthQuotaStats = await prevFetch(`${baseUrl}/api/quota/stats`);
+        assert.equal(unauthQuotaStats.status, 401);
+        const unauthTestGemini = await prevFetch(`${baseUrl}/api/test-gemini`);
+        assert.equal(unauthTestGemini.status, 401);
+
+        const ownerQuotaStats = await prevFetch(`${baseUrl}/api/quota/stats`, {
+          headers: { Authorization: `Bearer ${ownerJwt}` },
+        });
+        assert.equal(ownerQuotaStats.status, 200);
 
         for (const nonAdminJwt of [ordinaryJwt, unverifiedOwnerJwt]) {
           const ov = await prevFetch(`${baseUrl}/api/admin/overview`, {
@@ -352,13 +367,23 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
           });
           assert.equal(ov.status, 403);
 
-          const ul = await prevFetch(`${baseUrl}/api/admin/unlock-feature`, {
+          const qs = await prevFetch(`${baseUrl}/api/quota/stats`, {
+            headers: { Authorization: `Bearer ${nonAdminJwt}` },
+          });
+          assert.equal(qs.status, 403);
+
+          const tg = await prevFetch(`${baseUrl}/api/test-gemini`, {
+            headers: { Authorization: `Bearer ${nonAdminJwt}` },
+          });
+          assert.equal(tg.status, 403);
+
+          const ul = await prevFetch(`${baseUrl}/api/admin/activate-plan`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${nonAdminJwt}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ key: 'plan:enterprise' }),
+            body: JSON.stringify({ plan: 'enterprise', confirm: true }),
           });
           assert.equal(ul.status, 403);
         }
@@ -391,7 +416,7 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         const ordOrderJson = (await ordOrderRes.json()) as any;
         assert.equal(ordOrderJson.code, 'GATEWAY_NOT_CONFIGURED');
 
-        // 6) Server-side daily chat quota enforcement: Free user blocked at 50/50 while admin stays unrestricted
+        // 6) Server-side daily chat quota enforcement: Free user blocked at 50/50 while Enterprise-activated Admin is unrestricted
         process.env.GEMINI_API_KEY = 'test-gemini-key';
         for (let i = 0; i < 50; i++) {
           await incrementDailyChatUsage(ordinaryUid, 'free', false);
@@ -409,8 +434,16 @@ test('Verified Admin Individual Click-to-Unlock across billing, chat, image & pa
         assert.equal(blockedChatJson.code, 'DAILY_LIMIT_EXCEEDED');
         assert.equal(blockedChatJson.dailyUsage.used, 50);
 
+        await prevFetch(`${baseUrl}/api/admin/activate-plan`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ownerJwt}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ plan: 'enterprise', interval: 'monthly', confirm: true }),
+        });
         for (let i = 0; i < 55; i++) {
-          await incrementDailyChatUsage(ownerUid, 'free', true);
+          await incrementDailyChatUsage(ownerUid, 'enterprise', false);
         }
         process.env.GEMINI_API_KEY = 'test-gemini-key';
         const ownerChatRes = await prevFetch(`${baseUrl}/api/chat`, {
@@ -486,14 +519,21 @@ test('Unicode Hindi Devanagari + English PDF engine produces valid PDF bytes, en
     assert.ok(created.pdf.downloadUrl.startsWith('/api/pdf/'));
     assert.ok(created.pdf.sizeBytes > 4000, 'PDF with embedded Unicode fonts should be > 4KB');
 
-    // 4) Owner downloads valid %PDF-1. binary
+    // 4) Owner downloads valid %PDF-1. binary as attachment, and inline=1 serves inline preview
     const ownerDownload = await fetch(`${baseUrl}${created.pdf.downloadUrl}`, {
       headers: { 'X-Kyron-Session-Id': sessionA },
     });
     assert.equal(ownerDownload.status, 200);
     assert.match(ownerDownload.headers.get('content-type') || '', /application\/pdf/i);
+    assert.match(ownerDownload.headers.get('content-disposition') || '', /^attachment;/i);
     const pdfBuf = Buffer.from(await ownerDownload.arrayBuffer());
     assert.equal(pdfBuf.subarray(0, 7).toString('ascii'), '%PDF-1.');
+
+    const ownerInlinePreview = await fetch(`${baseUrl}${created.pdf.downloadUrl}?inline=1`, {
+      headers: { 'X-Kyron-Session-Id': sessionA },
+    });
+    assert.equal(ownerInlinePreview.status, 200);
+    assert.match(ownerInlinePreview.headers.get('content-disposition') || '', /^inline;/i);
 
     // 5) Cross-user download is strictly rejected with 403 PDF_FORBIDDEN
     const crossUserDownload = await fetch(`${baseUrl}${created.pdf.downloadUrl}`, {
@@ -506,6 +546,68 @@ test('Unicode Hindi Devanagari + English PDF engine produces valid PDF bytes, en
     // 6) Unauthenticated download is strictly rejected with 401 AUTH_REQUIRED
     const unauthDownload = await fetch(`${baseUrl}${created.pdf.downloadUrl}`);
     assert.equal(unauthDownload.status, 401);
+
+    // 7) Explicit vs Vague PDF intent detection & /api/chat clarification guard
+    assert.equal(isExplicitPdfGenerationRequest('Explain gravity briefly'), false);
+    assert.equal(isVaguePdfGenerationRequest('PDF bana do'), true);
+    assert.equal(isVaguePdfGenerationRequest('make a pdf'), true);
+    assert.equal(isVaguePdfGenerationRequest('Create a PDF on Photosynthesis'), false);
+
+    const vagueChatRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Kyron-Session-Id': sessionA,
+      },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: 'PDF bana do' }],
+      }),
+    });
+    assert.equal(vagueChatRes.status, 200);
+    const vagueChatSse = await vagueChatRes.text();
+    assert.equal(vagueChatSse.includes('"pdf_artifact"'), false, 'Vague PDF request must clarify first and NOT attach a PDF');
+    assert.match(vagueChatSse, /PDF/i);
+
+    // 8) Compact pagination prevents 2x page inflation or trailing blank footer pages
+    const mediumMarkdown = [
+      '# Study Guide: Clean Energy',
+      '',
+      '',
+      '## 1. Solar Power Overview',
+      '',
+      'Solar photovoltaic cells convert sunlight directly into electricity with zero operational emissions.',
+      '',
+      '- **Monocrystalline:** High efficiency residential panels.',
+      '- **Utility-scale PV:** Grid-connected solar farms.',
+      '- **Battery Storage:** Smooths evening peak demand.',
+      '',
+      '## 2. Technology Comparison',
+      '',
+      '| Source | Capacity Factor | Carbon Footprint |',
+      '|---|---|---|',
+      '| Solar PV | 22% | Low |',
+      '| Onshore Wind | 38% | Low |',
+      '| Offshore Wind | 50% | Low |',
+      '| Hydro | 45% | Low |',
+      '',
+      '',
+      '## 3. Summary',
+      'Clean energy adoption depends on storage, smart grids, and modern transmission.',
+      '',
+      '',
+      '',
+    ].join('\n');
+
+    const { record: compactRecord, artifact: compactArtifact } = await createStoredPdfDocument({
+      ownerId: sessionA,
+      title: 'Clean Energy Study Guide',
+      markdownContent: mediumMarkdown,
+    });
+    assert.equal(compactRecord.buffer.subarray(0, 7).toString('ascii'), '%PDF-1.');
+    assert.ok(
+      typeof compactArtifact.pageCount === 'number' && compactArtifact.pageCount <= 2,
+      `Expected compact pagination (<= 2 pages), got ${compactArtifact.pageCount}`
+    );
   } finally {
     await close();
   }

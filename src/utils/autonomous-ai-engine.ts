@@ -168,8 +168,45 @@ export function getDigestiveSystemSvg(): string {
 </svg>`;
 }
 
+export type EmotionalToneCategory =
+  | 'joy_celebration'
+  | 'sadness_distress'
+  | 'technical_neutral'
+  | 'casual_warm';
+
+export function detectEmotionalTone(prompt: string): EmotionalToneCategory {
+  const text = (prompt || '').trim();
+  const lower = text.toLowerCase();
+
+  if (
+    /(?:\b(?:got\s+(?:a\s+)?job|got\s+selected|passed|promotion|promoted|won|winning|birthday|anniversary|engaged|married|graduated|achieved|congrat|yay|hurray|amazing\s+news|good\s+news|selected\s+in|cleared\s+(?:the\s+)?exam|khush|mubarak|badhai|jeeta|jeet\s+gaya|jeet\s+gayi|pass\s+ho\s+gaya|pass\s+ho\s+gayi|job\s+lag\s+gayi)\b|ख़ुश|खुश|बधाई|मुबारक|जीत\s+गया|जीत\s+गई|पास\s+हो)/i.test(
+      text
+    )
+  ) {
+    return 'joy_celebration';
+  }
+
+  if (
+    /(?:\b(?:sad|depressed|heartbroken|grief|passed\s+away|died|lost\s+(?:my|someone)|lonely|anxious|stressed|stress|overwhelmed|crying|cry|breakup|failed|hopeless|hurt|pain|tired\s+of\s+everything|feel\s+bad|feeling\s+low|feeling\s+down|udaas|dukh|dukhi|pareshan|rona|toot\s+gaya|toot\s+gayi|akela|tense|tension)\b|उदास|दुख|दुखी|परेशान|अकेला|रो\s*रहा|रो\s*रही|तनाव)/i.test(
+      text
+    )
+  ) {
+    return 'sadness_distress';
+  }
+
+  if (
+    /(?:\b(?:code|bug|error|exception|function|class|typescript|javascript|python|sql|react|algorithm|api|server|database|math|equation|physics|chemistry|theorem|proof)\b|```)/i.test(
+      lower
+    )
+  ) {
+    return 'technical_neutral';
+  }
+
+  return 'casual_warm';
+}
+
 /**
- * Generates an authoritative, natural, intelligent response adapted strictly to user intent.
+ * Generates an authoritative, natural, intelligent response adapted strictly to user intent and emotional tone.
  */
 export function generateAutonomousResponse(
   messages: any[],
@@ -182,6 +219,7 @@ export function generateAutonomousResponse(
   // Classify intent accurately
   const classification = classifyUserIntent(p, messages);
   const { intent, language } = classification;
+  const emotionalTone = detectEmotionalTone(p);
 
   // 1. Math queries (e.g. "What is 2 + 2?", "Solve 25 + 35")
   const mathAnswer = evaluateMathQuery(p);
@@ -212,6 +250,45 @@ export function generateAutonomousResponse(
     };
   }
 
+  // 2.5 Emotion-aware celebratory or empathetic short conversational turns
+  if (emotionalTone === 'sadness_distress' && intent === 'GENERAL_DISCUSSION' && mode !== 'code') {
+    if (language === 'hindi') {
+      return {
+        content: `यह सुनकर मुझे सच में दुख हुआ। अगर आप चाहें तो मुझसे इस बारे में आराम से बात कर सकते हैं — मैं बिना किसी जल्दबाज़ी के सुनने और साथ देने के लिए यहाँ हूँ।`,
+        model: 'KYRON.AI Empathetic Conversational Engine',
+      };
+    }
+    if (language === 'hinglish') {
+      return {
+        content: `Yeh sunkar sach mein bura laga. Agar aap share karna chahein toh main aaram se sunne aur aapki madad karne ke liye yahan hoon.`,
+        model: 'KYRON.AI Empathetic Conversational Engine',
+      };
+    }
+    return {
+      content: `I'm really sorry you're going through this. If you'd like to talk through what's on your mind or take things one small step at a time, I'm right here with you.`,
+      model: 'KYRON.AI Empathetic Conversational Engine',
+    };
+  }
+
+  if (emotionalTone === 'joy_celebration' && intent === 'GENERAL_DISCUSSION' && mode !== 'code') {
+    if (language === 'hindi') {
+      return {
+        content: `बहुत-बहुत बधाई! 🎉 आपकी मेहनत वाकई रंग लाई — इस खास पल के लिए ढेर सारी शुभकामनाएँ!`,
+        model: 'KYRON.AI Conversational Engine',
+      };
+    }
+    if (language === 'hinglish') {
+      return {
+        content: `Bahut-bahut badhai! 🎉 Yeh toh kamaal ki khabar hai — aapki mehnat rang layi!`,
+        model: 'KYRON.AI Conversational Engine',
+      };
+    }
+    return {
+      content: `Congratulations! 🎉 That's wonderful news — you truly earned this moment!`,
+      model: 'KYRON.AI Conversational Engine',
+    };
+  }
+
   const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
 
   // 3. Greetings (Hello, Hi, Good morning, etc.)
@@ -219,7 +296,7 @@ export function generateAutonomousResponse(
     if (language === 'hindi') {
       return {
         content: pick([
-          `नमस्ते! आज मैं आपकी क्या मदद कर सकती हूँ?`,
+          `नमस्ते! 😊 आज मैं आपकी क्या मदद कर सकती हूँ?`,
           `नमस्ते! बताइए, आज हम किस विषय पर बात करें?`,
         ]),
         model: 'KYRON.AI Conversational Engine',
@@ -228,7 +305,7 @@ export function generateAutonomousResponse(
     if (language === 'hinglish') {
       return {
         content: pick([
-          `Hello! Main aapki kya madad kar sakti hoon aaj?`,
+          `Hello! 😊 Main aapki kya madad kar sakti hoon aaj?`,
           `Hi! Bataiye, aaj kya jaanna ya karna hai?`,
         ]),
         model: 'KYRON.AI Conversational Engine',
@@ -237,7 +314,7 @@ export function generateAutonomousResponse(
 
     if (/good\s+morning/i.test(lower)) {
       return {
-        content: `Good morning! How can I assist you today?`,
+        content: `Good morning! ☀️ How can I assist you today?`,
         model: 'KYRON.AI Conversational Engine',
       };
     }
@@ -256,7 +333,7 @@ export function generateAutonomousResponse(
     if (/^hi[\s!.,?]*$/i.test(lower)) {
       return {
         content: pick([
-          `Hi! What would you like to know?`,
+          `Hi! 👋 What would you like to explore today?`,
           `Hi there! How can I help you today?`,
         ]),
         model: 'KYRON.AI Conversational Engine',
@@ -265,7 +342,7 @@ export function generateAutonomousResponse(
 
     return {
       content: pick([
-        `Hello! How can I help you today?`,
+        `Hello! 😊 How can I help you today?`,
         `Hey! What can I help you with right now?`,
       ]),
       model: 'KYRON.AI Conversational Engine',
@@ -276,21 +353,21 @@ export function generateAutonomousResponse(
   if (intent === 'CASUAL_CHAT') {
     if (language === 'hindi') {
       return {
-        content: `मैं बहुत अच्छी हूँ, पूछने के लिए धन्यवाद! आप कैसे हैं और आज क्या चल रहा है?`,
+        content: `मैं बहुत अच्छी हूँ, पूछने के लिए धन्यवाद! 😊 आप कैसे हैं और आज क्या चल रहा है?`,
         model: 'KYRON.AI Conversational Engine',
       };
     }
     if (language === 'hinglish') {
       return {
         content: pick([
-          `Main bilkul theek hoon, poochhne ke liye shukriya! Aap kaise hain, aaj kya chal raha hai?`,
+          `Main bilkul theek hoon, poochhne ke liye shukriya! 😊 Aap kaise hain, aaj kya chal raha hai?`,
           `Main badhiya hoon! Aap sunaiye, kaise hain aur aaj kya help kar sakti hoon?`,
         ]),
         model: 'KYRON.AI Conversational Engine',
       };
     }
     return {
-      content: `I'm doing well, thanks for asking! How are you?`,
+      content: `I'm doing great, thanks for asking! 😊 How are you doing today?`,
       model: 'KYRON.AI Conversational Engine',
     };
   }

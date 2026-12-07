@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Copy, Check, Terminal, ExternalLink, ChevronDown, ChevronRight, Cpu } from 'lucide-react';
+import { Copy, Check, Terminal, ExternalLink, ChevronDown, ChevronRight, Cpu, Sparkles } from 'lucide-react';
 import { marked } from 'marked';
 import katex from 'katex';
 import hljs from 'highlight.js';
@@ -9,6 +9,14 @@ interface MarkdownRendererProps {
   content: string;
   onOpenArtifact?: (artifact: Artifact) => void;
 }
+
+const PROMPT_FENCE_LANGS = new Set([
+  'prompt',
+  'ai-prompt',
+  'system-prompt',
+  'image-prompt',
+  'video-prompt',
+]);
 
 export function escapeHtml(input: string): string {
   return String(input || '')
@@ -102,7 +110,6 @@ export function sanitizeRenderedHtml(rawHtml: string): string {
             }
 
             if (!ALLOWED_TAGS.has(tag)) {
-              // Unwrap unrecognized container tags (like form/section/unknown) while preserving safe text/children
               sanitizeNode(el);
               const frag = doc.createDocumentFragment();
               while (el.firstChild) {
@@ -112,7 +119,6 @@ export function sanitizeRenderedHtml(rawHtml: string): string {
               continue;
             }
 
-            // Filter attributes
             const attrs = Array.from(el.attributes);
             for (const attr of attrs) {
               const name = attr.name.toLowerCase();
@@ -162,7 +168,6 @@ export function sanitizeRenderedHtml(rawHtml: string): string {
     }
   }
 
-  // Deterministic Node/SSR regex fallback
   let cleaned = withoutComments
     .replace(/<(script|style|iframe|object|embed|svg|math|noscript|template|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<(script|style|iframe|object|embed|svg|math|form|input|button|select|meta|link|base)\b[^>]*\/?>/gi, '');
@@ -217,7 +222,6 @@ function renderLatexExpressions(rawText: string): { textWithPlaceholders: string
   const mathHtmlMap: Record<string, string> = {};
   let counter = 0;
 
-  // 1. Block display math: $$...$$
   let processed = rawText.replace(/\$\$([\s\S]+?)\$\$/g, (_match, expr) => {
     const token = `@@KYRON_MATH_BLOCK_${counter++}@@`;
     try {
@@ -233,7 +237,6 @@ function renderLatexExpressions(rawText: string): { textWithPlaceholders: string
     return `\n\n${token}\n\n`;
   });
 
-  // 2. Inline math: $...$ (safely ignores currency like $9 or $50/mo)
   processed = processed.replace(/(?<!\\)\$(?!\s)(?!\d+(?:[.,]\d+)?(?:\s|\/|$))([^$\n]+?)(?<!\s)\$/g, (match, expr) => {
     const trimmed = expr.trim();
     if (!/[\\^_{}=+\-*/<>a-zA-Z]/.test(trimmed)) {
@@ -324,33 +327,47 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
 
   const isExpanded = thinkingExpanded || (!hasMainContent && Boolean(thinkingContent));
 
-  const handleCopy = (code: string, id: string) => {
-    navigator.clipboard.writeText(code);
+  const handleCopy = async (code: string, id: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = code;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedCodeId(id);
-    setTimeout(() => setCopiedCodeId(null), 2000);
+    setTimeout(() => setCopiedCodeId((prev) => (prev === id ? null : prev)), 2200);
   };
 
   return (
     <div className="text-slate-800 dark:text-slate-100 leading-relaxed space-y-3 font-sans break-words overflow-hidden text-[15px]">
       {thinkingContent && (
-        <div className="mb-3 rounded-xl border border-violet-300/60 dark:border-violet-500/25 bg-violet-50/70 dark:bg-violet-950/20 overflow-hidden transition-all">
+        <div className="mb-3 rounded-xl border border-slate-300/70 dark:border-slate-700/70 bg-slate-100/70 dark:bg-slate-900/50 overflow-hidden transition-all">
           <button
             type="button"
             onClick={() => setThinkingExpanded(!isExpanded)}
-            className="w-full flex items-center justify-between px-3.5 py-2 text-xs font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100/70 dark:hover:bg-violet-900/30 transition-colors cursor-pointer"
+            className="w-full flex items-center justify-between px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
             aria-expanded={isExpanded}
           >
             <div className="flex items-center gap-2">
-              <Cpu className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+              <Cpu className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
               <span>Reasoning Steps</span>
             </div>
-            <div className="flex items-center gap-1 text-violet-600/80 dark:text-violet-400/80">
+            <div className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
               <span>{isExpanded ? 'Collapse' : 'Expand'}</span>
               {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             </div>
           </button>
           {isExpanded && (
-            <div className="p-3.5 pt-2 text-xs text-violet-900 dark:text-violet-200/90 border-t border-violet-200 dark:border-violet-500/15 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto">
+            <div className="p-3.5 pt-2 text-xs text-slate-700 dark:text-slate-300 border-t border-slate-200 dark:border-slate-800 font-mono whitespace-pre-wrap leading-relaxed max-h-96 overflow-y-auto">
               {thinkingContent}
             </div>
           )}
@@ -358,6 +375,51 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
       )}
 
       {parts.map((part, idx) => {
+        if (part.type === 'prompt') {
+          const promptId = `prompt-block-${idx}`;
+          const isCopied = copiedCodeId === promptId;
+
+          return (
+            <div
+              key={idx}
+              data-kyron-prompt-container="true"
+              className="my-3.5 rounded-2xl border border-slate-300/80 dark:border-white/15 bg-white/60 dark:bg-white/[0.04] backdrop-blur-md shadow-sm overflow-hidden"
+            >
+              <div className="flex items-center justify-between gap-2 px-3.5 sm:px-4 py-2 border-b border-slate-200/80 dark:border-white/10 bg-slate-100/50 dark:bg-white/[0.03]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
+                  <span className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-200 truncate">
+                    Generated Prompt
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(part.prompt, promptId)}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border border-slate-300/80 dark:border-white/15 bg-white/80 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  aria-label="Copy generated prompt"
+                >
+                  {isCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                        Copied successfully
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="p-3.5 sm:p-4 max-h-[360px] overflow-y-auto whitespace-pre-wrap text-sm sm:text-[15px] leading-relaxed text-slate-800 dark:text-slate-100 font-sans select-text">
+                {part.prompt}
+              </div>
+            </div>
+          );
+        }
+
         if (part.type === 'code') {
           const artifactId = `code-block-${idx}`;
           const isCopied = copiedCodeId === artifactId;
@@ -397,7 +459,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
                   )}
                   <button
                     type="button"
-                    onClick={() => handleCopy(part.code, artifactId)}
+                    onClick={() => void handleCopy(part.code, artifactId)}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-300 hover:text-white hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
                     aria-label="Copy code to clipboard"
                   >
@@ -435,19 +497,25 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({ c
   );
 });
 
-interface CodeChunk {
+export interface PromptChunk {
+  type: 'prompt';
+  lang: string;
+  prompt: string;
+}
+
+export interface CodeChunk {
   type: 'code';
   lang: string;
   code: string;
 }
 
-interface TextChunk {
+export interface TextChunk {
   type: 'text';
   text: string;
 }
 
-function splitCodeBlocks(content: string): (CodeChunk | TextChunk)[] {
-  const chunks: (CodeChunk | TextChunk)[] = [];
+export function splitCodeBlocks(content: string): (PromptChunk | CodeChunk | TextChunk)[] {
+  const chunks: (PromptChunk | CodeChunk | TextChunk)[] = [];
   const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -460,11 +528,21 @@ function splitCodeBlocks(content: string): (CodeChunk | TextChunk)[] {
       });
     }
 
-    chunks.push({
-      type: 'code',
-      lang: match[1] || 'text',
-      code: match[2].trimEnd(),
-    });
+    const lang = (match[1] || 'text').trim().toLowerCase();
+    const body = match[2].trim();
+    if (PROMPT_FENCE_LANGS.has(lang)) {
+      chunks.push({
+        type: 'prompt',
+        lang,
+        prompt: body,
+      });
+    } else {
+      chunks.push({
+        type: 'code',
+        lang: match[1] || 'text',
+        code: match[2].trimEnd(),
+      });
+    }
 
     lastIndex = regex.lastIndex;
   }

@@ -10,7 +10,7 @@ import {
   cleanTextForSpeech,
   assembleTranscript,
   pruneConversationContext,
-} from './ai-helpers';
+} from './ai-helpers.ts';
 
 test('parseArtifacts extracts markdown and code blocks accurately', () => {
   const markdown = `

@@ -1,6 +1,11 @@
 import crypto from 'crypto';
 import type { GoogleGenAI } from '@google/genai';
-import { getAdminFirestore, isFirestoreMarkedUnavailable, markFirestoreAvailability } from '../lib/firebase-admin.ts';
+import {
+  getAdminFirestore,
+  isFirestoreConnectivityError,
+  isFirestoreMarkedUnavailable,
+  markFirestoreAvailability,
+} from '../lib/firebase-admin.ts';
 import { quotaManager } from '../utils/server-quota-manager.ts';
 import {
   DEFAULT_AGENT_MAX_ITERATIONS,
@@ -164,14 +169,9 @@ async function persistRunState(run: AgentRunState): Promise<void> {
     await db.collection('agent_runs').doc(run.runId).set(cleanSnapshot, { merge: true });
     markFirestoreAvailability(true);
   } catch (err: any) {
-    const msg = err?.message || String(err);
-    if (
-      msg.includes('Could not load the default credentials') ||
-      msg.includes('UNAUTHENTICATED') ||
-      msg.includes('PERMISSION_DENIED') ||
-      msg.includes('Unable to detect a Project Id')
-    ) {
-      markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
     }
   }
 }

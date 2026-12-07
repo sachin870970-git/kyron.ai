@@ -330,7 +330,7 @@
         },
         "gateway": {
           "type": "string",
-          "enum": ["system", "razorpay", "cashfree", "phonepe", "stripe", "admin_grant"]
+          "enum": ["system", "razorpay", "cashfree", "phonepe", "stripe", "admin_grant", "admin_manual"]
         },
         "lastOrderId": {
           "type": "string",
@@ -738,6 +738,47 @@
         }
       },
       "required": ["usageId", "userId", "utcDate", "used", "updatedAt"]
+    },
+    "UserConversation": {
+      "title": "UserConversation",
+      "description": "Strictly owner-isolated persistent conversation thread",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "messages": {
+          "type": "array"
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["conversationId", "ownerUid", "title", "mode", "messages", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -804,6 +845,10 @@
     "/daily_usage/{usageId}": {
       "schema": { "$ref": "#/entities/DailyUsageRecord" },
       "description": "Server-authoritative UTC daily chat usage counts"
+    },
+    "/user_conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/UserConversation" },
+      "description": "Strictly owner-scoped AI chat conversations"
     }
   }
 }

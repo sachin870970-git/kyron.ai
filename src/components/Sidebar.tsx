@@ -530,15 +530,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <button
                           key={m.id}
                           type="button"
-                          onClick={async () => {
+                          onClick={() => {
                             const fId = getModeFeatureId(m.id);
                             if (fId && locked) {
-                              if (isAdmin && onUnlockFeature) {
-                                await onUnlockFeature(featureLockKey(fId));
-                              } else {
-                                onOpenSubscription?.();
-                                return;
-                              }
+                              onOpenSubscription?.();
+                              return;
                             }
                             onModeSelect(m.id);
                             if (onSelectWorkspaceTab) onSelectWorkspaceTab('chat');
@@ -653,14 +649,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Crown className="w-4 h-4 text-amber-500 shrink-0" />
                 <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wider truncate">
-                  {isAdmin ? 'Admin Plan Controls' : `${userPlan} Tier`}
+                  {isAdmin ? `Admin • ${userPlan} Tier` : `${userPlan} Tier`}
                 </span>
               </div>
               <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
-                {isAdmin
-                  ? `${unlockedPlans.length} UNLOCKED`
-                  : userPlan === 'free'
-                  ? 'UPGRADE'
+                {userPlan === 'free'
+                  ? isAdmin
+                    ? 'SELECT PLAN'
+                    : 'UPGRADE'
                   : 'MANAGE'}
               </span>
             </button>

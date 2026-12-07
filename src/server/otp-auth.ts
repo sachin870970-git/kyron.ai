@@ -1,6 +1,11 @@
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
-import { getAdminFirestore, isFirestoreMarkedUnavailable } from '../lib/firebase-admin.ts';
+import {
+  getAdminFirestore,
+  isFirestoreConnectivityError,
+  isFirestoreMarkedUnavailable,
+  markFirestoreAvailability,
+} from '../lib/firebase-admin.ts';
 import { getSessionSigningSecret, issueOtpSessionToken, type VerifiedOtpSessionPayload } from './otp-session.ts';
 
 export const OTP_TTL_MS = 5 * 60 * 1000;
@@ -13,11 +18,30 @@ export const OTP_IP_MAX_SENDS = 12;
 
 export type EmailProviderName = 'resend' | 'brevo' | 'smtp';
 
+export type EmailDeliveryFailureCategory =
+  | 'sandbox_recipient_restricted'
+  | 'unverified_sender'
+  | 'invalid_credentials'
+  | 'rate_limited'
+  | 'timeout_or_network'
+  | 'provider_rejected';
+
 export interface EmailProviderStatus {
   configured: boolean;
   provider: EmailProviderName | null;
+  smtpConfigured: boolean;
+  smtpPort?: number | null;
+  smtpSecureSsl?: boolean;
+  resendFallbackConfigured: boolean;
+  tlsEnforced: boolean;
   fromAddress: string | null;
+  fromDomain: string | null;
+  testingMode: boolean;
+  senderPermittedForAllRecipients: boolean;
+  providerMode?: string | null;
   missingEnvVars: string[];
+  sessionSecretConfigured: boolean;
+  warnings: string[];
 }
 
 export interface OtpChallengeRecord {
@@ -48,6 +72,7 @@ export interface OtpServiceError {
     | 'EMAIL_PROVIDER_NOT_CONFIGURED'
     | 'OTP_COOLDOWN'
     | 'OTP_RATE_LIMITED'
+    | 'OTP_SANDBOX_RECIPIENT_RESTRICTED'
     | 'OTP_DELIVERY_FAILED'
     | 'INVALID_CODE_FORMAT'
     | 'OTP_NOT_FOUND'
@@ -58,11 +83,38 @@ export interface OtpServiceError {
   retryAfterSeconds?: number;
   attemptsRemaining?: number;
   missingEnvVars?: string[];
+  deliveryCategory?: EmailDeliveryFailureCategory;
+  provider?: EmailProviderName;
 }
 
 const memoryChallenges = new Map<string, OtpChallengeRecord>();
 const emailSendHistory = new Map<string, number[]>();
 const ipSendHistory = new Map<string, number[]>();
+
+function readSanitizedEnvValue(key: string): string {
+  let raw = String(process.env[key] || '').trim();
+  if (
+    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) ||
+    (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  if (!raw) return '';
+  if (
+    /^(MY_|YOUR_|REPLACE_|ENTER_|CHANGEME|PLACEHOLDER|TEST_PLACEHOLDER|XXX)/i.test(raw) ||
+    raw.toUpperCase().includes('PLACEHOLDER')
+  ) {
+    return '';
+  }
+  return raw;
+}
+
+function extractAddressFromFromField(fromValue: string): string {
+  const trimmed = String(fromValue || '').trim();
+  const angleMatch = trimmed.match(/<([^<>]+)>/);
+  const candidate = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
+  return candidate;
+}
 
 export function normalizeOtpEmail(email: string): string {
   return String(email || '').trim().toLowerCase();
@@ -86,47 +138,308 @@ export function computeOtpDigest(email: string, salt: string, code: string): str
 }
 
 export function getEmailProviderStatus(): EmailProviderStatus {
-  const resendKey = (process.env.RESEND_API_KEY || '').trim();
-  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
-  const smtpHost = (process.env.SMTP_HOST || '').trim();
-  const smtpUser = (process.env.SMTP_USER || '').trim();
-  const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const fromAddress = (
-    process.env.EMAIL_FROM ||
-    process.env.RESEND_FROM_EMAIL ||
-    process.env.SMTP_FROM ||
-    smtpUser ||
-    ''
-  ).trim();
+  const preferredProvider = readSanitizedEnvValue('EMAIL_PROVIDER').toLowerCase();
+  const resendKey = readSanitizedEnvValue('RESEND_API_KEY');
+  const brevoKey = readSanitizedEnvValue('BREVO_API_KEY');
+  const smtpHost = readSanitizedEnvValue('SMTP_HOST');
+  const smtpUser = readSanitizedEnvValue('SMTP_USER');
+  const smtpPass = readSanitizedEnvValue('SMTP_PASS');
 
-  if (resendKey && fromAddress) {
-    return { configured: true, provider: 'resend', fromAddress, missingEnvVars: [] };
+  const envEmailFrom =
+    readSanitizedEnvValue('EMAIL_FROM') || readSanitizedEnvValue('RESEND_FROM_EMAIL') || '';
+  const envSmtpFrom = readSanitizedEnvValue('SMTP_FROM');
+  const rawFrom = envEmailFrom || envSmtpFrom || smtpUser || '';
+
+  const parsedFromEmail = extractAddressFromFromField(rawFrom);
+  const hasValidFromEmail = isValidEmailAddress(parsedFromEmail);
+  const fromDomain = hasValidFromEmail ? parsedFromEmail.split('@')[1] || null : null;
+
+  const smtpEffectiveFrom =
+    envSmtpFrom && isValidEmailAddress(extractAddressFromFromField(envSmtpFrom))
+      ? envSmtpFrom
+      : envEmailFrom &&
+          hasValidFromEmail &&
+          fromDomain !== 'resend.dev'
+        ? envEmailFrom
+        : isValidEmailAddress(extractAddressFromFromField(smtpUser))
+          ? smtpUser
+          : rawFrom;
+  const smtpParsedFrom = extractAddressFromFromField(smtpEffectiveFrom);
+  const smtpHasValidFrom = isValidEmailAddress(smtpParsedFrom);
+  const smtpFromDomain = smtpHasValidFrom ? smtpParsedFrom.split('@')[1] || null : null;
+
+  const sessionSecretRaw =
+    readSanitizedEnvValue('AUTH_SESSION_SECRET') || readSanitizedEnvValue('OTP_SECRET');
+  const sessionSecretConfigured = sessionSecretRaw.length >= 16;
+
+  const warnings: string[] = [];
+  if (rawFrom && !hasValidFromEmail) {
+    warnings.push('EMAIL_FROM is set but is not a valid email address.');
   }
-  if (brevoKey && fromAddress) {
-    return { configured: true, provider: 'brevo', fromAddress, missingEnvVars: [] };
+  if (fromDomain && (fromDomain === 'example.com' || fromDomain.endsWith('.local'))) {
+    warnings.push(`Sender domain "${fromDomain}" is not a deliverable public domain.`);
   }
-  if (smtpHost && smtpUser && smtpPass) {
+  if (!sessionSecretConfigured) {
+    warnings.push('AUTH_SESSION_SECRET is not configured; OTP sessions may reset on server restart.');
+  }
+
+  const consumerDomains = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'live.com']);
+  const isConsumerDomain = Boolean(fromDomain && consumerDomains.has(fromDomain));
+  const isResendTesting = Boolean(resendKey && hasValidFromEmail && fromDomain === 'resend.dev');
+  const isResendCustom = Boolean(
+    resendKey && hasValidFromEmail && fromDomain && fromDomain !== 'resend.dev' && !isConsumerDomain
+  );
+  const isBrevoCustom = Boolean(
+    brevoKey && hasValidFromEmail && fromDomain && fromDomain !== 'resend.dev' && !isConsumerDomain
+  );
+  const isSmtpReady = Boolean(smtpHost && smtpUser && smtpPass && smtpHasValidFrom);
+
+  let selected: EmailProviderName | null = null;
+  if (preferredProvider === 'smtp' && isSmtpReady) selected = 'smtp';
+  else if (preferredProvider === 'resend' && isResendCustom) selected = 'resend';
+  else if (preferredProvider === 'brevo' && isBrevoCustom) selected = 'brevo';
+  else if (!preferredProvider || preferredProvider === 'auto') {
+    // Primary: Gmail/SMTP -> Optional fallback: verified custom-domain Resend/Brevo
+    // Testing-mode Resend (resend.dev) is NEVER treated as production-ready delivery for all users
+    if (isSmtpReady) selected = 'smtp';
+    else if (isResendCustom) selected = 'resend';
+    else if (isBrevoCustom) selected = 'brevo';
+  }
+
+  if (selected === 'smtp') {
+    const isGmailSmtp = smtpHost.toLowerCase().includes('gmail.com');
+    const smtpPort = parseInt(readSanitizedEnvValue('SMTP_PORT') || '587', 10) || 587;
+    const smtpSecure = readSanitizedEnvValue('SMTP_SECURE') === 'true' || smtpPort === 465;
+    if (isGmailSmtp && smtpFromDomain && smtpFromDomain !== 'gmail.com') {
+      warnings.push('When using Gmail SMTP (smtp.gmail.com), EMAIL_FROM should match your Gmail sender address.');
+    }
     return {
       configured: true,
       provider: 'smtp',
-      fromAddress: fromAddress || smtpUser,
+      smtpConfigured: true,
+      smtpPort,
+      smtpSecureSsl: smtpSecure,
+      resendFallbackConfigured: isResendCustom,
+      tlsEnforced: true,
+      fromAddress: smtpEffectiveFrom,
+      fromDomain: smtpFromDomain,
+      testingMode: false,
+      senderPermittedForAllRecipients: Boolean(smtpFromDomain && smtpFromDomain !== 'resend.dev'),
+      providerMode: isGmailSmtp ? 'gmail_smtp' : 'smtp',
       missingEnvVars: [],
+      sessionSecretConfigured,
+      warnings,
     };
   }
 
-  const missing: string[] = [];
-  if (!resendKey && !brevoKey && !(smtpHost && smtpUser && smtpPass)) {
-    missing.push('RESEND_API_KEY (or BREVO_API_KEY, or SMTP_HOST + SMTP_USER + SMTP_PASS)');
+  if (selected === 'resend') {
+    return {
+      configured: true,
+      provider: 'resend',
+      smtpConfigured: isSmtpReady,
+      resendFallbackConfigured: true,
+      tlsEnforced: true,
+      fromAddress: rawFrom,
+      fromDomain,
+      testingMode: false,
+      senderPermittedForAllRecipients: true,
+      providerMode: 'resend_custom_domain',
+      missingEnvVars: [],
+      sessionSecretConfigured,
+      warnings,
+    };
   }
-  if (!fromAddress) {
-    missing.push('EMAIL_FROM');
+
+  if (selected === 'brevo') {
+    return {
+      configured: true,
+      provider: 'brevo',
+      smtpConfigured: isSmtpReady,
+      resendFallbackConfigured: isResendCustom,
+      tlsEnforced: true,
+      fromAddress: rawFrom,
+      fromDomain,
+      testingMode: false,
+      senderPermittedForAllRecipients: true,
+      providerMode: 'brevo_custom_domain',
+      missingEnvVars: [],
+      sessionSecretConfigured,
+      warnings,
+    };
+  }
+
+  if (isResendTesting) {
+    warnings.push(
+      'Resend is in testing mode (resend.dev) and cannot send OTPs to all users. Configure Gmail SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, EMAIL_FROM) for all users.'
+    );
+  }
+  if (resendKey && isConsumerDomain && fromDomain) {
+    warnings.push(`Resend cannot verify free consumer domain "${fromDomain}"; use Gmail SMTP or a verified custom domain.`);
+  }
+  if (brevoKey && isConsumerDomain && fromDomain) {
+    warnings.push(
+      `Brevo sender "@${fromDomain}" lacks custom-domain DKIM/DMARC alignment; configure Gmail SMTP or a verified custom domain.`
+    );
+  }
+
+  const missing: string[] = [];
+  if (!smtpHost) missing.push('SMTP_HOST');
+  if (!readSanitizedEnvValue('SMTP_PORT')) missing.push('SMTP_PORT');
+  if (!smtpUser) missing.push('SMTP_USER');
+  if (!smtpPass) missing.push('SMTP_PASS');
+  if (!smtpHasValidFrom || fromDomain === 'resend.dev') {
+    missing.push(fromDomain === 'resend.dev' ? 'EMAIL_FROM (replace resend.dev)' : 'EMAIL_FROM');
   }
 
   return {
     configured: false,
     provider: null,
+    smtpConfigured: false,
+    resendFallbackConfigured: false,
+    tlsEnforced: false,
     fromAddress: null,
+    fromDomain,
+    testingMode: isResendTesting,
+    senderPermittedForAllRecipients: false,
+    providerMode: isResendTesting ? 'resend_testing_blocked' : null,
     missingEnvVars: missing,
+    sessionSecretConfigured,
+    warnings,
+  };
+}
+
+class EmailProviderTransportError extends Error {
+  provider: EmailProviderName;
+  httpStatus?: number;
+  providerCode?: string;
+
+  constructor(
+    message: string,
+    options: { provider: EmailProviderName; httpStatus?: number; providerCode?: string }
+  ) {
+    super(message);
+    this.name = 'EmailProviderTransportError';
+    this.provider = options.provider;
+    this.httpStatus = options.httpStatus;
+    this.providerCode = options.providerCode;
+  }
+}
+
+export function classifyEmailDeliveryError(
+  err: unknown,
+  provider: EmailProviderName
+): {
+  category: EmailDeliveryFailureCategory;
+  publicMessage: string;
+  safeDiagnostic: string;
+} {
+  const anyErr = err as any;
+  const httpStatus = typeof anyErr?.httpStatus === 'number' ? anyErr.httpStatus : undefined;
+  const code = String(anyErr?.providerCode || anyErr?.code || '').trim();
+  let rawMsg = String(anyErr?.message || 'Unknown email provider error')
+    .replace(/re_[a-zA-Z0-9_]+/g, '[redacted-key]')
+    .replace(/xkeysib-[a-zA-Z0-9\-]+/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .replace(/AUTH\s+(?:PLAIN|LOGIN)\s+\S+/gi, 'AUTH [redacted]');
+  const smtpPass = readSanitizedEnvValue('SMTP_PASS');
+  if (smtpPass) {
+    rawMsg = rawMsg.split(smtpPass).join('[redacted-secret]');
+    const compactPass = smtpPass.replace(/\s+/g, '');
+    if (compactPass.length >= 6) {
+      rawMsg = rawMsg.split(compactPass).join('[redacted-secret]');
+    }
+  }
+  const lower = rawMsg.toLowerCase();
+  const providerLabel = provider === 'resend' ? 'Resend' : provider === 'brevo' ? 'Brevo' : 'SMTP';
+
+  if (
+    lower.includes('only send testing emails') ||
+    lower.includes('send testing emails to your own') ||
+    (lower.includes('other recipients') && lower.includes('verify a domain'))
+  ) {
+    return {
+      category: 'sandbox_recipient_restricted',
+      publicMessage:
+        'Resend is running in testing mode (onboarding@resend.dev), which can only deliver codes to the Resend account owner email. For any other email address, use Continue with Google above or configure Gmail SMTP / verify a custom domain.',
+      safeDiagnostic: `${providerLabel} testing-mode recipient restriction (${httpStatus || code || '403'})`,
+    };
+  }
+
+  if (
+    lower.includes('daily user sending limit exceeded') ||
+    lower.includes('5.4.5') ||
+    httpStatus === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
+  ) {
+    return {
+      category: 'rate_limited',
+      publicMessage: `${providerLabel} sending rate limit reached temporarily. Please wait a bit and try again, or use Continue with Google.`,
+      safeDiagnostic: `${providerLabel} rate limited (${httpStatus || code || '429'})`,
+    };
+  }
+
+  if (
+    lower.includes('domain is not verified') ||
+    (lower.includes('sender') && (lower.includes('not verified') || lower.includes('unverified') || lower.includes('invalid'))) ||
+    lower.includes('not authorized to send from') ||
+    code === '550' ||
+    code === '553' ||
+    code === '554'
+  ) {
+    return {
+      category: 'unverified_sender',
+      publicMessage:
+        `The configured sender address (EMAIL_FROM) is not verified with ${providerLabel}. Verify the sender domain in ${providerLabel} or use Continue with Google.`,
+      safeDiagnostic: `${providerLabel} rejected sender (${httpStatus || code || 'unverified'})`,
+    };
+  }
+
+  if (
+    httpStatus === 401 ||
+    (httpStatus === 403 && !lower.includes('domain') && !lower.includes('testing emails') && !lower.includes('other recipients')) ||
+    code === 'EAUTH' ||
+    code === '535' ||
+    code === '534' ||
+    lower.includes('username and password not accepted') ||
+    lower.includes('application-specific password required') ||
+    lower.includes('invalidsecondfactor') ||
+    lower.includes('invalid api key') ||
+    lower.includes('api key is invalid') ||
+    lower.includes('unauthorized') ||
+    lower.includes('authentication failed') ||
+    lower.includes('invalid login')
+  ) {
+    return {
+      category: 'invalid_credentials',
+      publicMessage:
+        provider === 'smtp'
+          ? 'SMTP authentication failed. For Gmail SMTP (smtp.gmail.com), enable 2-Step Verification and use a 16-character Google App Password in SMTP_PASS — or use Continue with Google.'
+          : `${providerLabel} rejected the configured server credentials. Check the provider API key / SMTP login in server environment variables, or use Continue with Google.`,
+      safeDiagnostic: `${providerLabel} authentication error (${httpStatus || code || '401'})`,
+    };
+  }
+
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'ENOTFOUND' ||
+    code === 'ESOCKET' ||
+    lower.includes('timeout') ||
+    lower.includes('aborted')
+  ) {
+    return {
+      category: 'timeout_or_network',
+      publicMessage: `Could not reach ${providerLabel} within the timeout window. Please try again shortly or use Continue with Google.`,
+      safeDiagnostic: `${providerLabel} network/timeout (${code || 'timeout'})`,
+    };
+  }
+
+  return {
+    category: 'provider_rejected',
+    publicMessage: `Unable to deliver verification email via ${providerLabel}${httpStatus ? ` (HTTP ${httpStatus})` : ''}. Please try again or use Continue with Google.`,
+    safeDiagnostic: `${providerLabel} error (${httpStatus || code || 'unknown'}): ${rawMsg.slice(0, 160)}`,
   };
 }
 
@@ -172,13 +485,14 @@ export async function dispatchTransactionalEmail(params: {
   fromAddress: string;
 }): Promise<void> {
   if (params.provider === 'resend') {
-    const apiKey = (process.env.RESEND_API_KEY || '').trim();
+    const apiKey = readSanitizedEnvValue('RESEND_API_KEY');
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         from: params.fromAddress,
         to: [params.to],
@@ -188,22 +502,30 @@ export async function dispatchTransactionalEmail(params: {
       }),
     });
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.message || `Resend delivery failed (${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as any;
+      throw new EmailProviderTransportError(
+        errBody?.message || `Resend delivery failed (${res.status})`,
+        {
+          provider: 'resend',
+          httpStatus: res.status,
+          providerCode: errBody?.name || String(res.status),
+        }
+      );
     }
     return;
   }
 
   if (params.provider === 'brevo') {
-    const apiKey = (process.env.BREVO_API_KEY || '').trim();
+    const apiKey = readSanitizedEnvValue('BREVO_API_KEY');
     const res = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
         'api-key': apiKey,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
-        sender: { email: params.fromAddress, name: 'KYRON AI' },
+        sender: { email: extractAddressFromFromField(params.fromAddress), name: 'KYRON AI' },
         to: [{ email: params.to }],
         subject: params.subject,
         htmlContent: params.html,
@@ -211,35 +533,119 @@ export async function dispatchTransactionalEmail(params: {
       }),
     });
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.message || `Brevo delivery failed (${res.status})`);
+      const errBody = (await res.json().catch(() => ({}))) as any;
+      throw new EmailProviderTransportError(
+        errBody?.message || `Brevo delivery failed (${res.status})`,
+        {
+          provider: 'brevo',
+          httpStatus: res.status,
+          providerCode: errBody?.code || String(res.status),
+        }
+      );
     }
     return;
   }
 
-  const host = (process.env.SMTP_HOST || '').trim();
-  const port = parseInt(process.env.SMTP_PORT || '587', 10) || 587;
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
+  const smtpConfig = buildSmtpTransportConfig();
+  const transporter = smtpSendOverrideForTests
+    ? { sendMail: smtpSendOverrideForTests }
+    : nodemailer.createTransport(smtpConfig);
 
-  const transporter = nodemailer.createTransport({
+  try {
+    const info = await transporter.sendMail({
+      from: params.fromAddress.includes('<') ? params.fromAddress : `"KYRON AI" <${params.fromAddress}>`,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+    });
+    const acceptedCount = Array.isArray(info?.accepted) ? info.accepted.length : 0;
+    const rejectedCount = Array.isArray(info?.rejected) ? info.rejected.length : 0;
+    if (rejectedCount > 0 || acceptedCount === 0) {
+      throw new EmailProviderTransportError(
+        'SMTP server did not accept the recipient address for delivery.',
+        {
+          provider: 'smtp',
+          providerCode: 'SMTP_RECIPIENT_REJECTED',
+        }
+      );
+    }
+  } catch (smtpErr: any) {
+    if (smtpErr instanceof EmailProviderTransportError) {
+      throw smtpErr;
+    }
+    throw new EmailProviderTransportError(smtpErr?.message || 'SMTP delivery failed', {
+      provider: 'smtp',
+      providerCode: String(smtpErr?.responseCode || smtpErr?.code || 'SMTP_ERROR'),
+    });
+  }
+}
+
+export function buildSmtpTransportConfig() {
+  const host = readSanitizedEnvValue('SMTP_HOST');
+  const port = parseInt(readSanitizedEnvValue('SMTP_PORT') || '587', 10) || 587;
+  const secure = readSanitizedEnvValue('SMTP_SECURE') === 'true' || port === 465;
+  const user = readSanitizedEnvValue('SMTP_USER');
+  const rawPass = readSanitizedEnvValue('SMTP_PASS');
+  const isGroupedAppPass =
+    host.toLowerCase().includes('gmail.com') && /^[a-zA-Z]{4}(?:\s+[a-zA-Z]{4}){3}$/.test(rawPass);
+  const pass = isGroupedAppPass ? rawPass.replace(/\s+/g, '') : rawPass;
+
+  return {
     host,
     port,
     secure,
+    requireTLS: !secure,
     auth: { user, pass },
+    tls: {
+      minVersion: 'TLSv1.2' as const,
+      rejectUnauthorized: true,
+    },
     connectionTimeout: 8000,
     greetingTimeout: 8000,
     socketTimeout: 10000,
-  });
+  };
+}
 
-  await transporter.sendMail({
-    from: params.fromAddress.includes('<') ? params.fromAddress : `"KYRON AI" <${params.fromAddress}>`,
-    to: params.to,
-    subject: params.subject,
-    text: params.text,
-    html: params.html,
-  });
+export async function verifySmtpConnection(): Promise<{
+  verified: boolean;
+  port: number;
+  secureSsl: boolean;
+  requireTls: boolean;
+  errorCategory?: EmailDeliveryFailureCategory;
+  errorMessage?: string;
+}> {
+  const cfg = buildSmtpTransportConfig();
+  if (!cfg.host || !cfg.auth.user || !cfg.auth.pass) {
+    return {
+      verified: false,
+      port: cfg.port,
+      secureSsl: cfg.secure,
+      requireTls: cfg.requireTLS,
+      errorCategory: 'invalid_credentials',
+      errorMessage: 'SMTP environment variables are incomplete.',
+    };
+  }
+  const transporter = nodemailer.createTransport(cfg);
+  try {
+    await transporter.verify();
+    return {
+      verified: true,
+      port: cfg.port,
+      secureSsl: cfg.secure,
+      requireTls: cfg.requireTLS,
+    };
+  } catch (err: any) {
+    const classified = classifyEmailDeliveryError(err, 'smtp');
+    return {
+      verified: false,
+      port: cfg.port,
+      secureSsl: cfg.secure,
+      requireTls: cfg.requireTLS,
+      errorCategory: classified.category,
+      errorMessage: classified.publicMessage,
+    };
+  }
 }
 
 async function readChallenge(emailHash: string): Promise<OtpChallengeRecord | null> {
@@ -257,8 +663,11 @@ async function readChallenge(emailHash: string): Promise<OtpChallengeRecord | nu
           return rec;
         }
       }
-    } catch {
-      // Fallback safely to in-memory store
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
   return null;
@@ -272,8 +681,11 @@ async function writeChallenge(record: OtpChallengeRecord): Promise<void> {
       if (db) {
         await db.collection('otp_challenges').doc(record.emailHash).set(record);
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
 }
@@ -286,8 +698,11 @@ async function deleteChallenge(emailHash: string): Promise<void> {
       if (db) {
         await db.collection('otp_challenges').doc(emailHash).delete();
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
 }
@@ -346,13 +761,17 @@ export async function requestEmailOtp(params: {
 
   const providerStatus = getEmailProviderStatus();
   if (!providerStatus.configured || !providerStatus.provider || !providerStatus.fromAddress) {
+    console.warn(
+      `[Email OTP] provider_not_configured testingMode=${providerStatus.testingMode} missing=${JSON.stringify(providerStatus.missingEnvVars)}`
+    );
     return {
       ok: false,
       error: {
         status: 503,
         code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
-        message:
-          'Email OTP delivery is not configured on this server. Configure Resend, Brevo, or SMTP credentials, or sign in with Google.',
+        message: providerStatus.testingMode
+          ? 'Email OTP is unavailable because Gmail SMTP is not configured yet and Resend is in testing mode (resend.dev). Configure SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and EMAIL_FROM on the server, or use Continue with Google.'
+          : 'Email OTP delivery is not configured on this server. Configure Gmail SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, EMAIL_FROM), or use Continue with Google.',
         missingEnvVars: providerStatus.missingEnvVars,
       },
     };
@@ -429,17 +848,41 @@ export async function requestEmailOtp(params: {
       fromAddress: providerStatus.fromAddress,
     });
   } catch (err: any) {
-    console.warn('[Email OTP] Delivery error (code suppressed):', err?.message || 'Unknown transport error');
+    const classified = classifyEmailDeliveryError(err, providerStatus.provider);
+    if (classified.category === 'sandbox_recipient_restricted') {
+      console.info(
+        `[Email OTP] sandbox_recipient_restricted provider=${providerStatus.provider} fromDomain=${providerStatus.fromDomain || 'unknown'} detail=${classified.safeDiagnostic}`
+      );
+      return {
+        ok: false,
+        error: {
+          status: 400,
+          code: 'OTP_SANDBOX_RECIPIENT_RESTRICTED',
+          message: classified.publicMessage,
+          deliveryCategory: classified.category,
+          provider: providerStatus.provider,
+        },
+      };
+    }
+    console.warn(
+      `[Email OTP] send_failed provider=${providerStatus.provider} category=${classified.category} fromDomain=${providerStatus.fromDomain || 'unknown'} detail=${classified.safeDiagnostic}`
+    );
     return {
       ok: false,
       error: {
         status: 502,
         code: 'OTP_DELIVERY_FAILED',
-        message:
-          'Unable to deliver verification email through the configured mail provider. Please try again or use Google Sign-In.',
+        message: classified.publicMessage,
+        deliveryCategory: classified.category,
+        provider: providerStatus.provider,
       },
     };
   }
+
+  const recipientDomain = normalizedEmail.split('@')[1] || 'unknown';
+  console.info(
+    `[Email OTP] send_ok provider=${providerStatus.provider} fromDomain=${providerStatus.fromDomain || 'unknown'} recipientDomain=${recipientDomain}`
+  );
 
   const challenge: OtpChallengeRecord = {
     emailHash,
@@ -599,8 +1042,23 @@ export async function verifyEmailOtp(params: {
   };
 }
 
+type SmtpSendMailFn = (mail: {
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}) => Promise<{ accepted?: unknown[]; rejected?: unknown[] }>;
+
+let smtpSendOverrideForTests: SmtpSendMailFn | null = null;
+
+export function setSmtpSendOverrideForTests(fn: SmtpSendMailFn | null): void {
+  smtpSendOverrideForTests = fn;
+}
+
 export function resetOtpStoresForTests(): void {
   memoryChallenges.clear();
   emailSendHistory.clear();
   ipSendHistory.clear();
+  smtpSendOverrideForTests = null;
 }

@@ -3,15 +3,15 @@ import { Timestamp } from 'firebase-admin/firestore';
 import {
   getAdminFirestore,
   getFirebaseAdminDiagnosticState,
+  isFirestoreConnectivityError,
   isFirestoreMarkedUnavailable,
   markFirestoreAvailability,
+  resetFirestoreAvailabilityForProbe,
 } from '../lib/firebase-admin.ts';
 import {
-  getHighestUnlockedPlan,
   getUnlockedFeaturesForNormalPlan,
   isPaidPlanTier,
   isValidLockKey,
-  PAID_PLAN_TIERS,
 } from '../utils/feature-locks.ts';
 import type {
   BillingInterval,
@@ -202,47 +202,21 @@ export interface AdminUnlockState {
 
 export function resolveUserEntitlements(
   planId: PlanTier = 'free',
-  isAdminUser: boolean = false,
+  _isAdminUser: boolean = false,
   planEntry?: PlanCatalogEntry | null,
   adminUnlocks?: { unlockedPlans?: PlanTier[]; unlockedFeatures?: string[] } | null
 ): UserEntitlements {
-  if (isAdminUser) {
-    const unlockedPlans = Array.isArray(adminUnlocks?.unlockedPlans)
-      ? adminUnlocks!.unlockedPlans.filter((p) => isPaidPlanTier(p))
-      : [];
-    const unlockedFeatures = Array.isArray(adminUnlocks?.unlockedFeatures)
-      ? adminUnlocks!.unlockedFeatures.filter((k) => isValidLockKey(k) && k.startsWith('feature:'))
-      : [];
-    const effectivePlan = getHighestUnlockedPlan(unlockedPlans);
-    const entry = planEntry || DEFAULT_PLAN_CATALOG[effectivePlan] || DEFAULT_PLAN_CATALOG.free;
-    const allow4k = unlockedFeatures.includes('feature:image_4k');
-    const allow8k = unlockedPlans.some((p) => ['premium', 'ultra', 'ultra-max', 'enterprise'].includes(p));
-    const allowResearchMode = unlockedFeatures.includes('feature:research_mode');
-    const allPlansUnlocked = PAID_PLAN_TIERS.every((p) => unlockedPlans.includes(p));
-    const unlimitedAiUsage = effectivePlan === 'ultra-max' || effectivePlan === 'enterprise';
-
-    return {
-      tier: effectivePlan,
-      isOwnerUnlimited: false,
-      allPlansUnlocked,
-      unlockedPlans,
-      unlockedFeatures,
-      unlimitedAiUsage,
-      unlimitedCredits: false,
-      unlimitedImageGeneration: unlimitedAiUsage,
-      unlimitedVoice: true,
-      bypassPayment: true,
-      maxResolution: allow4k ? '4K' : allow8k ? '8K' : entry.maxResolution || '1080p',
-      allow4k,
-      allow8k,
-      allowResearchMode,
-      priorityProcessing: effectivePlan !== 'free',
-    };
-  }
-
   const effectivePlan = (planId || 'free') as PlanTier;
   const entry = planEntry || DEFAULT_PLAN_CATALOG[effectivePlan] || DEFAULT_PLAN_CATALOG.free;
-  const allow4k = ['pro', 'premium', 'ultra', 'ultra-max', 'enterprise'].includes(effectivePlan);
+  const planFeatures = getUnlockedFeaturesForNormalPlan(effectivePlan);
+  const explicitFeatures = Array.isArray(adminUnlocks?.unlockedFeatures)
+    ? adminUnlocks!.unlockedFeatures.filter((k) => typeof k === 'string' && k.startsWith('feature:'))
+    : [];
+  const mergedFeatures = Array.from(new Set([...planFeatures, ...explicitFeatures]));
+
+  const allow4k =
+    ['pro', 'premium', 'ultra', 'ultra-max', 'enterprise'].includes(effectivePlan) ||
+    mergedFeatures.includes('feature:image_4k');
   const allow8k = ['premium', 'ultra', 'ultra-max', 'enterprise'].includes(effectivePlan);
   const unlimitedAiUsage =
     effectivePlan === 'ultra-max' ||
@@ -254,16 +228,16 @@ export function resolveUserEntitlements(
     isOwnerUnlimited: false,
     allPlansUnlocked: false,
     unlockedPlans: effectivePlan !== 'free' ? [effectivePlan] : [],
-    unlockedFeatures: getUnlockedFeaturesForNormalPlan(effectivePlan),
+    unlockedFeatures: mergedFeatures,
     unlimitedAiUsage,
     unlimitedCredits: false,
     unlimitedImageGeneration: unlimitedAiUsage,
     unlimitedVoice: true,
     bypassPayment: false,
-    maxResolution: entry.maxResolution || '1080p',
+    maxResolution: entry.maxResolution || (allow4k ? '4K' : '1080p'),
     allow4k,
     allow8k,
-    allowResearchMode: effectivePlan !== 'free',
+    allowResearchMode: effectivePlan !== 'free' || mergedFeatures.includes('feature:research_mode'),
     priorityProcessing: ['pro', 'premium', 'ultra', 'ultra-max', 'enterprise'].includes(effectivePlan),
   };
 }
@@ -320,6 +294,8 @@ const memVoiceProviders = new Map<VoiceProviderId, PersistedVoiceProviderState>(
 const memVoiceHistory: VoiceUsageHistoryEntry[] = [];
 const memAdminUnlocks = new Map<string, AdminUnlockState>();
 const memDailyUsage = new Map<string, { userId: string; utcDate: string; used: number; updatedAt: number }>();
+const memConversations = new Map<string, import('../types/index.ts').UserConversationRecord>();
+const memUserDisplayNames = new Map<string, string>();
 const memUsageLogs: Array<{
   logId: string;
   userId: string;
@@ -330,7 +306,7 @@ const memUsageLogs: Array<{
   createdAt: number;
 }> = [];
 
-let loggedFallbackWarning = false;
+let loggedFallbackKey = '';
 
 async function withFirestore<T>(
   op: (db: FirebaseFirestore.Firestore) => Promise<T>,
@@ -346,24 +322,18 @@ async function withFirestore<T>(
   try {
     const result = await op(db);
     markFirestoreAvailability(true);
+    loggedFallbackKey = '';
     return result;
   } catch (err: any) {
-    const msg = err?.message || String(err);
-    if (
-      msg.includes('Could not load the default credentials') ||
-      msg.includes('default credentials') ||
-      msg.includes('Getting metadata from plugin failed') ||
-      msg.includes('Could not refresh access token') ||
-      msg.includes('MetadataLookup') ||
-      msg.includes('UNAUTHENTICATED') ||
-      msg.includes('PERMISSION_DENIED') ||
-      msg.includes('Unable to detect a Project Id')
-    ) {
-      markFirestoreAvailability(false, msg);
-      if (!loggedFallbackWarning) {
-        loggedFallbackWarning = true;
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+      const diag = getFirebaseAdminDiagnosticState();
+      const logKey = `${diag.credentialSource}|${info.code}|${info.message}`;
+      if (loggedFallbackKey !== logKey) {
+        loggedFallbackKey = logKey;
         console.warn(
-          '[DB Repository] Firebase Admin credentials unavailable in this runtime; running local volatile mirror until FIREBASE_SERVICE_ACCOUNT_JSON is set.'
+          `[DB Repository] Firestore fallback activated (source=${diag.credentialSource}, project=${diag.effectiveProjectId}, db=${diag.databaseId}, code=${info.code ?? 'unknown'}): ${info.message}`
         );
       }
       return fallback();
@@ -378,36 +348,74 @@ export interface PersistenceDiagnostics {
   hasServiceAccountEnv: boolean;
   credentialSource: 'service_account_json' | 'application_default' | 'none';
   isProduction: boolean;
+  isCloudRun: boolean;
+  projectId: string;
+  configuredProjectId: string;
+  runtimeProjectId: string | null;
+  databaseId: string;
+  failureCode: string | number | null;
   reason: string;
   warning?: string;
 }
 
+export interface PersistenceProbeResult {
+  ok: boolean;
+  mode: 'firestore' | 'memory_fallback';
+  readOk: boolean;
+  writeOk: boolean;
+  deleteOk: boolean;
+  latencyMs: number;
+  projectId: string;
+  databaseId: string;
+  credentialSource: 'service_account_json' | 'application_default' | 'none';
+  errorCode: string | number | null;
+  errorMessage: string | null;
+  checkedAt: string;
+}
+
 function buildPersistenceDiagnostics(): PersistenceDiagnostics {
   const adminDiag = getFirebaseAdminDiagnosticState();
-  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const isCloudRun = adminDiag.isCloudRun;
+  const isProduction =
+    process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL) || isCloudRun;
   const firestoreConnected =
     adminDiag.firestoreAvailable === true &&
     !isFirestoreMarkedUnavailable() &&
     Boolean(getAdminFirestore());
 
+  const isPermissionDenied =
+    adminDiag.lastFirestoreFailureCode === 7 ||
+    adminDiag.lastFirestoreFailureCode === 'permission-denied' ||
+    Boolean(adminDiag.lastFirestoreFailureReason?.toUpperCase().includes('PERMISSION_DENIED'));
+
   const reason = firestoreConnected
     ? adminDiag.credentialSource === 'service_account_json'
-      ? 'Connected to Cloud Firestore via FIREBASE_SERVICE_ACCOUNT_JSON.'
-      : 'Connected to Cloud Firestore via Application Default Credentials.'
+      ? `Connected to Cloud Firestore (${adminDiag.databaseId}) in project ${adminDiag.effectiveProjectId} via FIREBASE_SERVICE_ACCOUNT_JSON.`
+      : `Connected to Cloud Firestore (${adminDiag.databaseId}) in project ${adminDiag.effectiveProjectId} via Application Default Credentials.`
     : adminDiag.lastInitError
     ? adminDiag.lastInitError
     : adminDiag.lastFirestoreFailureReason
-    ? 'Firestore Admin credentials unavailable or lacking database permissions in this runtime.'
-    : !adminDiag.hasServiceAccountEnv
-    ? 'FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not configured.'
+    ? `Firestore error (${adminDiag.credentialSource}, project=${adminDiag.effectiveProjectId}, db=${adminDiag.databaseId}): ${adminDiag.lastFirestoreFailureReason}`
+    : !adminDiag.hasServiceAccountEnv && adminDiag.credentialSource === 'none'
+    ? 'FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not configured and Application Default Credentials are unavailable.'
     : 'Firestore connection check has not succeeded yet.';
 
-  const warning =
-    !firestoreConnected
-      ? isProduction
-        ? 'Running in temporary memory fallback mode in production. Set a valid FIREBASE_SERVICE_ACCOUNT_JSON server environment variable to persist subscriptions, orders, credits, and voice history across serverless invocations.'
-        : 'Running in temporary local memory fallback mode. Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Cloud Firestore persistence.'
-      : undefined;
+  let warning: string | undefined;
+  if (!firestoreConnected) {
+    if (isPermissionDenied && adminDiag.credentialSource === 'application_default') {
+      warning =
+        `Running in temporary memory fallback mode. Application Default Credentials reached Firestore (project "${adminDiag.effectiveProjectId}", database "${adminDiag.databaseId}"), ` +
+        `but received PERMISSION_DENIED. Verify the Firebase project has been upgraded from Google-hosted Starter Tier (if applicable) in Google Cloud Console, ` +
+        `that Cloud Firestore API (firestore.googleapis.com) is enabled, and that the runtime service account holds Cloud Datastore User (roles/datastore.user) ` +
+        `without restrictive IAM conditions—or configure FIREBASE_SERVICE_ACCOUNT_JSON for a user-owned project.`;
+    } else if (isProduction) {
+      warning =
+        'Running in temporary memory fallback mode in production. Set a valid FIREBASE_SERVICE_ACCOUNT_JSON server environment variable (or grant Cloud Datastore User IAM to the runtime ADC service account) to persist subscriptions, orders, credits, and voice history across restarts.';
+    } else {
+      warning =
+        'Running in temporary local memory fallback mode. Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Cloud Firestore persistence.';
+    }
+  }
 
   return {
     mode: firestoreConnected ? 'firestore' : 'memory_fallback',
@@ -415,6 +423,12 @@ function buildPersistenceDiagnostics(): PersistenceDiagnostics {
     hasServiceAccountEnv: adminDiag.hasServiceAccountEnv,
     credentialSource: adminDiag.credentialSource,
     isProduction,
+    isCloudRun,
+    projectId: adminDiag.effectiveProjectId,
+    configuredProjectId: adminDiag.configuredProjectId,
+    runtimeProjectId: adminDiag.runtimeProjectId,
+    databaseId: adminDiag.databaseId,
+    failureCode: adminDiag.lastFirestoreFailureCode,
     reason,
     warning,
   };
@@ -424,7 +438,12 @@ export function getPersistenceDiagnostics(): PersistenceDiagnostics {
   return buildPersistenceDiagnostics();
 }
 
-export async function getPersistenceDiagnosticsAsync(): Promise<PersistenceDiagnostics> {
+export async function getPersistenceDiagnosticsAsync(
+  forceProbe: boolean = false
+): Promise<PersistenceDiagnostics> {
+  if (forceProbe) {
+    resetFirestoreAvailabilityForProbe();
+  }
   const adminDiag = getFirebaseAdminDiagnosticState();
   if (adminDiag.firestoreAvailable === null && !isFirestoreMarkedUnavailable()) {
     const db = getAdminFirestore();
@@ -434,19 +453,119 @@ export async function getPersistenceDiagnosticsAsync(): Promise<PersistenceDiagn
         await Promise.race([
           db.collection('subscription_plans').limit(1).get(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Could not load the default credentials (probe timeout)')), 2500);
+            timer = setTimeout(
+              () => reject(new Error('Could not load the default credentials (probe timeout)')),
+              2500
+            );
           }),
         ]);
         markFirestoreAvailability(true);
       } catch (err: any) {
-        const msg = err?.message || String(err);
-        markFirestoreAvailability(false, msg);
+        const info = isFirestoreConnectivityError(err);
+        markFirestoreAvailability(false, info.message, info.code);
       } finally {
         if (timer) clearTimeout(timer);
       }
     }
   }
   return buildPersistenceDiagnostics();
+}
+
+export async function verifyFirestoreReadWritePersistence(): Promise<PersistenceProbeResult> {
+  const startedAt = Date.now();
+  resetFirestoreAvailabilityForProbe();
+  const db = getAdminFirestore();
+  const diag = getFirebaseAdminDiagnosticState();
+
+  if (!db) {
+    return {
+      ok: false,
+      mode: 'memory_fallback',
+      readOk: false,
+      writeOk: false,
+      deleteOk: false,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: null,
+      errorMessage: diag.lastInitError || 'Firestore client unavailable.',
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  const probeId = `persistence_probe_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const probeRef = db.collection('_kyron_diagnostics').doc(probeId);
+  let writeOk = false;
+  let readOk = false;
+  let deleteOk = false;
+  let timer: NodeJS.Timeout | undefined;
+
+  try {
+    await Promise.race([
+      (async () => {
+        await probeRef.set({
+          probeId,
+          nonce: probeId,
+          projectId: diag.effectiveProjectId,
+          databaseId: diag.databaseId,
+          createdAt: Timestamp.now(),
+        });
+        writeOk = true;
+
+        const snap = await probeRef.get();
+        const data = snap.exists ? (snap.data() as any) : null;
+        readOk = Boolean(snap.exists && data?.nonce === probeId);
+
+        await probeRef.delete();
+        deleteOk = true;
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Firestore persistence probe timeout')), 4000);
+      }),
+    ]);
+
+    const ok = writeOk && readOk;
+    if (ok) {
+      markFirestoreAvailability(true);
+    }
+    return {
+      ok,
+      mode: ok ? 'firestore' : 'memory_fallback',
+      readOk,
+      writeOk,
+      deleteOk,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: null,
+      errorMessage: ok ? null : 'Probe write/read mismatch.',
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err: any) {
+    const info = isFirestoreConnectivityError(err);
+    markFirestoreAvailability(false, info.message, info.code);
+    if (writeOk && !deleteOk) {
+      await probeRef.delete().catch(() => undefined);
+    }
+    return {
+      ok: false,
+      mode: 'memory_fallback',
+      readOk,
+      writeOk,
+      deleteOk,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: info.code,
+      errorMessage: info.message,
+      checkedAt: new Date().toISOString(),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function getPlanCatalog(): Promise<PlanCatalogEntry[]> {
@@ -593,28 +712,132 @@ async function saveAdminUnlocks(state: AdminUnlockState): Promise<AdminUnlockSta
   return state;
 }
 
+export async function activateAdminSinglePlan(params: {
+  userId: string;
+  email?: string;
+  plan: PlanTier;
+  interval?: BillingInterval;
+}): Promise<{
+  activePlan: PlanTier;
+  unlockedPlans: PlanTier[];
+  unlockedFeatures: string[];
+  subscription: PersistedSubscription;
+  credits: CreditWallet;
+  entitlements: UserEntitlements;
+}> {
+  const targetPlan = params.plan;
+  if (targetPlan !== 'free' && !isPaidPlanTier(targetPlan)) {
+    throw new Error(`Invalid plan tier: ${String(targetPlan)}`);
+  }
+  const interval: BillingInterval = params.interval === 'yearly' ? 'yearly' : 'monthly';
+  const now = Date.now();
+  const planEntry = (await getPlanById(targetPlan)) || DEFAULT_PLAN_CATALOG[targetPlan] || DEFAULT_PLAN_CATALOG.free;
+  const unlockedPlans: PlanTier[] = targetPlan === 'free' ? [] : [targetPlan];
+  const unlockedFeatures = getUnlockedFeaturesForNormalPlan(targetPlan);
+
+  await saveAdminUnlocks({
+    userId: params.userId,
+    unlockedPlans,
+    unlockedFeatures,
+    updatedAt: now,
+  });
+
+  const sub: PersistedSubscription = {
+    userId: params.userId,
+    userEmail: params.email,
+    plan: targetPlan,
+    status: 'active',
+    interval,
+    gateway: targetPlan === 'free' ? 'system' : 'admin_manual',
+    isOwnerUnlimited: false,
+    startDateMs: now,
+    expiryDateMs: now + (interval === 'yearly' ? 365 : 30) * 86400 * 1000,
+    updatedAt: now,
+  };
+  memSubs.set(params.userId, sub);
+
+  const prevCred = memCredits.get(params.userId);
+  const credits: CreditWallet = {
+    userId: params.userId,
+    balance: planEntry.monthlyCredits,
+    monthlyAllowance: planEntry.monthlyCredits,
+    isUnlimited: false,
+    totalSpent: prevCred?.totalSpent || 0,
+    voiceSecondsUsed: prevCred?.voiceSecondsUsed || 0,
+    updatedAt: now,
+  };
+  memCredits.set(params.userId, credits);
+
+  await withFirestore(
+    async (db) => {
+      await db.collection('user_subscriptions').doc(params.userId).set({
+        userId: sub.userId,
+        plan: sub.plan,
+        status: sub.status,
+        interval: sub.interval,
+        gateway: sub.gateway,
+        isOwnerUnlimited: false,
+        startDateMs: sub.startDateMs,
+        expiryDateMs: sub.expiryDateMs,
+        updatedAt: Timestamp.now(),
+      });
+      await db.collection('user_credits').doc(params.userId).set(
+        {
+          userId: credits.userId,
+          balance: credits.balance,
+          monthlyAllowance: credits.monthlyAllowance,
+          isUnlimited: false,
+          updatedAt: Timestamp.now(),
+        },
+        { merge: true }
+      );
+    },
+    () => undefined
+  );
+
+  const entitlements = resolveUserEntitlements(targetPlan, true, planEntry, {
+    unlockedPlans,
+    unlockedFeatures,
+  });
+
+  return {
+    activePlan: targetPlan,
+    unlockedPlans,
+    unlockedFeatures,
+    subscription: sub,
+    credits,
+    entitlements,
+  };
+}
+
 export async function unlockAdminKey(userId: string, key: string): Promise<AdminUnlockState> {
   if (!isValidLockKey(key)) {
     throw new Error(`Invalid unlock key: ${String(key)}`);
   }
-  const current = await getAdminUnlocks(userId);
-  const nextPlans = [...current.unlockedPlans];
-  const nextFeatures = [...current.unlockedFeatures];
 
   if (key.startsWith('plan:')) {
     const planTier = key.slice(5) as PlanTier;
-    if (isPaidPlanTier(planTier) && !nextPlans.includes(planTier)) {
-      nextPlans.push(planTier);
+    if (!isPaidPlanTier(planTier)) {
+      throw new Error(`Invalid plan tier: ${planTier}`);
     }
-  } else if (key.startsWith('feature:')) {
-    if (!nextFeatures.includes(key)) {
-      nextFeatures.push(key);
-    }
+    const activated = await activateAdminSinglePlan({ userId, plan: planTier });
+    return {
+      userId,
+      unlockedPlans: activated.unlockedPlans,
+      unlockedFeatures: activated.unlockedFeatures,
+      updatedAt: Date.now(),
+    };
+  }
+
+  const current = await getAdminUnlocks(userId);
+  const nextFeatures = [...current.unlockedFeatures];
+  if (!nextFeatures.includes(key)) {
+    nextFeatures.push(key);
   }
 
   return saveAdminUnlocks({
     userId,
-    unlockedPlans: nextPlans,
+    unlockedPlans: current.unlockedPlans.slice(0, 1),
     unlockedFeatures: nextFeatures,
     updatedAt: Date.now(),
   });
@@ -624,29 +847,42 @@ export async function lockAdminKey(userId: string, key: string): Promise<AdminUn
   if (!isValidLockKey(key)) {
     throw new Error(`Invalid lock key: ${String(key)}`);
   }
+
+  if (key.startsWith('plan:')) {
+    const planTier = key.slice(5) as PlanTier;
+    const currentSub = memSubs.get(userId);
+    const currentUnlocks = await getAdminUnlocks(userId);
+    if (currentSub?.plan === planTier || currentUnlocks.unlockedPlans.includes(planTier)) {
+      const deactivated = await activateAdminSinglePlan({ userId, plan: 'free' });
+      return {
+        userId,
+        unlockedPlans: deactivated.unlockedPlans,
+        unlockedFeatures: deactivated.unlockedFeatures,
+        updatedAt: Date.now(),
+      };
+    }
+    return currentUnlocks;
+  }
+
   const current = await getAdminUnlocks(userId);
-  const nextPlans = key.startsWith('plan:')
-    ? current.unlockedPlans.filter((p) => p !== (key.slice(5) as PlanTier))
-    : current.unlockedPlans;
-  const nextFeatures = key.startsWith('feature:')
-    ? current.unlockedFeatures.filter((f) => f !== key)
-    : current.unlockedFeatures;
+  const nextFeatures = current.unlockedFeatures.filter((f) => f !== key);
 
   return saveAdminUnlocks({
     userId,
-    unlockedPlans: nextPlans,
+    unlockedPlans: current.unlockedPlans.slice(0, 1),
     unlockedFeatures: nextFeatures,
     updatedAt: Date.now(),
   });
 }
 
 export async function resetAdminUnlocks(userId: string): Promise<AdminUnlockState> {
-  return saveAdminUnlocks({
+  const deactivated = await activateAdminSinglePlan({ userId, plan: 'free' });
+  return {
     userId,
-    unlockedPlans: [],
-    unlockedFeatures: [],
+    unlockedPlans: deactivated.unlockedPlans,
+    unlockedFeatures: deactivated.unlockedFeatures,
     updatedAt: Date.now(),
-  });
+  };
 }
 
 export async function getOrInitUserBillingState(
@@ -655,31 +891,26 @@ export async function getOrInitUserBillingState(
   isAdminUser: boolean = false
 ): Promise<{ subscription: PersistedSubscription; credits: CreditWallet; entitlements: UserEntitlements }> {
   const now = Date.now();
-  const adminUnlocks = isAdminUser ? await getAdminUnlocks(userId) : null;
-  const highestAdminPlan: PlanTier = isAdminUser
-    ? getHighestUnlockedPlan(adminUnlocks?.unlockedPlans || [])
-    : 'free';
+  const adminUnlocks: AdminUnlockState | null = isAdminUser ? await getAdminUnlocks(userId) : null;
 
   const buildDefaultSub = (): PersistedSubscription => ({
     userId,
     userEmail: email,
-    plan: isAdminUser ? highestAdminPlan : 'free',
+    plan: 'free',
     status: 'active',
     interval: 'monthly',
-    gateway: isAdminUser ? (highestAdminPlan === 'free' ? 'system' : 'admin_unlock') : 'system',
+    gateway: 'system',
     isOwnerUnlimited: false,
     startDateMs: now,
     expiryDateMs: now + 30 * 86400 * 1000,
     updatedAt: now,
   });
 
-  const starterCredits = isAdminUser
-    ? Math.max(DEFAULT_PLAN_CATALOG.free.monthlyCredits, DEFAULT_PLAN_CATALOG[highestAdminPlan]?.monthlyCredits || 100)
-    : DEFAULT_PLAN_CATALOG.free.monthlyCredits;
+  const freeCredits = DEFAULT_PLAN_CATALOG.free.monthlyCredits;
   const buildDefaultCredits = (): CreditWallet => ({
     userId,
-    balance: starterCredits,
-    monthlyAllowance: starterCredits,
+    balance: freeCredits,
+    monthlyAllowance: freeCredits,
     isUnlimited: false,
     totalSpent: 0,
     voiceSecondsUsed: 0,
@@ -715,65 +946,57 @@ export async function getOrInitUserBillingState(
           status: d.status || 'active',
           interval: d.interval || 'monthly',
           gateway: d.gateway || 'system',
+          isOwnerUnlimited: false,
           lastOrderId: d.lastOrderId,
           lastTransactionId: d.lastTransactionId,
           startDateMs: Number(d.startDateMs) || now,
           expiryDateMs: Number(d.expiryDateMs) || now + 30 * 86400 * 1000,
           updatedAt: now,
         };
-        if (isAdminUser) {
-          const expectedGateway = highestAdminPlan === 'free' ? 'system' : 'admin_unlock';
-          const needsSync =
-            sub.plan !== highestAdminPlan ||
-            sub.gateway === 'owner_unlimited' ||
-            Boolean(d.isOwnerUnlimited) ||
-            sub.gateway !== expectedGateway;
-          sub.plan = highestAdminPlan;
+
+        // Reset legacy auto-unlocked markers so every account (including Admin) defaults to Free until explicitly activated
+        if (sub.gateway === 'owner_unlimited' || sub.gateway === 'admin_unlock' || d.isOwnerUnlimited) {
+          sub.plan = 'free';
           sub.status = 'active';
-          sub.gateway = expectedGateway;
+          sub.gateway = 'system';
           sub.isOwnerUnlimited = false;
-          if (needsSync) {
-            await subRef.set(
-              {
-                userId,
-                plan: highestAdminPlan,
-                status: 'active',
-                gateway: expectedGateway,
-                isOwnerUnlimited: false,
-                updatedAt: Timestamp.now(),
-              },
-              { merge: true }
-            );
-          }
-        } else {
-          // Security: never allow a non-owner account to keep a stale owner_unlimited marker
-          if (sub.gateway === 'owner_unlimited' || sub.gateway === 'admin_unlock' || d.isOwnerUnlimited) {
-            sub.plan = 'free';
-            sub.status = 'active';
-            sub.gateway = 'system';
-            sub.isOwnerUnlimited = false;
-            await subRef.set(
-              {
-                plan: 'free',
-                status: 'active',
-                gateway: 'system',
-                isOwnerUnlimited: false,
-                updatedAt: Timestamp.now(),
-              },
-              { merge: true }
-            );
-          } else if (sub.plan !== 'free' && sub.expiryDateMs > 0 && now > sub.expiryDateMs) {
-            sub.plan = 'free';
-            sub.status = 'expired';
-            await subRef.update({
+          await subRef.set(
+            {
               plan: 'free',
-              status: 'expired',
+              status: 'active',
+              gateway: 'system',
+              isOwnerUnlimited: false,
               updatedAt: Timestamp.now(),
-            });
-          }
+            },
+            { merge: true }
+          );
+        } else if (!isAdminUser && sub.gateway === 'admin_manual') {
+          sub.plan = 'free';
+          sub.status = 'active';
+          sub.gateway = 'system';
+          sub.isOwnerUnlimited = false;
+          await subRef.set(
+            {
+              plan: 'free',
+              status: 'active',
+              gateway: 'system',
+              isOwnerUnlimited: false,
+              updatedAt: Timestamp.now(),
+            },
+            { merge: true }
+          );
+        } else if (sub.plan !== 'free' && sub.expiryDateMs > 0 && now > sub.expiryDateMs) {
+          sub.plan = 'free';
+          sub.status = 'expired';
+          await subRef.update({
+            plan: 'free',
+            status: 'expired',
+            updatedAt: Timestamp.now(),
+          });
         }
       }
 
+      const planEntry = DEFAULT_PLAN_CATALOG[sub.plan] || DEFAULT_PLAN_CATALOG.free;
       let credits: CreditWallet;
       if (!credSnap.exists) {
         credits = buildDefaultCredits();
@@ -788,15 +1011,31 @@ export async function getOrInitUserBillingState(
         });
       } else {
         const c = credSnap.data() as any;
+        const normalizedBalance = c.isUnlimited ? planEntry.monthlyCredits : Number(c.balance) || 0;
+        const normalizedAllowance = c.isUnlimited
+          ? planEntry.monthlyCredits
+          : Number(c.monthlyAllowance) || planEntry.monthlyCredits;
         credits = {
           userId,
-          balance: isAdminUser ? Math.max(Number(c.balance) || 0, starterCredits) : Number(c.balance) || 0,
-          monthlyAllowance: isAdminUser ? starterCredits : Number(c.monthlyAllowance) || starterCredits,
+          balance: normalizedBalance,
+          monthlyAllowance: normalizedAllowance,
           isUnlimited: false,
           totalSpent: Number(c.totalSpent) || 0,
           voiceSecondsUsed: Number(c.voiceSecondsUsed) || 0,
           updatedAt: now,
         };
+        if (c.isUnlimited) {
+          await credRef.set(
+            {
+              userId,
+              balance: normalizedBalance,
+              monthlyAllowance: normalizedAllowance,
+              isUnlimited: false,
+              updatedAt: Timestamp.now(),
+            },
+            { merge: true }
+          );
+        }
       }
 
       memSubs.set(userId, sub);
@@ -807,7 +1046,7 @@ export async function getOrInitUserBillingState(
         entitlements: resolveUserEntitlements(
           sub.plan,
           isAdminUser,
-          DEFAULT_PLAN_CATALOG[sub.plan],
+          planEntry,
           adminUnlocks
         ),
       };
@@ -816,17 +1055,6 @@ export async function getOrInitUserBillingState(
       let sub = memSubs.get(userId);
       if (!sub) {
         sub = buildDefaultSub();
-        memSubs.set(userId, sub);
-      } else if (isAdminUser) {
-        sub = {
-          ...sub,
-          userEmail: email || sub.userEmail,
-          plan: highestAdminPlan,
-          status: 'active',
-          gateway: highestAdminPlan === 'free' ? 'system' : 'admin_unlock',
-          isOwnerUnlimited: false,
-          updatedAt: now,
-        };
         memSubs.set(userId, sub);
       } else if (sub.gateway === 'owner_unlimited' || sub.gateway === 'admin_unlock' || sub.isOwnerUnlimited) {
         sub = {
@@ -838,21 +1066,32 @@ export async function getOrInitUserBillingState(
           updatedAt: now,
         };
         memSubs.set(userId, sub);
-      } else if (sub.plan !== 'free' && now > sub.expiryDateMs) {
+      } else if (!isAdminUser && sub.gateway === 'admin_manual') {
+        sub = {
+          ...sub,
+          plan: 'free',
+          status: 'active',
+          gateway: 'system',
+          isOwnerUnlimited: false,
+          updatedAt: now,
+        };
+        memSubs.set(userId, sub);
+      } else if (sub.plan !== 'free' && sub.expiryDateMs > 0 && now > sub.expiryDateMs) {
         sub.plan = 'free';
         sub.status = 'expired';
         sub.updatedAt = now;
       }
 
+      const planEntry = DEFAULT_PLAN_CATALOG[sub.plan] || DEFAULT_PLAN_CATALOG.free;
       let credits = memCredits.get(userId);
       if (!credits) {
         credits = buildDefaultCredits();
         memCredits.set(userId, credits);
-      } else if (isAdminUser) {
+      } else if (credits.isUnlimited) {
         credits = {
           ...credits,
-          balance: Math.max(credits.balance || 0, starterCredits),
-          monthlyAllowance: starterCredits,
+          balance: planEntry.monthlyCredits,
+          monthlyAllowance: planEntry.monthlyCredits,
           isUnlimited: false,
           updatedAt: now,
         };
@@ -864,7 +1103,7 @@ export async function getOrInitUserBillingState(
         entitlements: resolveUserEntitlements(
           sub.plan,
           isAdminUser,
-          DEFAULT_PLAN_CATALOG[sub.plan],
+          planEntry,
           adminUnlocks
         ),
       };
@@ -885,7 +1124,7 @@ export async function deductCreditsAtomically(params: {
   const now = Date.now();
   const logId = `ulog_${now}_${crypto.randomBytes(4).toString('hex')}`;
 
-  if (isAdminUser || safeCost === 0) {
+  if (safeCost === 0) {
     const state = await getOrInitUserBillingState(userId, undefined, isAdminUser);
     return { ok: true, balance: state.credits.balance };
   }
@@ -2015,15 +2254,13 @@ function buildDailyUsageSummary(userId: string, utcDate: string, used: number, l
 export async function getDailyChatUsage(
   rawUserId: string,
   planId: PlanTier = 'free',
-  isAdminUser: boolean = false
+  _isAdminUser: boolean = false
 ): Promise<DailyUsageSummary> {
   const safeUserId = sanitizeDailyUsageUserId(rawUserId);
   const utcDate = getCurrentUtcDateKey();
   const docId = `${safeUserId}_${utcDate}`;
   const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
-  const limit = isAdminUser
-    ? -1
-    : (planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50);
+  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
 
   const used = await withFirestore(
     async (db) => {
@@ -2050,15 +2287,13 @@ export async function getDailyChatUsage(
 export async function incrementDailyChatUsage(
   rawUserId: string,
   planId: PlanTier = 'free',
-  isAdminUser: boolean = false
+  _isAdminUser: boolean = false
 ): Promise<DailyUsageSummary> {
   const safeUserId = sanitizeDailyUsageUserId(rawUserId);
   const utcDate = getCurrentUtcDateKey();
   const docId = `${safeUserId}_${utcDate}`;
   const planEntry = await getPlanById(planId).catch(() => DEFAULT_PLAN_CATALOG[planId]);
-  const limit = isAdminUser
-    ? -1
-    : (planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50);
+  const limit = planEntry?.dailyMessageLimit ?? DEFAULT_PLAN_CATALOG[planId]?.dailyMessageLimit ?? 50;
 
   const nextUsed = await withFirestore(
     async (db) => {
@@ -2099,4 +2334,277 @@ export async function incrementDailyChatUsage(
 
   return buildDailyUsageSummary(safeUserId, utcDate, nextUsed, limit);
 }
+
+// ============================================================================
+// STRICT OWNER-SCOPED CHAT CONVERSATION PERSISTENCE
+// ============================================================================
+
+export function isValidConversationId(id: unknown): id is string {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 128 && /^[a-zA-Z0-9_\-]+$/.test(id);
+}
+
+function sanitizeMessagesForPersistence(rawMessages: unknown): any[] {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages.slice(-250).map((m: any, idx: number) => ({
+    id: typeof m?.id === 'string' ? m.id.slice(0, 128) : `msg_${idx}_${Date.now()}`,
+    role: m?.role === 'user' || m?.role === 'system' ? m.role : 'model',
+    content: typeof m?.content === 'string' ? m.content.slice(0, 120_000) : '',
+    timestamp: Number.isFinite(Number(m?.timestamp)) ? Number(m.timestamp) : Date.now(),
+    ...(typeof m?.mode === 'string' ? { mode: m.mode.slice(0, 32) } : {}),
+    ...(typeof m?.modelUsed === 'string' ? { modelUsed: m.modelUsed.slice(0, 80) } : {}),
+    ...(Array.isArray(m?.citations) ? { citations: m.citations.slice(0, 20) } : {}),
+    ...(Array.isArray(m?.artifacts) ? { artifacts: m.artifacts.slice(0, 10) } : {}),
+    ...(m?.pdfArtifact && typeof m.pdfArtifact === 'object' ? { pdfArtifact: m.pdfArtifact } : {}),
+    ...(m?.imageOutput && typeof m.imageOutput === 'object' ? { imageOutput: m.imageOutput } : {}),
+    ...(m?.latency && typeof m.latency === 'object' ? { latency: m.latency } : {}),
+    ...(m?.caption && typeof m.caption === 'object' ? { caption: m.caption } : {}),
+    ...(Array.isArray(m?.attachments)
+      ? {
+          attachments: m.attachments.slice(0, 6).map((a: any) => ({
+            id: typeof a?.id === 'string' ? a.id.slice(0, 80) : `att_${idx}`,
+            name: typeof a?.name === 'string' ? a.name.slice(0, 160) : 'attachment',
+            size: Number(a?.size) || 0,
+            mimeType: typeof a?.mimeType === 'string' ? a.mimeType.slice(0, 100) : 'application/octet-stream',
+            data: typeof a?.data === 'string' && a.data.length <= 200_000 ? a.data : '',
+          })),
+        }
+      : {}),
+  }));
+}
+
+export async function listUserConversations(
+  ownerUid: string
+): Promise<import('../types/index.ts').UserConversationRecord[]> {
+  return withFirestore(
+    async (db) => {
+      const snap = await db
+        .collection('user_conversations')
+        .where('ownerUid', '==', ownerUid)
+        .limit(100)
+        .get();
+      const records: import('../types/index.ts').UserConversationRecord[] = [];
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data() as any;
+        if (d.ownerUid !== ownerUid) continue;
+        const rec: import('../types/index.ts').UserConversationRecord = {
+          conversationId: d.conversationId || docSnap.id,
+          id: d.conversationId || docSnap.id,
+          ownerUid: d.ownerUid,
+          title: typeof d.title === 'string' ? d.title : 'New Conversation',
+          mode: (d.mode || 'standard') as any,
+          messages: Array.isArray(d.messages) ? d.messages : [],
+          isPinned: Boolean(d.isPinned),
+          ...(d.compass ? { compass: d.compass } : {}),
+          createdAt: d.createdAt?.toMillis?.() || Number(d.createdAtMs) || Date.now(),
+          updatedAt: d.updatedAt?.toMillis?.() || Number(d.updatedAtMs) || Date.now(),
+        };
+        memConversations.set(rec.conversationId, rec);
+        records.push(rec);
+      }
+      return records.sort((a, b) => b.updatedAt - a.updatedAt);
+    },
+    () =>
+      Array.from(memConversations.values())
+        .filter((c) => c.ownerUid === ownerUid)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+  );
+}
+
+export async function getUserConversation(
+  conversationId: string
+): Promise<import('../types/index.ts').UserConversationRecord | null> {
+  if (!isValidConversationId(conversationId)) return null;
+  return withFirestore(
+    async (db) => {
+      const snap = await db.collection('user_conversations').doc(conversationId).get();
+      if (!snap.exists) {
+        return memConversations.get(conversationId) || null;
+      }
+      const d = snap.data() as any;
+      const rec: import('../types/index.ts').UserConversationRecord = {
+        conversationId: d.conversationId || snap.id,
+        id: d.conversationId || snap.id,
+        ownerUid: String(d.ownerUid || ''),
+        title: typeof d.title === 'string' ? d.title : 'New Conversation',
+        mode: (d.mode || 'standard') as any,
+        messages: Array.isArray(d.messages) ? d.messages : [],
+        isPinned: Boolean(d.isPinned),
+        ...(d.compass ? { compass: d.compass } : {}),
+        createdAt: d.createdAt?.toMillis?.() || Number(d.createdAtMs) || Date.now(),
+        updatedAt: d.updatedAt?.toMillis?.() || Number(d.updatedAtMs) || Date.now(),
+      };
+      memConversations.set(rec.conversationId, rec);
+      return rec;
+    },
+    () => memConversations.get(conversationId) || null
+  );
+}
+
+export async function upsertUserConversation(
+  ownerUid: string,
+  payload: {
+    id?: string;
+    conversationId?: string;
+    title?: string;
+    mode?: string;
+    messages?: unknown;
+    isPinned?: boolean;
+    compass?: unknown;
+    createdAt?: number;
+    updatedAt?: number;
+  }
+): Promise<import('../types/index.ts').UserConversationRecord> {
+  const rawId = payload.conversationId || payload.id;
+  const conversationId = isValidConversationId(rawId)
+    ? rawId
+    : `session-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+
+  const existing = await getUserConversation(conversationId);
+  if (existing && existing.ownerUid !== ownerUid) {
+    throw new Error('CONVERSATION_FORBIDDEN');
+  }
+
+  const now = Date.now();
+  const createdAt = existing?.createdAt || (Number.isFinite(Number(payload.createdAt)) ? Number(payload.createdAt) : now);
+  const updatedAt = Number.isFinite(Number(payload.updatedAt)) ? Math.max(createdAt, Number(payload.updatedAt)) : now;
+
+  const record: import('../types/index.ts').UserConversationRecord = {
+    conversationId,
+    id: conversationId,
+    ownerUid,
+    title:
+      typeof payload.title === 'string' && payload.title.trim()
+        ? payload.title.trim().slice(0, 120)
+        : existing?.title || 'New Conversation',
+    mode: (typeof payload.mode === 'string' ? payload.mode.slice(0, 32) : existing?.mode || 'standard') as any,
+    messages: payload.messages !== undefined ? sanitizeMessagesForPersistence(payload.messages) : existing?.messages || [],
+    isPinned: typeof payload.isPinned === 'boolean' ? payload.isPinned : Boolean(existing?.isPinned),
+    ...(payload.compass && typeof payload.compass === 'object' ? { compass: payload.compass as any } : {}),
+    createdAt,
+    updatedAt,
+  };
+
+  memConversations.set(conversationId, record);
+
+  await withFirestore(
+    async (db) => {
+      await db.collection('user_conversations').doc(conversationId).set({
+        conversationId,
+        ownerUid,
+        title: record.title,
+        mode: record.mode,
+        messages: record.messages,
+        isPinned: Boolean(record.isPinned),
+        ...(record.compass ? { compass: record.compass } : {}),
+        createdAt: Timestamp.fromMillis(record.createdAt),
+        updatedAt: Timestamp.fromMillis(record.updatedAt),
+        createdAtMs: record.createdAt,
+        updatedAtMs: record.updatedAt,
+      });
+    },
+    () => undefined
+  );
+
+  return record;
+}
+
+export async function deleteUserConversation(
+  ownerUid: string,
+  conversationId: string
+): Promise<'deleted' | 'not_found' | 'forbidden'> {
+  if (!isValidConversationId(conversationId)) return 'not_found';
+  const existing = await getUserConversation(conversationId);
+  if (!existing) return 'not_found';
+  if (existing.ownerUid !== ownerUid) return 'forbidden';
+
+  memConversations.delete(conversationId);
+  await withFirestore(
+    async (db) => {
+      await db.collection('user_conversations').doc(conversationId).delete();
+    },
+    () => undefined
+  );
+  return 'deleted';
+}
+
+export async function clearUserConversations(ownerUid: string): Promise<number> {
+  let count = 0;
+  for (const [id, conv] of memConversations.entries()) {
+    if (conv.ownerUid === ownerUid) {
+      memConversations.delete(id);
+      count++;
+    }
+  }
+  await withFirestore(
+    async (db) => {
+      const snap = await db
+        .collection('user_conversations')
+        .where('ownerUid', '==', ownerUid)
+        .limit(200)
+        .get();
+      if (!snap.empty) {
+        const batch = db.batch();
+        for (const docSnap of snap.docs) {
+          if ((docSnap.data() as any)?.ownerUid === ownerUid) {
+            batch.delete(docSnap.ref);
+            count++;
+          }
+        }
+        await batch.commit();
+      }
+    },
+    () => undefined
+  );
+  return count;
+}
+
+export async function getStoredUserDisplayName(userId: string): Promise<string | null> {
+  const safeUid = String(userId || '').trim();
+  if (!safeUid) return null;
+  const cached = memUserDisplayNames.get(safeUid);
+  if (cached) return cached;
+
+  return withFirestore(
+    async (db) => {
+      const snap = await db.collection('user_subscriptions').doc(safeUid).get();
+      if (!snap.exists) return memUserDisplayNames.get(safeUid) || null;
+      const d = snap.data() as any;
+      const stored = typeof d?.userDisplayName === 'string' ? d.userDisplayName.trim() : '';
+      if (stored) {
+        memUserDisplayNames.set(safeUid, stored);
+        return stored;
+      }
+      return memUserDisplayNames.get(safeUid) || null;
+    },
+    () => memUserDisplayNames.get(safeUid) || null
+  );
+}
+
+export async function saveStoredUserDisplayName(
+  userId: string,
+  displayName: string,
+  email?: string
+): Promise<string> {
+  const safeUid = String(userId || '').trim();
+  const cleanName = String(displayName || '').trim().slice(0, 80);
+  if (!safeUid || !cleanName) return cleanName;
+
+  memUserDisplayNames.set(safeUid, cleanName);
+  await withFirestore(
+    async (db) => {
+      await db.collection('user_subscriptions').doc(safeUid).set(
+        {
+          userId: safeUid,
+          ...(email ? { userEmail: email } : {}),
+          userDisplayName: cleanName,
+          updatedAt: Timestamp.now(),
+        },
+        { merge: true }
+      );
+    },
+    () => undefined
+  );
+  return cleanName;
+}
+
 

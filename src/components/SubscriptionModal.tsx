@@ -29,6 +29,7 @@ import {
   PlanCatalogEntry,
   PaymentGatewayStatus,
   PaymentGatewayId,
+  UserAccount,
 } from '../types';
 
 interface SubscriptionModalProps {
@@ -40,9 +41,12 @@ interface SubscriptionModalProps {
   onCreditsUpdated?: (wallet: CreditWallet) => void;
   getAuthHeaders?: () => Promise<Record<string, string>>;
   isFirebaseSignedIn?: boolean;
+  isSignedIn?: boolean;
+  authMethod?: UserAccount['authMethod'];
   isAdmin?: boolean;
   unlockedPlans?: PlanTier[];
   onUnlockPlan?: (planId: PlanTier) => Promise<void> | void;
+  onActivateAdminPlan?: (plan: PlanTier, interval: BillingInterval) => Promise<void> | void;
   isUnlockingKey?: string | null;
   onOpenAuthModal?: () => void;
   userEmail?: string;
@@ -155,20 +159,27 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   onCreditsUpdated,
   getAuthHeaders,
   isFirebaseSignedIn = false,
+  isSignedIn = false,
+  authMethod = 'guest',
   isAdmin = false,
   unlockedPlans = [],
   onUnlockPlan,
+  onActivateAdminPlan,
   isUnlockingKey = null,
   onOpenAuthModal,
   userEmail = '',
   userName = 'KYRON Customer',
 }) => {
+  const isAuthenticatedAccount = Boolean(
+    isSignedIn || isFirebaseSignedIn || authMethod === 'email_otp'
+  );
   const [interval, setInterval] = useState<BillingInterval>(subscription.interval || 'monthly');
   const [currencyMode, setCurrencyMode] = useState<'INR' | 'USD'>('INR');
   const [activeTab, setActiveTab] = useState<'plans' | 'billing'>('plans');
   const [catalogPlans, setCatalogPlans] = useState<PlanCatalogEntry[]>(FALLBACK_DISPLAY_PLANS);
   const [gateways, setGateways] = useState<PaymentGatewayStatus[]>([]);
   const [selectedPlanForCheckout, setSelectedPlanForCheckout] = useState<PlanTier | null>(null);
+  const [pendingAdminPlan, setPendingAdminPlan] = useState<PlanTier | null>(null);
   const [selectedGateway, setSelectedGateway] = useState<PaymentGatewayId>('razorpay');
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [isProcessingCheckout, setIsProcessingCheckout] = useState(false);
@@ -247,7 +258,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       }
       setGatewayLoadState('ready');
 
-      if (isFirebaseSignedIn && getAuthHeadersRef.current) {
+      if (isAuthenticatedAccount && getAuthHeadersRef.current) {
         const authHdrs = await getAuthHeadersRef.current();
         if (authHdrs.Authorization) {
           const txRes = await fetch('/api/transactions', { headers: authHdrs });
@@ -286,7 +297,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       clearTimeout(timeoutId);
       setIsLoadingData(false);
     }
-  }, [isFirebaseSignedIn]);
+  }, [isAuthenticatedAccount]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -319,32 +330,22 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   const hasConfiguredGateway = gateways.some((g) => g.configured);
 
   const isPlanIndividuallyUnlocked = (tier: PlanTier) =>
-    tier === 'free' || (isAdmin && unlockedPlans.includes(tier));
+    tier === 'free' || (isAdmin && (subscription.plan === tier || unlockedPlans.includes(tier)));
 
   const handleSelectPlan = async (tier: PlanTier) => {
     setPaymentError(null);
     setPaymentSuccessNote(null);
 
-    if (isAdmin && tier !== 'free') {
-      if (isPlanIndividuallyUnlocked(tier)) {
-        setPaymentSuccessNote(`${tier.toUpperCase()} tier is already unlocked for your verified Admin session.`);
-        return;
-      }
-      if (onUnlockPlan) {
-        try {
-          await onUnlockPlan(tier);
-          setPaymentSuccessNote(`${tier.toUpperCase()} tier unlocked free for Admin — no checkout required.`);
-        } catch (err: any) {
-          setPaymentError(err?.message || 'Unable to unlock tier.');
-        }
-      }
+    if (isAdmin) {
+      if (tier === subscription.plan) return;
+      setPendingAdminPlan(tier);
       return;
     }
 
     if (tier === subscription.plan) return;
 
     if (tier === 'free') {
-      if (!isFirebaseSignedIn) {
+      if (!isAuthenticatedAccount) {
         onOpenAuthModal?.();
         return;
       }
@@ -413,14 +414,14 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
 
   const handleStartRealCheckout = async () => {
     if (!selectedPlanForCheckout || !selectedPlanEntry) return;
-    if (!isFirebaseSignedIn || !getAuthHeaders) {
-      setPaymentError('Please sign in with Google first so your subscription and credits are securely tied to your account.');
+    if (!isAuthenticatedAccount || !getAuthHeaders) {
+      setPaymentError('Please sign in with Email OTP or Google first so your subscription and credits are securely tied to your account.');
       return;
     }
 
     const authHeaders = await getAuthHeaders();
     if (!authHeaders.Authorization) {
-      setPaymentError('Google authentication token unavailable. Please re-sign in.');
+      setPaymentError('Authentication session token unavailable. Please re-sign in.');
       return;
     }
 
@@ -551,7 +552,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   };
 
   const handleConfirmCancelSubscription = async () => {
-    if (!isFirebaseSignedIn || !getAuthHeaders) {
+    if (!isAuthenticatedAccount || !getAuthHeaders) {
       onOpenAuthModal?.();
       return;
     }
@@ -697,13 +698,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           </div>
         </div>
 
-        {/* Auth Notice Banner if user is not signed in with Firebase */}
-        {!isFirebaseSignedIn && (
+        {/* Auth Notice Banner shown only for genuinely unauthenticated Guest visitors */}
+        {!isAuthenticatedAccount && (
           <div className="mx-6 mt-4 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-xs text-amber-200">
               <Lock className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
-                You are currently exploring as Guest (Free tier, 100 credits). Sign in with Google to upgrade, verify payments, and sync credits across devices.
+                You are currently exploring as Guest (Free tier, 100 credits). Sign in with Email OTP or Google to upgrade, verify payments, and sync credits across devices.
               </span>
             </div>
             {onOpenAuthModal && (
@@ -712,7 +713,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 onClick={onOpenAuthModal}
                 className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer shrink-0"
               >
-                Sign in with Google
+                Sign in / Verify Email
               </button>
             )}
           </div>
@@ -797,7 +798,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>
                   {isAdmin
-                    ? 'Admin Mode: Every paid tier starts locked — click any tier below to unlock it individually for free.'
+                    ? subscription.plan === 'free'
+                      ? 'Admin Plan Control: All paid tiers start locked. Select one plan and confirm to activate its features.'
+                      : `Admin Active Plan: ${subscription.plan.toUpperCase()} — only this plan's features are unlocked; other tiers remain locked.`
                     : hasConfiguredGateway
                     ? `Active Gateways: ${gateways
                         .filter((g) => g.configured)
@@ -817,6 +820,42 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 )}
               </div>
             </div>
+
+            {isAdmin && pendingAdminPlan !== null && (
+              <div className="p-4 rounded-2xl bg-indigo-950/60 border border-indigo-500/50 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-indigo-100">
+                  <ShieldCheck className="w-4 h-4 text-indigo-400 shrink-0" />
+                  <span>
+                    {pendingAdminPlan === 'free'
+                      ? 'Confirm deactivating your current paid Admin plan and returning to Free (all paid plans locked)?'
+                      : subscription.plan !== 'free'
+                      ? `Confirm switching Admin active plan from ${subscription.plan.toUpperCase()} to ${pendingAdminPlan.toUpperCase()} (${interval})? Only ${pendingAdminPlan.toUpperCase()} features will unlock.`
+                      : `Confirm activating ${pendingAdminPlan.toUpperCase()} (${interval}) for Admin? Only ${pendingAdminPlan.toUpperCase()} features will unlock; all other paid plans stay locked.`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingAdminPlan(null)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isUnlockingKey !== null}
+                    onClick={async () => {
+                      const target = pendingAdminPlan;
+                      await (onActivateAdminPlan ? onActivateAdminPlan(target, interval) : onUnlockPlan?.(target));
+                      setPendingAdminPlan(null);
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {isUnlockingKey !== null ? 'Updating...' : 'Confirm Activation'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* 4 Primary Tier Cards: Free, Basic, Pro, Premium */}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-5 items-stretch">
@@ -913,16 +952,41 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                     </div>
 
                     <div className="mt-6 pt-4 border-t border-slate-800/80">
-                      {isAdmin && plan.id !== 'free' ? (
-                        isPlanIndividuallyUnlocked(plan.id) ? (
-                          <button
-                            type="button"
-                            disabled
-                            className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-default"
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                            <span>Unlocked (Admin Free)</span>
-                          </button>
+                      {isAdmin ? (
+                        plan.id === 'free' ? (
+                          subscription.plan === 'free' ? (
+                            <button
+                              type="button"
+                              disabled
+                              className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold cursor-default"
+                            >
+                              Current Plan (Paid Tiers Locked)
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isUnlockingKey === 'plan:free'}
+                              onClick={() => setPendingAdminPlan('free')}
+                              className="w-full min-h-[42px] py-2.5 px-3 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
+                              <span>Deactivate Paid Plan → Free</span>
+                            </button>
+                          )
+                        ) : isPlanIndividuallyUnlocked(plan.id) ? (
+                          <div className="flex flex-col gap-2">
+                            <div className="w-full min-h-[38px] py-2 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                              <span>Active Plan (Admin)</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setPendingAdminPlan('free')}
+                              className="w-full py-1.5 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium cursor-pointer"
+                            >
+                              Deactivate to Free
+                            </button>
+                          </div>
                         ) : (
                           <button
                             type="button"
@@ -933,9 +997,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                             {isUnlockingKey === `plan:${plan.id}` ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                             ) : (
-                              <Unlock className="w-3.5 h-3.5 shrink-0" />
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
                             )}
-                            <span>Unlock Free (Admin)</span>
+                            <span>
+                              {subscription.plan !== 'free'
+                                ? `Switch to ${plan.name}`
+                                : `Activate ${plan.name} (Locked)`}
+                            </span>
                           </button>
                         )
                       ) : isCurrent ? (
@@ -1036,19 +1104,29 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                               : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 cursor-pointer'
                           }`}
                         >
-                          {isAdmin
-                            ? isUnlockingKey === `plan:${plan.id}`
-                              ? 'Unlocking...'
-                              : isPlanIndividuallyUnlocked(plan.id)
-                              ? 'Unlocked'
-                              : 'Unlock Free'
-                            : isCurrent
-                            ? 'Active'
-                            : isLoadingData
-                            ? 'Checking...'
-                            : !hasConfiguredGateway
-                            ? 'Unavailable'
-                            : 'Upgrade'}
+                          {isAdmin ? (
+                            isUnlockingKey === `plan:${plan.id}` ? (
+                              'Updating...'
+                            ) : isPlanIndividuallyUnlocked(plan.id) ? (
+                              <>
+                                <Unlock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Active Plan</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3.5 h-3.5 shrink-0" />
+                                <span>{subscription.plan !== 'free' ? 'Switch Plan' : 'Select (Locked)'}</span>
+                              </>
+                            )
+                          ) : isCurrent ? (
+                            'Active'
+                          ) : isLoadingData ? (
+                            'Checking...'
+                          ) : !hasConfiguredGateway ? (
+                            'Unavailable'
+                          ) : (
+                            'Upgrade'
+                          )}
                         </button>
                       </div>
                     );
@@ -1078,9 +1156,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
                       {isAdmin
-                        ? unlockedPlans.length > 0
-                          ? `Admin Unlocked Tiers: ${unlockedPlans.map((p) => p.toUpperCase()).join(', ')} (click locked plans to unlock more)`
-                          : 'Admin Mode: Paid plans start locked — click any tier in Plans & Pricing to unlock individually for free'
+                        ? subscription.plan === 'free'
+                          ? 'Admin Free State — All paid tiers & modules remain locked until you select and confirm one plan.'
+                          : `Admin Single-Plan Mode: ${subscription.plan.toUpperCase()} active (${subscription.interval}). Other paid tiers remain locked.`
                         : subscription.plan === 'free'
                         ? 'Starter tier — Voice Mode (Aarav & Kavya) is free forever; upgrade for higher limits & studio credits'
                         : `Valid through ${subscription.renewalDate} • ${subscription.interval} billing`}
@@ -1089,6 +1167,18 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {isAdmin && subscription.plan !== 'free' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('plans');
+                        setPendingAdminPlan('free');
+                      }}
+                      className="px-3.5 py-2 rounded-xl border border-rose-700/50 text-xs text-rose-300 hover:bg-rose-950/40 transition-colors cursor-pointer"
+                    >
+                      Deactivate to Free
+                    </button>
+                  )}
                   {!isAdmin && subscription.plan !== 'free' && subscription.status === 'active' && (
                     <button
                       type="button"
@@ -1191,9 +1281,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <div className="border border-slate-800 rounded-2xl p-8 bg-slate-950 text-center">
                   <FileText className="w-8 h-8 text-slate-600 mx-auto mb-2" />
                   <p className="text-xs text-slate-400 font-medium">
-                    {isFirebaseSignedIn
+                    {isAuthenticatedAccount
                       ? 'No verified payment transactions recorded for this account yet.'
-                      : 'Sign in with Google to view your verified billing history and downloadable PDF invoices.'}
+                      : 'Sign in with Email OTP or Google to view your verified billing history and downloadable PDF invoices.'}
                   </p>
                 </div>
               ) : (
@@ -1358,9 +1448,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 </div>
               )}
 
-              {!isFirebaseSignedIn && (
+              {!isAuthenticatedAccount && (
                 <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-500/40 text-xs text-indigo-200 flex items-center justify-between gap-2">
-                  <span>Sign in with Google first to create a verified order.</span>
+                  <span>Sign in with Email OTP or Google first to create a verified order.</span>
                   {onOpenAuthModal && (
                     <button
                       type="button"
@@ -1419,7 +1509,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 onClick={handleStartRealCheckout}
                 disabled={
                   isProcessingCheckout ||
-                  !isFirebaseSignedIn ||
+                  !isAuthenticatedAccount ||
                   !activeGatewayStatus?.configured
                 }
                 className="w-full py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"

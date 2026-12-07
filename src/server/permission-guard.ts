@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import { getAdminFirestore, isFirestoreMarkedUnavailable, markFirestoreAvailability } from '../lib/firebase-admin.ts';
+import {
+  getAdminFirestore,
+  isFirestoreConnectivityError,
+  isFirestoreMarkedUnavailable,
+  markFirestoreAvailability,
+} from '../lib/firebase-admin.ts';
 import type {
   AgentActionPreview,
   AgentToolId,
@@ -337,14 +342,9 @@ export async function recordToolAudit(entry: Omit<ToolAuditLogEntry, 'auditId' |
         await db.collection('agent_audit_logs').doc(fullEntry.auditId).set(JSON.parse(JSON.stringify(fullEntry)));
         markFirestoreAvailability(true);
       } catch (err: any) {
-        const msg = err?.message || String(err);
-        if (
-          msg.includes('Could not load the default credentials') ||
-          msg.includes('UNAUTHENTICATED') ||
-          msg.includes('PERMISSION_DENIED') ||
-          msg.includes('Unable to detect a Project Id')
-        ) {
-          markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
         }
       }
     }

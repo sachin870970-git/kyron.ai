@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
   getAdminFirestore,
+  isFirestoreConnectivityError,
   isFirestoreMarkedUnavailable,
   markFirestoreAvailability,
 } from '../lib/firebase-admin.ts';
@@ -143,7 +144,10 @@ export async function getUserMemorySettings(userId: string): Promise<MemorySetti
           return structuredClone(loaded);
         }
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -198,7 +202,10 @@ export async function saveUserMemorySettings(
         );
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -230,7 +237,10 @@ export async function recordMemoryActivity(
         await db.collection(COLLECTION_ACTIVITY).doc(entry.id).set(entry);
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -257,7 +267,10 @@ export async function listMemoryActivity(userId: string, limit: number = 20): Pr
     memActivityByUser.set(userId, items);
     return items.slice(0, limit);
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
     return memList.slice(0, limit);
   }
 }
@@ -288,7 +301,10 @@ async function hydrateUserMemoriesFromFirestore(userId: string): Promise<MemoryR
       }
     }
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
   }
 
   return Array.from(localMap.values());
@@ -341,7 +357,10 @@ async function pruneExpiredFromFirestore(memoryIds: string[]): Promise<void> {
     await batch.commit();
     markFirestoreAvailability(true);
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
   }
 }
 
@@ -368,7 +387,10 @@ export async function getMemoryRecordById(
         getUserMemMap(userId).set(rec.memoryId, rec);
         return structuredClone(rec);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -402,7 +424,10 @@ export async function saveMemoryRecord(record: MemoryRecord): Promise<MemoryReco
           .set(serializeRecordForFirestore(stored), { merge: true });
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -436,7 +461,10 @@ export async function touchMemoryAccess(userId: string, memoryIds: string[]): Pr
         await batch.commit();
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -515,7 +543,10 @@ export async function updateMemoryRecord(
           );
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -538,7 +569,10 @@ export async function deleteMemoryRecord(userId: string, memoryId: string): Prom
         await db.collection(COLLECTION_RECORDS).doc(memoryId).delete();
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -568,7 +602,10 @@ export async function clearUserMemories(userId: string): Promise<number> {
         }
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }

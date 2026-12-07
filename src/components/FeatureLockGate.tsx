@@ -36,27 +36,35 @@ export const FeatureLockGate: React.FC<FeatureLockGateProps> = ({
 
         {isAdmin ? (
           <div className="space-y-3 pt-1">
-            <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/30 text-[11px] text-emerald-200 flex items-center gap-2 text-left">
-              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-center gap-2 text-left">
+              <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
-                Admin access allows instant free unlocking of this individual module without checkout.
+                Paid tiers and premium modules start locked by default. Select and confirm a{' '}
+                <strong className="uppercase">{def.minimumNormalPlan}</strong> plan (or higher) to unlock{' '}
+                {def.label}.
               </span>
             </div>
             <button
               type="button"
-              disabled={isUnlocking || !onUnlockFeature}
-              onClick={() => void onUnlockFeature?.()}
-              className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+              disabled={isUnlocking}
+              onClick={() => {
+                if (onUpgradePrompt) {
+                  onUpgradePrompt();
+                } else {
+                  void onUnlockFeature?.();
+                }
+              }}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-bold shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
             >
               {isUnlocking ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Unlocking {def.label}...</span>
+                  <span>Activating Plan...</span>
                 </>
               ) : (
                 <>
                   <Unlock className="w-4 h-4" />
-                  <span>Unlock Free (Admin)</span>
+                  <span>Select &amp; Confirm Plan (Admin)</span>
                 </>
               )}
             </button>

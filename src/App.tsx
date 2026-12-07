@@ -17,7 +17,6 @@ import { VoiceChatModal } from './components/VoiceChatModal';
 import { AuthModal } from './components/AuthModal';
 import { AuthGate } from './components/AuthGate';
 import { KyronLogo } from './components/KyronLogo';
-import { CosmicCometBackground } from './components/CosmicCometBackground';
 import { PerformanceMonitor, LiveStreamMetrics } from './components/PerformanceMonitor';
 import { useAuth } from './hooks/useAuth';
 import { useNeuralVoice } from './hooks/useNeuralVoice';
@@ -39,10 +38,16 @@ import {
   PendingMemoryCandidate,
   DailyUsageSummary,
   PlanTier,
+  BillingInterval,
   PdfArtifact,
 } from './types';
 import { parseArtifacts, extractCitations, isImageGenerationRequest, extractImagePrompt } from './utils/ai-helpers';
 import { createDefaultCompassState, deriveContextCompass } from './utils/context-compass';
+import {
+  DEFAULT_INACTIVITY_TIMEOUT_MS,
+  shouldStartNewChatAfterInactivity,
+  resolveInactivitySessionTransition,
+} from './utils/inactivity';
 import {
   isFeatureUnlockedForCaller,
   type PremiumFeatureId,
@@ -71,11 +76,43 @@ import {
   Brain,
 } from 'lucide-react';
 
-const STORAGE_KEY_SESSIONS = 'ultimate_ai_sessions_v2';
+const STORAGE_KEY_SESSIONS_PREFIX = 'kyron_chats_v3_';
+const STORAGE_KEY_WORKSPACE_PREFIX = 'kyron_workspace_session_id_';
+const STORAGE_KEY_ACTIVITY_PREFIX = 'kyron_last_activity_v1_';
+const STORAGE_KEY_SUBSCRIPTION_PREFIX = 'kyron_subscription_v3_';
 const STORAGE_KEY_SETTINGS = 'ultimate_ai_settings_v2';
 const STORAGE_KEY_PERF_MONITOR = 'ultimate_ai_perf_monitor_v2';
-const STORAGE_KEY_SUBSCRIPTION = 'ultimate_ai_subscription_v2';
 const STORAGE_KEY_ADMIN = 'ultimate_ai_admin_v2';
+
+function getAccountScopeKey(user: { isAuthenticated: boolean; id?: string; authMethod?: string }): string {
+  if (
+    !user.isAuthenticated ||
+    user.authMethod === 'guest' ||
+    !user.id ||
+    user.id === 'guest' ||
+    user.id.startsWith('guest-')
+  ) {
+    return 'guest';
+  }
+  const safeUid = user.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `acct_${safeUid}`;
+}
+
+function getScopedSessionsStorageKey(user: { isAuthenticated: boolean; id?: string; authMethod?: string }): string {
+  return `${STORAGE_KEY_SESSIONS_PREFIX}${getAccountScopeKey(user)}`;
+}
+
+function getScopedWorkspaceSessionKey(user: { isAuthenticated: boolean; id?: string; authMethod?: string }): string {
+  return `${STORAGE_KEY_WORKSPACE_PREFIX}${getAccountScopeKey(user)}`;
+}
+
+function getScopedActivityStorageKey(user: { isAuthenticated: boolean; id?: string; authMethod?: string }): string {
+  return `${STORAGE_KEY_ACTIVITY_PREFIX}${getAccountScopeKey(user)}`;
+}
+
+function getScopedSubscriptionStorageKey(user: { isAuthenticated: boolean; id?: string; authMethod?: string }): string {
+  return `${STORAGE_KEY_SUBSCRIPTION_PREFIX}${getAccountScopeKey(user)}`;
+}
 
 const DEFAULT_SETTINGS: UserSettings = {
   defaultMode: 'immediate',
@@ -235,29 +272,10 @@ function createInitialSession(mode: AIMode = 'immediate'): ChatSession {
 }
 
 export default function App() {
-  const [sessions, setSessions] = useState<ChatSession[]>(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY_SESSIONS);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.error('Failed to parse sessions from storage:', e);
-    }
-    return [createInitialSession()];
-  });
-
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id || '');
+  const [sessions, setSessions] = useState<ChatSession[]>(() => [createInitialSession()]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [currentMode, setCurrentMode] = useState<AIMode>('immediate');
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('chat');
-  const [hasSeenIntro, setHasSeenIntro] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem('kyron_comet_intro_v3') === 'true';
-    } catch {
-      return false;
-    }
-  });
 
   // Inter-studio payload transport
   const [videoStudioInitialImage, setVideoStudioInitialImage] = useState<{ url: string; prompt: string } | null>(null);
@@ -300,15 +318,20 @@ export default function App() {
   // Authentication & Security state
   const {
     user: authUser,
+    isAuthInitializing,
     isFirebaseSignedIn,
     isEmailVerified,
     ownerVerificationRequired,
+    isAccountAuthenticated,
+    needsDisplayNameSetup,
     activeSessions: authSessions,
     getAuthHeaders,
     loginWithGoogle: authGoogleLogin,
     sendEmailOtp: authSendEmailOtp,
     verifyEmailOtp: authVerifyEmailOtp,
     resendVerificationEmail: authResendVerificationEmail,
+    saveDisplayName,
+    dismissDisplayNameSetup,
     guestLogin: authGuestLogin,
     logout: authLogout,
     updateProfile: authUpdateProfile,
@@ -339,31 +362,41 @@ export default function App() {
   const agentStreamAbortRef = useRef<AbortController | null>(null);
   const agentMsgTargetRef = useRef<{ runId: string; sessionId: string; messageId: string } | null>(null);
 
+  const authUserRef = useRef(authUser);
+  const isAccountAuthenticatedRef = useRef(isAccountAuthenticated);
+  const accountLoadSeqRef = useRef(0);
+  const hydratedScopeRef = useRef<string | null>(null);
+  const lastSyncedSessionSnapRef = useRef<Map<string, string>>(new Map());
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const isTypingActiveRef = useRef<boolean>(false);
+  const isLoadingRef = useRef<boolean>(false);
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  const currentModeRef = useRef<AIMode>(currentMode);
+
+  useEffect(() => {
+    authUserRef.current = authUser;
+    isAccountAuthenticatedRef.current = isAccountAuthenticated;
+  }, [authUser, isAccountAuthenticated]);
+
+  useEffect(() => {
+    isLoadingRef.current = isLoading;
+  }, [isLoading]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    currentModeRef.current = currentMode;
+  }, [currentMode]);
+
   const showToast = (text: string, type: 'success' | 'error' = 'success') => {
     setToastBanner({ type, text });
     setTimeout(() => setToastBanner(null), 4000);
   };
 
-  // Subscription state (Strict default: 'free'; reset daily counter automatically on UTC date change)
-  const [subscription, setSubscription] = useState<SubscriptionState>(() => {
-    const todayUtc = getCurrentUtcDateKeyClient();
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY_SUBSCRIPTION);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        const sameUtcDay = parsed?.dailyMessagesDate === todayUtc;
-        return {
-          ...DEFAULT_SUBSCRIPTION,
-          ...parsed,
-          plan: 'free',
-          dailyMessagesDate: todayUtc,
-          dailyMessagesUsed: sameUtcDay ? Math.max(0, Number(parsed?.dailyMessagesUsed) || 0) : 0,
-        };
-      }
-    } catch {}
-    return DEFAULT_SUBSCRIPTION;
-  });
-
+  // Subscription state (Strict default: 'free'; always hydrated per authenticated account)
+  const [subscription, setSubscription] = useState<SubscriptionState>(DEFAULT_SUBSCRIPTION);
   const [credits, setCredits] = useState<CreditWallet>(DEFAULT_CREDITS);
   const [entitlements, setEntitlements] = useState<{
     unlockedPlans: PlanTier[];
@@ -380,16 +413,8 @@ export default function App() {
     return DEFAULT_ADMIN_CONFIG;
   });
 
-  // Toggleable Performance Monitor HUD state (closed by default on mobile/tablet < 1024px)
-  const [isPerfMonitorOpen, setIsPerfMonitorOpen] = useState<boolean>(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY_PERF_MONITOR);
-      if (stored !== null) return JSON.parse(stored);
-      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
-    } catch {
-      return typeof window !== 'undefined' ? window.innerWidth >= 1024 : true;
-    }
-  });
+  // Developer Telemetry HUD (closed by default; strictly restricted to verified owner)
+  const [isPerfMonitorOpen, setIsPerfMonitorOpen] = useState<boolean>(false);
 
   const [liveMetrics, setLiveMetrics] = useState<LiveStreamMetrics>({
     isStreaming: false,
@@ -426,23 +451,208 @@ export default function App() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Debounce saving sessions to localStorage so high-speed token streaming does not freeze the UI thread
+  const touchUserActivity = () => {
+    const now = Date.now();
+    lastActivityAtRef.current = now;
+    const current = authUserRef.current;
+    if (current.isAuthenticated) {
+      try {
+        localStorage.setItem(getScopedActivityStorageKey(current), String(now));
+      } catch {}
+    }
+  };
+
+  // Strict Per-Account Chat Hydration, Account Switch Wipe & Inactivity Check
+  useEffect(() => {
+    if (isAuthInitializing) return;
+
+    const seq = ++accountLoadSeqRef.current;
+    const scopeKey = getAccountScopeKey(authUser);
+    hydratedScopeRef.current = null;
+    lastSyncedSessionSnapRef.current.clear();
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (agentStreamAbortRef.current) {
+      agentStreamAbortRef.current.abort();
+      agentStreamAbortRef.current = null;
+    }
+    setIsLoading(false);
+    setActiveAgentRun(null);
+    agentMsgTargetRef.current = null;
+    setPendingMemoryConsent(null);
+    setActiveArtifact(null);
+    setIsArtifactPanelOpen(false);
+    setWorkspaceTab('chat');
+    setEntitlements({ unlockedPlans: [], unlockedFeatures: [] });
+    setCredits({ ...DEFAULT_CREDITS, userId: authUser.id || 'guest' });
+    setSubscription({
+      ...DEFAULT_SUBSCRIPTION,
+      dailyMessagesDate: getCurrentUtcDateKeyClient(),
+    });
+
+    if (!authUser.isAuthenticated) {
+      const fresh = createInitialSession(currentModeRef.current);
+      setSessions([fresh]);
+      setActiveSessionId(fresh.id);
+      return;
+    }
+
+    // Restore scoped subscription cache (plan always starts 'free' until server confirms)
+    try {
+      const storedSub = localStorage.getItem(getScopedSubscriptionStorageKey(authUser));
+      if (storedSub) {
+        const parsed = JSON.parse(storedSub);
+        const todayUtc = getCurrentUtcDateKeyClient();
+        const sameUtcDay = parsed?.dailyMessagesDate === todayUtc;
+        setSubscription({
+          ...DEFAULT_SUBSCRIPTION,
+          ...parsed,
+          plan: 'free',
+          isOwnerUnlimited: false,
+          dailyMessagesDate: todayUtc,
+          dailyMessagesUsed: sameUtcDay ? Math.max(0, Number(parsed?.dailyMessagesUsed) || 0) : 0,
+        });
+      }
+    } catch {}
+
+    let localSessions: ChatSession[] = [];
+    try {
+      const stored = localStorage.getItem(getScopedSessionsStorageKey(authUser));
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          localSessions = parsed.filter((s) => s && typeof s.id === 'string');
+        }
+      }
+    } catch {}
+
+    (async () => {
+      let mergedSessions: ChatSession[] = localSessions;
+
+      if (isAccountAuthenticated) {
+        try {
+          const headers = await getAuthHeaders();
+          const res = await fetch('/api/chats', {
+            headers,
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          if (seq !== accountLoadSeqRef.current) return;
+          if (res.ok) {
+            const payload = await res.json().catch(() => null);
+            const serverChats: any[] = Array.isArray(payload?.chats) ? payload.chats : [];
+            if (seq !== accountLoadSeqRef.current) return;
+
+            const byId = new Map<string, ChatSession>();
+            for (const s of localSessions) {
+              if (s?.id) byId.set(s.id, s);
+            }
+            for (const rec of serverChats) {
+              const id = String(rec?.conversationId || rec?.id || '').trim();
+              if (!id) continue;
+              const serverMsgs = Array.isArray(rec.messages) ? rec.messages : [];
+              const mapped: ChatSession = {
+                id,
+                title: typeof rec.title === 'string' && rec.title ? rec.title : 'New Conversation',
+                createdAt: Number(rec.createdAt) || Date.now(),
+                updatedAt: Number(rec.updatedAt) || Date.now(),
+                messages: serverMsgs,
+                mode: (rec.mode || 'immediate') as AIMode,
+                isPinned: Boolean(rec.isPinned),
+                compass: rec.compass || createDefaultCompassState((rec.mode || 'immediate') as AIMode),
+              };
+              lastSyncedSessionSnapRef.current.set(
+                id,
+                `${mapped.updatedAt}:${mapped.title}:${Boolean(mapped.isPinned)}:${mapped.messages.length}`
+              );
+              const existing = byId.get(id);
+              if (!existing || mapped.updatedAt >= (existing.updatedAt || 0)) {
+                byId.set(id, mapped);
+              }
+            }
+            mergedSessions = Array.from(byId.values()).sort(
+              (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)
+            );
+          }
+        } catch {}
+      }
+
+      if (seq !== accountLoadSeqRef.current) return;
+
+      if (mergedSessions.length === 0) {
+        mergedSessions = [createInitialSession(currentModeRef.current)];
+      }
+
+      let targetActiveId = mergedSessions[0].id;
+      let storedLastActivity = 0;
+      try {
+        storedLastActivity = Number(localStorage.getItem(getScopedActivityStorageKey(authUser)) || 0);
+      } catch {}
+
+      if (
+        storedLastActivity > 0 &&
+        shouldStartNewChatAfterInactivity({
+          lastActivityAt: storedLastActivity,
+          now: Date.now(),
+          timeoutMs: DEFAULT_INACTIVITY_TIMEOUT_MS,
+          isTyping: false,
+          isGenerating: false,
+        })
+      ) {
+        const transition = resolveInactivitySessionTransition(mergedSessions, targetActiveId, () =>
+          createInitialSession(currentModeRef.current)
+        );
+        mergedSessions = transition.sessions;
+        targetActiveId = transition.activeSessionId;
+      }
+
+      const now = Date.now();
+      lastActivityAtRef.current = now;
+      try {
+        localStorage.setItem(getScopedActivityStorageKey(authUser), String(now));
+      } catch {}
+
+      setSessions(mergedSessions);
+      setActiveSessionId(targetActiveId);
+      hydratedScopeRef.current = scopeKey;
+    })();
+  }, [
+    isAuthInitializing,
+    authUser.isAuthenticated,
+    authUser.id,
+    authUser.authMethod,
+    isAccountAuthenticated,
+    getAuthHeaders,
+  ]);
+
+  // Debounce saving sessions to scoped localStorage + backend /api/chats
   const saveSessionsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   useEffect(() => {
     if (saveSessionsTimeoutRef.current) {
       clearTimeout(saveSessionsTimeoutRef.current);
     }
     saveSessionsTimeoutRef.current = setTimeout(() => {
-      // Ephemeral Incognito Mode: Never persist conversations to disk when enabled
-      if (authUser.incognitoMode) {
+      if (authUser.incognitoMode || !authUser.isAuthenticated) {
         return;
       }
+      const expectedScope = getAccountScopeKey(authUser);
+      if (hydratedScopeRef.current !== expectedScope) {
+        return;
+      }
+
+      const scopedStorageKey = getScopedSessionsStorageKey(authUser);
       try {
-        localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(sessions));
+        localStorage.setItem(scopedStorageKey, JSON.stringify(sessions));
       } catch (e: any) {
         console.error('Failed to persist sessions:', e);
-        // Resilient handling for QuotaExceededError when user pastes massive prompts
-        if (e?.name === 'QuotaExceededError' || e?.code === 22 || (typeof e?.message === 'string' && e.message.includes('quota'))) {
+        if (
+          e?.name === 'QuotaExceededError' ||
+          e?.code === 22 ||
+          (typeof e?.message === 'string' && e.message.includes('quota'))
+        ) {
           try {
             const pruned = sessions.slice(0, 10).map((s, sIdx) => ({
               ...s,
@@ -454,11 +664,43 @@ export default function App() {
                 })),
               })),
             }));
-            localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(pruned));
+            localStorage.setItem(scopedStorageKey, JSON.stringify(pruned));
           } catch (inner) {
             console.warn('Unable to persist even pruned sessions:', inner);
           }
         }
+      }
+
+      if (isAccountAuthenticated) {
+        void (async () => {
+          try {
+            const headers = await getAuthHeaders();
+            if (!headers.Authorization) return;
+            for (const s of sessions) {
+              if (!s.messages || s.messages.length === 0) continue;
+              if (s.messages.some((m) => m.isStreaming)) continue;
+              const snap = `${s.updatedAt}:${s.title}:${Boolean(s.isPinned)}:${s.messages.length}`;
+              if (lastSyncedSessionSnapRef.current.get(s.id) === snap) continue;
+              lastSyncedSessionSnapRef.current.set(s.id, snap);
+              await fetch(`/api/chats/${encodeURIComponent(s.id)}`, {
+                method: 'PUT',
+                headers: { ...headers, 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({
+                  id: s.id,
+                  conversationId: s.id,
+                  title: s.title,
+                  mode: s.mode,
+                  messages: s.messages,
+                  isPinned: Boolean(s.isPinned),
+                  compass: s.compass,
+                  createdAt: s.createdAt,
+                  updatedAt: s.updatedAt,
+                }),
+              }).catch(() => {});
+            }
+          } catch {}
+        })();
       }
     }, 500);
 
@@ -467,7 +709,15 @@ export default function App() {
         clearTimeout(saveSessionsTimeoutRef.current);
       }
     };
-  }, [sessions, authUser.incognitoMode]);
+  }, [
+    sessions,
+    authUser.incognitoMode,
+    authUser.isAuthenticated,
+    authUser.id,
+    authUser.authMethod,
+    isAccountAuthenticated,
+    getAuthHeaders,
+  ]);
 
   // Ensure sessions is never empty
   useEffect(() => {
@@ -477,6 +727,68 @@ export default function App() {
       setActiveSessionId(fresh.id);
     }
   }, [sessions]);
+
+  // Auto New Chat After Inactivity (30 minutes) on return/focus/visibility change
+  useEffect(() => {
+    let lastTouchWriteMs = 0;
+    const onUserActivity = () => {
+      const now = Date.now();
+      lastActivityAtRef.current = now;
+      if (now - lastTouchWriteMs > 5000) {
+        lastTouchWriteMs = now;
+        const current = authUserRef.current;
+        if (current.isAuthenticated) {
+          try {
+            localStorage.setItem(getScopedActivityStorageKey(current), String(now));
+          } catch {}
+        }
+      }
+    };
+
+    const checkInactivityOnReturn = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const current = authUserRef.current;
+      if (!current.isAuthenticated) return;
+      if (hydratedScopeRef.current !== getAccountScopeKey(current)) return;
+
+      if (
+        shouldStartNewChatAfterInactivity({
+          lastActivityAt: lastActivityAtRef.current,
+          now: Date.now(),
+          timeoutMs: DEFAULT_INACTIVITY_TIMEOUT_MS,
+          isTyping: isTypingActiveRef.current,
+          isGenerating: isLoadingRef.current,
+        })
+      ) {
+        let nextActiveId = '';
+        setSessions((prev) => {
+          const transition = resolveInactivitySessionTransition(
+            prev,
+            activeSessionIdRef.current,
+            () => createInitialSession(currentModeRef.current)
+          );
+          nextActiveId = transition.activeSessionId;
+          return transition.sessions;
+        });
+        if (nextActiveId) {
+          setActiveSessionId(nextActiveId);
+          setWorkspaceTab('chat');
+        }
+        touchUserActivity();
+      }
+    };
+
+    window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('keydown', onUserActivity, { passive: true });
+    document.addEventListener('visibilitychange', checkInactivityOnReturn);
+    window.addEventListener('focus', checkInactivityOnReturn);
+    return () => {
+      window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('keydown', onUserActivity);
+      document.removeEventListener('visibilitychange', checkInactivityOnReturn);
+      window.removeEventListener('focus', checkInactivityOnReturn);
+    };
+  }, []);
 
   // Sync settings to localStorage and apply Tailwind v4 dark/light theme classes properly
   useEffect(() => {
@@ -515,14 +827,16 @@ export default function App() {
     }
   }, [settings]);
 
-  // Sync subscription to localStorage
+  // Sync subscription to scoped localStorage
   useEffect(() => {
+    if (!authUser.isAuthenticated) return;
+    if (hydratedScopeRef.current !== getAccountScopeKey(authUser)) return;
     try {
-      localStorage.setItem(STORAGE_KEY_SUBSCRIPTION, JSON.stringify(subscription));
+      localStorage.setItem(getScopedSubscriptionStorageKey(authUser), JSON.stringify(subscription));
     } catch (e) {
       console.error('Failed to persist subscription:', e);
     }
-  }, [subscription]);
+  }, [subscription, authUser.isAuthenticated, authUser.id, authUser.authMethod]);
 
   // Sync admin config to localStorage
   useEffect(() => {
@@ -535,6 +849,7 @@ export default function App() {
 
   // Sync real server subscription, authoritative daily usage & saved voice/subtitle prefs
   useEffect(() => {
+    if (isAuthInitializing) return;
     let cancelled = false;
     (async () => {
       try {
@@ -542,6 +857,7 @@ export default function App() {
         const res = await fetch('/api/subscription/status', {
           headers,
           credentials: 'same-origin',
+          cache: 'no-store',
         });
         if (!res.ok || cancelled) return;
         const data = await res.json();
@@ -577,7 +893,7 @@ export default function App() {
                 }
               : {}),
           }));
-        } else if (!isFirebaseSignedIn && authUser.authMethod !== 'email_otp') {
+        } else if (!isAccountAuthenticated) {
           setSubscription((prev) => ({
             ...prev,
             plan: 'free',
@@ -612,11 +928,19 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isFirebaseSignedIn, authUser.id, authUser.authMethod, getAuthHeaders, loadSavedVoicePreference]);
+  }, [
+    isAuthInitializing,
+    isFirebaseSignedIn,
+    isAccountAuthenticated,
+    authUser.id,
+    authUser.authMethod,
+    getAuthHeaders,
+    loadSavedVoicePreference,
+  ]);
 
   // Handle redirect callback verification from Cashfree / PhonePe / Stripe
   useEffect(() => {
-    if (typeof window === 'undefined' || !isFirebaseSignedIn) return;
+    if (typeof window === 'undefined' || !isAccountAuthenticated) return;
     const params = new URLSearchParams(window.location.search);
     const orderId = params.get('order_id');
     const gatewayParam = params.get('payment_gateway');
@@ -663,7 +987,7 @@ export default function App() {
         window.history.replaceState({}, document.title, cleanUrl);
       }
     })();
-  }, [isFirebaseSignedIn, getAuthHeaders]);
+  }, [isAccountAuthenticated, getAuthHeaders]);
 
   // Sync perf monitor preference to localStorage
   useEffect(() => {
@@ -683,7 +1007,7 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setIsSidebarOpen((prev) => !prev);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p' && isOwnerAdmin) {
         e.preventDefault();
         setIsPerfMonitorOpen((prev) => !prev);
       }
@@ -691,7 +1015,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentMode]);
+  }, [currentMode, isOwnerAdmin]);
 
   const activeSession = (sessions && sessions.length > 0 ? (sessions.find((s) => s.id === activeSessionId) || sessions[0]) : null) || createInitialSession();
 
@@ -740,6 +1064,7 @@ export default function App() {
     .find((m) => m.role === 'model' && !m.isStreaming);
 
   const handleSelectSession = (id: string) => {
+    touchUserActivity();
     stopSpeaking();
     setActiveSessionId(id);
     const target = sessions.find((s) => s.id === id);
@@ -749,6 +1074,7 @@ export default function App() {
   };
 
   const handleNewChat = (mode?: AIMode) => {
+    touchUserActivity();
     stopSpeaking();
     const newSession = createInitialSession(mode || currentMode);
     setSessions((prev) => [newSession, ...prev]);
@@ -761,6 +1087,20 @@ export default function App() {
   };
 
   const handleDeleteSession = (id: string) => {
+    touchUserActivity();
+    lastSyncedSessionSnapRef.current.delete(id);
+    if (isAccountAuthenticatedRef.current) {
+      void getAuthHeaders()
+        .then((hdrs) => {
+          if (!hdrs.Authorization) return;
+          return fetch(`/api/chats/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: hdrs,
+            credentials: 'same-origin',
+          });
+        })
+        .catch(() => {});
+    }
     setSessions((prev) => {
       const filtered = prev.filter((s) => s.id !== id);
       if (filtered.length === 0) {
@@ -789,14 +1129,15 @@ export default function App() {
 
   const getAgentHeaders = async (): Promise<Record<string, string>> => {
     const authHeaders = await getAuthHeaders();
+    const scopedKey = getScopedWorkspaceSessionKey(authUserRef.current);
     let sessionId = 'kyron_ws_default_session';
     try {
-      const existing = localStorage.getItem('kyron_workspace_session_id');
+      const existing = localStorage.getItem(scopedKey);
       if (existing && /^[a-zA-Z0-9_-]{12,64}$/.test(existing)) {
         sessionId = existing;
       } else {
         sessionId = `kws_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-        localStorage.setItem('kyron_workspace_session_id', sessionId);
+        localStorage.setItem(scopedKey, sessionId);
       }
     } catch {}
     return {
@@ -1572,7 +1913,7 @@ export default function App() {
       subtitlesEnabled: next.enabled,
       subtitleLanguage: next.language,
     }));
-    if (isFirebaseSignedIn) {
+    if (isAccountAuthenticated) {
       try {
         const hdrs = await getAgentHeaders();
         const prefPayload = {
@@ -1593,14 +1934,17 @@ export default function App() {
           subtitleLanguage: next.language,
           updatedAt: Date.now(),
         };
-        await Promise.allSettled([
+        const tasks: Promise<unknown>[] = [
           fetch('/api/voice/preferences', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json', ...hdrs },
             body: JSON.stringify(prefPayload),
           }),
-          saveVoicePreferencesToFirestore(prefPayload),
-        ]);
+        ];
+        if (isFirebaseSignedIn) {
+          tasks.push(saveVoicePreferencesToFirestore(prefPayload));
+        }
+        await Promise.allSettled(tasks);
       } catch {}
     }
   };
@@ -1614,6 +1958,7 @@ export default function App() {
     if (isLoading) return;
     if (!content.trim() && attachments.length === 0) return;
 
+    touchUserActivity();
     stopSpeaking();
     if (conversationModeRef.current === 'voice') {
       unlockSpeech();
@@ -1772,49 +2117,6 @@ export default function App() {
     );
   };
 
-  const handleRegenerate = async () => {
-    if (isLoading) return;
-    const msgs = activeSession.messages;
-    if (msgs.length === 0) return;
-
-    const lastUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user');
-    if (lastUserIdx === -1) return;
-    const actualUserIdx = msgs.length - 1 - lastUserIdx;
-    const targetUserMsg = msgs[actualUserIdx];
-    const truncatedHistory = msgs.slice(0, actualUserIdx + 1);
-    const mode = targetUserMsg.mode || currentMode;
-    const assistantPlaceholderId = `msg-${Date.now()}-model`;
-    const assistantPlaceholder: Message = {
-      id: assistantPlaceholderId,
-      role: 'model',
-      content: '',
-      timestamp: Date.now(),
-      mode,
-      isStreaming: true,
-    };
-
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === activeSession.id
-          ? {
-              ...s,
-              updatedAt: Date.now(),
-              messages: [...truncatedHistory, assistantPlaceholder],
-            }
-          : s
-      )
-    );
-
-    await streamAssistantForMessages(
-      activeSession.id,
-      truncatedHistory,
-      targetUserMsg.content,
-      mode,
-      '1:1',
-      assistantPlaceholderId
-    );
-  };
-
   const handleUpdateCompass = (nextCompass: ContextCompassState) => {
     setSessions((prev) =>
       prev.map((s) => (s.id === activeSession.id ? { ...s, compass: nextCompass } : s))
@@ -1886,6 +2188,23 @@ export default function App() {
   };
 
   const handleClearAllChats = () => {
+    touchUserActivity();
+    lastSyncedSessionSnapRef.current.clear();
+    try {
+      localStorage.removeItem(getScopedSessionsStorageKey(authUserRef.current));
+    } catch {}
+    if (isAccountAuthenticatedRef.current) {
+      void getAuthHeaders()
+        .then((hdrs) => {
+          if (!hdrs.Authorization) return;
+          return fetch('/api/chats', {
+            method: 'DELETE',
+            headers: hdrs,
+            credentials: 'same-origin',
+          });
+        })
+        .catch(() => {});
+    }
     const fresh = createInitialSession();
     setSessions([fresh]);
     setActiveSessionId(fresh.id);
@@ -1986,6 +2305,50 @@ export default function App() {
     }
   };
 
+  const handleActivateAdminPlan = async (
+    plan: PlanTier,
+    interval: BillingInterval = subscription.interval
+  ) => {
+    if (!isOwnerAdmin) return;
+    setUnlockingKey(`plan:${plan}`);
+    try {
+      const headers = await getAgentHeaders();
+      const res = await fetch('/api/admin/activate-plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        credentials: 'same-origin',
+        body: JSON.stringify({ plan, interval, confirm: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to update Admin active plan.');
+      }
+      handleSyncAdminUnlocks(data);
+      if (data.dailyUsage) {
+        setSubscription((prev) => ({
+          ...prev,
+          plan: data.subscription?.plan || plan,
+          interval: data.subscription?.interval || interval,
+          status: 'active',
+          isOwnerUnlimited: false,
+          dailyMessagesUsed: data.dailyUsage.used,
+          dailyMessagesDate: data.dailyUsage.utcDate,
+          dailyMessageLimit: data.dailyUsage.limit,
+        }));
+      }
+      showToast(
+        plan === 'free'
+          ? 'Paid plan deactivated. Admin returned to Free (all paid plans locked).'
+          : `${plan.toUpperCase()} plan activated cleanly. Only ${plan.toUpperCase()} features are unlocked.`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Unable to activate Admin plan right now.', 'error');
+    } finally {
+      setUnlockingKey(null);
+    }
+  };
+
   const checkFeatureUnlocked = (featureId: PremiumFeatureId) =>
     isFeatureUnlockedForCaller({
       featureId,
@@ -1994,29 +2357,45 @@ export default function App() {
       unlockedFeatures: entitlements.unlockedFeatures,
     });
 
-  // Cosmic Comet Pre-Interface Experience: Showcase cosmic comet streaming stardust look before entering interface
-  if (!hasSeenIntro) {
+  // Auth Initialization Guard: Prevent AuthGate flashing while restoring session
+  if (isAuthInitializing) {
     return (
-      <CosmicCometBackground
-        showIntroSplash={true}
-        onEnterApp={() => {
-          try {
-            sessionStorage.setItem('kyron_comet_intro_v3', 'true');
-          } catch {}
-          setHasSeenIntro(true);
-        }}
-      />
+      <div className="h-[100dvh] w-full flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 gap-4">
+        <KyronLogo size={44} variant="compact" animated={true} />
+        <p className="text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+          Restoring your KYRON workspace...
+        </p>
+      </div>
     );
   }
 
-  // User Authentication Gate: Email OTP, Google Sign-In, or Guest access
-  if (!authUser.isAuthenticated) {
+  // User Authentication Gate: Email OTP, Google Sign-In, Guest access, or first-time profile step
+  if (!authUser.isAuthenticated || (needsDisplayNameSetup && !isAuthModalOpen)) {
+    const toggleAuthTheme = () => {
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const currentlyDark =
+        settings.theme === 'dark' ||
+        settings.theme === 'midnight' ||
+        (settings.theme === 'system' && prefersDark);
+      setSettings((prev) => ({
+        ...prev,
+        theme: currentlyDark ? 'light' : 'dark',
+      }));
+    };
+
     return (
       <AuthGate
         onGoogleLogin={authGoogleLogin}
         onSendEmailOtp={authSendEmailOtp}
         onVerifyEmailOtp={authVerifyEmailOtp}
         onGuestAccess={authGuestLogin}
+        needsDisplayNameSetup={needsDisplayNameSetup}
+        onSaveDisplayName={saveDisplayName}
+        onSkipDisplayName={dismissDisplayNameSetup}
+        theme={settings.theme}
+        onToggleTheme={toggleAuthTheme}
       />
     );
   }
@@ -2323,7 +2702,6 @@ export default function App() {
                 isLoading={isLoading}
                 onSendMessage={handleSendMessage}
                 onEditMessage={handleEditMessage}
-                onRegenerate={handleRegenerate}
                 onOpenArtifact={(art) => {
                   setActiveArtifact(art);
                   setIsArtifactPanelOpen(true);
@@ -2392,6 +2770,10 @@ export default function App() {
                 userPlan={subscription.plan}
                 onUnlockFeature={(key) => handleUnlockKey(key)}
                 unlockingKey={unlockingKey}
+                onTypingActivityChange={(typing) => {
+                  isTypingActiveRef.current = typing;
+                  if (typing) touchUserActivity();
+                }}
               />
             </main>
           )}
@@ -2512,10 +2894,25 @@ export default function App() {
           setIsSettingsOpen(false);
           setWorkspaceTab('memory-center');
         }}
+        onOpenPrivacyCenter={() => {
+          setIsSettingsOpen(false);
+          setWorkspaceTab('privacy-center');
+        }}
+        onOpenSubscription={() => {
+          setIsSettingsOpen(false);
+          setIsSubscriptionOpen(true);
+        }}
         user={authUser}
         isFirebaseSignedIn={isFirebaseSignedIn}
+        isAdmin={isOwnerAdmin}
+        subscription={subscription}
+        credits={credits}
+        activeSessionsCount={authSessions.length}
         onUpdateProfile={async (name) => {
           authUpdateProfile({ name });
+          if (name && isAccountAuthenticated) {
+            await saveDisplayName(name).catch(() => {});
+          }
           if (name && isFirebaseSignedIn) {
             await updateFirebaseUserDisplayName(name).catch(() => {});
           }
@@ -2579,9 +2976,12 @@ export default function App() {
         onCreditsUpdated={(wallet) => setCredits(wallet)}
         getAuthHeaders={getAuthHeaders}
         isFirebaseSignedIn={isFirebaseSignedIn}
+        isSignedIn={isAccountAuthenticated}
+        authMethod={authUser.authMethod}
         isAdmin={isOwnerAdmin}
         unlockedPlans={entitlements.unlockedPlans}
-        onUnlockPlan={(planId) => handleUnlockKey(`plan:${planId}`)}
+        onUnlockPlan={(planId) => handleActivateAdminPlan(planId, subscription.interval)}
+        onActivateAdminPlan={handleActivateAdminPlan}
         isUnlockingKey={unlockingKey}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         userEmail={authUser.email}
@@ -2601,6 +3001,8 @@ export default function App() {
           onOpenAuthModal={() => setIsAuthModalOpen(true)}
           dailyQuotaLimit={subscription.dailyMessageLimit}
           onUnlocksUpdated={handleSyncAdminUnlocks}
+          activePlan={subscription.plan}
+          onActivateAdminPlan={handleActivateAdminPlan}
         />
       )}
 
@@ -2612,6 +3014,9 @@ export default function App() {
         onGoogleLogin={authGoogleLogin}
         onSendEmailOtp={authSendEmailOtp}
         onVerifyEmailOtp={authVerifyEmailOtp}
+        needsDisplayNameSetup={needsDisplayNameSetup}
+        onSaveDisplayName={saveDisplayName}
+        onSkipDisplayName={dismissDisplayNameSetup}
         onLogout={authLogout}
         onUpdatePrivacySettings={authUpdatePrivacy}
         isFirebaseSignedIn={isFirebaseSignedIn}
@@ -2619,22 +3024,24 @@ export default function App() {
         onResendVerificationEmail={authResendVerificationEmail}
       />
 
-      {/* Real-time Analysis & Telemetry HUD */}
-      <PerformanceMonitor
-        isOpen={isPerfMonitorOpen}
-        onClose={() => setIsPerfMonitorOpen(false)}
-        lastMetrics={lastAssistantMessage?.latency || lastAssistantMessage?.metrics}
-        lastModelUsed={lastAssistantMessage?.modelUsed}
-        liveMetrics={liveMetrics}
-        currentMode={currentMode}
-        onModeChange={(m) => {
-          setCurrentMode(m);
-          setSessions((prev) =>
-            prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
-          );
-        }}
-        sessionStats={sessionStats}
-      />
+      {/* Owner-Only Telemetry HUD */}
+      {isOwnerAdmin && (
+        <PerformanceMonitor
+          isOpen={isPerfMonitorOpen}
+          onClose={() => setIsPerfMonitorOpen(false)}
+          lastMetrics={lastAssistantMessage?.latency || lastAssistantMessage?.metrics}
+          lastModelUsed={lastAssistantMessage?.modelUsed}
+          liveMetrics={liveMetrics}
+          currentMode={currentMode}
+          onModeChange={(m) => {
+            setCurrentMode(m);
+            setSessions((prev) =>
+              prev.map((s) => (s.id === activeSession.id && s.messages.length === 0 ? { ...s, mode: m } : s))
+            );
+          }}
+          sessionStats={sessionStats}
+        />
+      )}
     </div>
   );
 }

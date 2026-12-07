@@ -254,6 +254,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserConversation(data, conversationId) {
+      return data.keys().hasAll([
+          'conversationId', 'ownerUid', 'title', 'mode', 'messages', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'ownerUid', 'title', 'mode', 'messages',
+          'isPinned', 'compass', 'createdAtMs', 'updatedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.conversationId is string
+        && data.conversationId == conversationId
+        && isValidId(data.conversationId)
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.mode is string
+        && data.mode.size() >= 1
+        && data.mode.size() <= 32
+        && data.messages is list
+        && data.messages.size() <= 250
+        && (data.messages.size() == 0 || data.messages[0] is map)
+        && (!('isPinned' in data) || data.isPinned is bool)
+        && (!('compass' in data) || data.compass is map)
+        && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && (!('updatedAtMs' in data) || (data.updatedAtMs is number && data.updatedAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Boot connectivity check doc (contains zero sensitive data)
     match /test/{docId} {
       allow get: if docId == 'connection';
@@ -497,6 +527,33 @@ service cloud.firestore {
     match /admin_unlocks/{userId} {
       allow get, list: if isAdmin();
       allow write: if false; // Server-authoritative only
+    }
+
+    // 17. Strictly Owner-Isolated Chat Conversations (No cross-account or admin snooping)
+    match /user_conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+
+      allow create: if isValidId(conversationId)
+        && isVerifiedUser()
+        && isValidUserConversation(incoming(), conversationId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(conversationId)
+        && isVerifiedUser()
+        && isValidUserConversation(incoming(), conversationId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().conversationId == existing().conversationId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'mode', 'messages', 'isPinned', 'compass', 'updatedAtMs', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(conversationId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
     }
   }
 }

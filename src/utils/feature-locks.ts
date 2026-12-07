@@ -149,6 +149,7 @@ export function isPlanUnlockedForCaller(params: {
 }): boolean {
   if (params.planId === 'free') return true;
   if (params.isAdmin) {
+    if (params.currentPlan === params.planId) return true;
     return Array.isArray(params.unlockedPlans) && params.unlockedPlans.includes(params.planId);
   }
   return (PLAN_RANK[params.currentPlan] ?? 0) >= (PLAN_RANK[params.planId] ?? 99);
@@ -161,8 +162,8 @@ export function isFeatureUnlockedForCaller(params: {
   unlockedFeatures?: string[];
 }): boolean {
   const key = featureLockKey(params.featureId);
-  if (params.isAdmin) {
-    return Array.isArray(params.unlockedFeatures) && params.unlockedFeatures.includes(key);
+  if (getUnlockedFeaturesForNormalPlan(params.currentPlan).includes(key)) {
+    return true;
   }
-  return getUnlockedFeaturesForNormalPlan(params.currentPlan).includes(key);
+  return Array.isArray(params.unlockedFeatures) && params.unlockedFeatures.includes(key);
 }

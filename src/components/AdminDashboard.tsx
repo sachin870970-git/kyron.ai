@@ -31,6 +31,8 @@ import {
   PAID_PLAN_TIERS,
   PREMIUM_FEATURE_DEFINITIONS,
   planLockKey,
+  isFeatureUnlockedForCaller,
+  type PremiumFeatureId,
 } from '../utils/feature-locks';
 
 interface AdminUnlocksPayload {
@@ -52,6 +54,8 @@ interface AdminDashboardProps {
   onOpenAuthModal?: () => void;
   dailyQuotaLimit?: number;
   onUnlocksUpdated?: (payload: AdminUnlocksPayload) => void;
+  activePlan?: PlanTier;
+  onActivateAdminPlan?: (plan: PlanTier, interval: 'monthly' | 'yearly') => Promise<void>;
 }
 
 type AdminTab = 'system' | 'voice' | 'plans' | 'payments';
@@ -67,6 +71,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenAuthModal,
   dailyQuotaLimit,
   onUnlocksUpdated,
+  activePlan,
+  onActivateAdminPlan,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('system');
   const [formData, setFormData] = useState<AdminConfig>(config);
@@ -84,8 +90,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     hasServiceAccountEnv?: boolean;
     credentialSource?: string;
     isProduction?: boolean;
+    isCloudRun?: boolean;
+    projectId?: string;
+    databaseId?: string;
+    failureCode?: string | number | null;
     reason?: string;
     warning?: string;
+  } | null>(null);
+  const [isTestingPersistence, setIsTestingPersistence] = useState(false);
+  const [persistenceProbeResult, setPersistenceProbeResult] = useState<{
+    ok: boolean;
+    readOk: boolean;
+    writeOk: boolean;
+    deleteOk: boolean;
+    latencyMs: number;
+    errorCode?: string | number | null;
+    errorMessage?: string | null;
+    checkedAt?: string;
   } | null>(null);
   const [voiceProviders, setVoiceProviders] = useState<VoiceProviderStatus[]>([]);
   const [voiceHistory, setVoiceHistory] = useState<VoiceUsageHistoryEntry[]>([]);
@@ -98,6 +119,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     unlockedFeatures: string[];
   }>({ unlockedPlans: [], unlockedFeatures: [] });
   const [unlockingKey, setUnlockingKey] = useState<string | null>(null);
+  const [pendingPlanConfirm, setPendingPlanConfirm] = useState<PlanTier | null>(null);
+  const [adminPlanInterval, setAdminPlanInterval] = useState<'monthly' | 'yearly'>('monthly');
   const [auditData, setAuditData] = useState<{
     orders: any[];
     transactions: any[];
@@ -176,6 +199,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [getAuthHeaders, isFirebaseSignedIn, isAdmin]);
 
+  const handleTestPersistence = useCallback(async () => {
+    if (!isFirebaseSignedIn || !isAdmin || !getAuthHeaders) return;
+    setIsTestingPersistence(true);
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/admin/persistence/test', {
+        method: 'POST',
+        headers,
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.persistence) setPersistenceDiag(data.persistence);
+      if (data?.probe) setPersistenceProbeResult(data.probe);
+      if (data?.probe?.ok) {
+        showBanner(`Firestore read/write verified (${data.probe.latencyMs}ms).`, 'success');
+      } else {
+        const msg =
+          data?.probe?.errorMessage ||
+          data?.error ||
+          'Firestore persistence test fell back to Memory Fallback.';
+        showBanner(msg, 'error');
+      }
+    } catch (err: any) {
+      showBanner(err?.message || 'Failed to test Firestore persistence.', 'error');
+    } finally {
+      setIsTestingPersistence(false);
+    }
+  }, [getAuthHeaders, isFirebaseSignedIn, isAdmin]);
+
   useEffect(() => {
     if (!isOpen) return;
     setFormData(config);
@@ -211,55 +262,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTimeout(() => setSaveSuccess(false), 2500);
   };
 
-  const handleToggleAdminUnlock = async (key: string, currentlyUnlocked: boolean) => {
-    if (!getAuthHeaders) return;
-    setUnlockingKey(key);
-    try {
-      const headers = {
-        'Content-Type': 'application/json',
-        ...(await getAuthHeaders()),
-      };
-      const endpoint = currentlyUnlocked ? '/api/admin/lock-feature' : '/api/admin/unlock-feature';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ key }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Unlock operation failed');
-      const nextState = {
-        unlockedPlans: Array.isArray(data.unlockedPlans) ? data.unlockedPlans : [],
-        unlockedFeatures: Array.isArray(data.unlockedFeatures) ? data.unlockedFeatures : [],
-      };
-      setAdminUnlocks(nextState);
-      onUnlocksUpdated?.(data);
-      showBanner(`${currentlyUnlocked ? 'Locked' : 'Unlocked'} ${key} cleanly.`);
-    } catch (err: any) {
-      showBanner(err?.message || 'Failed to update admin unlock.', 'error');
-    } finally {
-      setUnlockingKey(null);
-    }
-  };
+  const effectiveActivePlan: PlanTier =
+    activePlan || adminUnlocks.unlockedPlans[0] || 'free';
 
-  const handleResetAllUnlocks = async () => {
-    if (!getAuthHeaders) return;
-    setUnlockingKey('reset_all');
+  const handleConfirmAdminPlanActivation = async (targetPlan: PlanTier) => {
+    setUnlockingKey(`plan:${targetPlan}`);
     try {
-      const headers = {
-        'Content-Type': 'application/json',
-        ...(await getAuthHeaders()),
-      };
-      const res = await fetch('/api/admin/reset-unlocks', {
-        method: 'POST',
-        headers,
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Reset unlocks failed');
-      setAdminUnlocks({ unlockedPlans: [], unlockedFeatures: [] });
-      onUnlocksUpdated?.(data);
-      showBanner('All Admin plans and premium features reset to LOCKED.');
+      if (onActivateAdminPlan) {
+        await onActivateAdminPlan(targetPlan, adminPlanInterval);
+        setAdminUnlocks({
+          unlockedPlans: targetPlan === 'free' ? [] : [targetPlan],
+          unlockedFeatures: [],
+        });
+        await loadAdminOverview();
+      } else if (getAuthHeaders) {
+        const headers = {
+          'Content-Type': 'application/json',
+          ...(await getAuthHeaders()),
+        };
+        const res = await fetch('/api/admin/activate-plan', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ plan: targetPlan, interval: adminPlanInterval, confirm: true }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || 'Plan activation failed');
+        setAdminUnlocks({
+          unlockedPlans: Array.isArray(data.unlockedPlans) ? data.unlockedPlans : [],
+          unlockedFeatures: Array.isArray(data.unlockedFeatures) ? data.unlockedFeatures : [],
+        });
+        onUnlocksUpdated?.(data);
+      }
+      setPendingPlanConfirm(null);
+      showBanner(
+        targetPlan === 'free'
+          ? 'All Admin paid plans locked cleanly (Free state active).'
+          : `Activated ${targetPlan.toUpperCase()} (${adminPlanInterval}). Only ${targetPlan.toUpperCase()} features are unlocked.`
+      );
     } catch (err: any) {
-      showBanner(err?.message || 'Failed to reset unlocks.', 'error');
+      showBanner(err?.message || 'Failed to update Admin active plan.', 'error');
     } finally {
       setUnlockingKey(null);
     }
@@ -503,28 +544,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {activeTab === 'system' && (
               <form onSubmit={handleSaveSystemConfig} className="p-4 sm:p-6 flex flex-col gap-5 sm:gap-6">
                 {persistenceDiag && !persistenceDiag.firestoreConnected && persistenceDiag.warning && (
-                  <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2.5">
-                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="space-y-1 min-w-0">
-                      <p className="font-semibold text-amber-100">
-                        Firestore Persistence Inactive ({persistenceDiag.isProduction ? 'Production Warning' : 'Local Runtime'})
-                      </p>
-                      <p className="text-[11px] text-amber-200/85 leading-relaxed">{persistenceDiag.warning}</p>
-                      {persistenceDiag.reason && (
-                        <p className="text-[10px] font-mono text-amber-300/90 break-words">
-                          Diagnostic: {persistenceDiag.reason}
+                  <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-500/35 text-xs text-amber-200 flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0">
+                        <p className="font-semibold text-amber-100">
+                          Firestore Persistence Inactive ({persistenceDiag.isProduction ? 'Production Warning' : 'Local Runtime'})
                         </p>
-                      )}
+                        <p className="text-[11px] text-amber-200/85 leading-relaxed">{persistenceDiag.warning}</p>
+                        {persistenceDiag.projectId && (
+                          <p className="text-[10px] font-mono text-amber-300/80 break-words">
+                            Target: project={persistenceDiag.projectId} · db={persistenceDiag.databaseId || '(default)'} · auth={persistenceDiag.credentialSource || 'none'}
+                          </p>
+                        )}
+                        {persistenceDiag.reason && (
+                          <p className="text-[10px] font-mono text-amber-300/95 break-words">
+                            Diagnostic: {persistenceDiag.reason}
+                          </p>
+                        )}
+                        {persistenceProbeResult && (
+                          <p className="text-[10px] font-mono text-amber-200/85 break-words">
+                            Probe: write={String(persistenceProbeResult.writeOk)} · read={String(persistenceProbeResult.readOk)} · delete={String(persistenceProbeResult.deleteOk)} ({persistenceProbeResult.latencyMs}ms)
+                          </p>
+                        )}
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleTestPersistence()}
+                      disabled={isTestingPersistence}
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-semibold text-amber-100 transition-colors disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isTestingPersistence ? 'animate-spin' : ''}`} />
+                      <span>{isTestingPersistence ? 'Testing...' : 'Test Read/Write'}</span>
+                    </button>
                   </div>
                 )}
 
                 {/* Live System Metrics Quick Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col min-w-0">
-                    <span className="text-[11px] text-slate-400 uppercase tracking-wider font-semibold">
-                      Persistence Mode
-                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400 uppercase tracking-wider font-semibold">
+                        Persistence Mode
+                      </span>
+                      {persistenceDiag?.firestoreConnected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleTestPersistence()}
+                          disabled={isTestingPersistence}
+                          title="Run live Firestore write/read/delete verification"
+                          className="text-[10px] text-emerald-300/90 hover:text-emerald-200 underline cursor-pointer disabled:opacity-50"
+                        >
+                          {isTestingPersistence ? 'Testing...' : 'Verify'}
+                        </button>
+                      )}
+                    </div>
                     <span
                       className={`text-xs font-bold flex items-center gap-1.5 mt-1 ${
                         persistenceDiag?.firestoreConnected ? 'text-emerald-400' : 'text-amber-400'
@@ -537,8 +612,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </span>
                     <span className="text-[10px] text-slate-500 mt-0.5 truncate" title={persistenceDiag?.reason || ''}>
                       {persistenceDiag?.firestoreConnected
-                        ? 'Cloud Admin SDK Active'
-                        : 'Set FIREBASE_SERVICE_ACCOUNT_JSON'}
+                        ? `Active (${persistenceDiag.credentialSource === 'service_account_json' ? 'Service Account' : 'Cloud ADC'})`
+                        : persistenceDiag?.credentialSource === 'application_default'
+                        ? `ADC Active · Check IAM/Tier (${persistenceDiag.failureCode ?? 'denied'})`
+                        : 'Configure ADC IAM or Service Account'}
                     </span>
                   </div>
                   <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col">
@@ -1063,63 +1140,103 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {/* TAB 3: DYNAMIC DATABASE PLANS & PRICING + ADMIN INDIVIDUAL UNLOCKS */}
+            {/* TAB 3: DYNAMIC DATABASE PLANS & ADMIN SINGLE-PLAN ACTIVATION */}
             {activeTab === 'plans' && (
               <div className="p-6 flex flex-col gap-6">
-                {/* Admin Individual Click-to-Unlock Controls */}
+                {/* Admin Single-Plan Activation Control */}
                 <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                        <Lock className="w-4 h-4 text-amber-400" />
-                        <span>Admin Individual Plan &amp; Feature Unlocks</span>
+                        <Lock className="w-4 h-4 text-emerald-400" />
+                        <span>Admin Single-Plan Activation Control</span>
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        All paid plans and premium features start locked. Click any individual item to unlock or lock it for free without creating fake payment records.
+                        All paid tiers start locked by default even for Admin. Select one plan and confirm to unlock only that plan&apos;s features while all other paid tiers stay locked.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={unlockingKey !== null}
-                      onClick={() => void handleResetAllUnlocks()}
-                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reset All to Locked</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={adminPlanInterval}
+                        onChange={(e) => setAdminPlanInterval(e.target.value as 'monthly' | 'yearly')}
+                        aria-label="Admin plan interval"
+                        className="bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs text-white"
+                      >
+                        <option value="monthly">Monthly</option>
+                        <option value="yearly">Yearly</option>
+                      </select>
+                      {effectiveActivePlan !== 'free' && (
+                        <button
+                          type="button"
+                          disabled={unlockingKey !== null}
+                          onClick={() => setPendingPlanConfirm('free')}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/35 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Deactivate to Free</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {pendingPlanConfirm !== null && (
+                    <div className="p-3.5 rounded-xl bg-indigo-950/60 border border-indigo-500/50 flex flex-wrap items-center justify-between gap-3">
+                      <span className="text-xs text-indigo-100">
+                        {pendingPlanConfirm === 'free'
+                          ? 'Confirm locking all paid plans and returning Admin to the Free tier?'
+                          : `Confirm activating ${pendingPlanConfirm.toUpperCase()} (${adminPlanInterval})? Only ${pendingPlanConfirm.toUpperCase()} features will unlock; all other paid plans stay locked.`}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPendingPlanConfirm(null)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={unlockingKey !== null}
+                          onClick={() => void handleConfirmAdminPlanActivation(pendingPlanConfirm)}
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                        >
+                          {unlockingKey !== null ? 'Updating...' : 'Confirm Activation'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <p className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider mb-2">
-                      Subscription Plans ({adminUnlocks.unlockedPlans.length} / {PAID_PLAN_TIERS.length} unlocked)
+                      Subscription Tiers (Active: {effectiveActivePlan.toUpperCase()})
                     </p>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                       {PAID_PLAN_TIERS.map((tier) => {
                         const key = planLockKey(tier);
-                        const unlocked = adminUnlocks.unlockedPlans.includes(tier);
-                        const busy = unlockingKey === key || unlockingKey === 'reset_all';
+                        const isSelectedActive = effectiveActivePlan === tier;
+                        const busy = unlockingKey === key;
                         return (
                           <button
                             key={key}
                             type="button"
-                            disabled={busy}
-                            onClick={() => void handleToggleAdminUnlock(key, unlocked)}
-                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
-                              unlocked
-                                ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-100'
-                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            disabled={busy || isSelectedActive}
+                            onClick={() => setPendingPlanConfirm(tier)}
+                            className={`p-3 rounded-xl border text-left transition-all disabled:opacity-75 ${
+                              isSelectedActive
+                                ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-100 cursor-default'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-indigo-500/50 cursor-pointer'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1">
                               <span className="text-xs font-bold uppercase">{tier}</span>
-                              {unlocked ? (
+                              {isSelectedActive ? (
                                 <Unlock className="w-3.5 h-3.5 text-emerald-400" />
                               ) : (
                                 <Lock className="w-3.5 h-3.5 text-slate-500" />
                               )}
                             </div>
                             <span className="text-[10px] block mt-1 text-slate-400">
-                              {busy ? 'Updating...' : unlocked ? 'Unlocked (Click to Lock)' : 'Locked (Click to Unlock)'}
+                              {busy ? 'Activating...' : isSelectedActive ? 'Active Plan' : 'Locked — Select to Activate'}
                             </span>
                           </button>
                         );
@@ -1129,22 +1246,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   <div>
                     <p className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider mb-2">
-                      Premium Features ({adminUnlocks.unlockedFeatures.length} / {Object.keys(PREMIUM_FEATURE_DEFINITIONS).length} unlocked)
+                      Feature Entitlements for {effectiveActivePlan.toUpperCase()}
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                       {Object.values(PREMIUM_FEATURE_DEFINITIONS).map((def) => {
-                        const unlocked = adminUnlocks.unlockedFeatures.includes(def.key);
-                        const busy = unlockingKey === def.key || unlockingKey === 'reset_all';
+                        const unlocked = isFeatureUnlockedForCaller({
+                          featureId: def.id as PremiumFeatureId,
+                          isAdmin: true,
+                          currentPlan: effectiveActivePlan,
+                          unlockedFeatures: adminUnlocks.unlockedFeatures,
+                        });
                         return (
-                          <button
+                          <div
                             key={def.key}
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleToggleAdminUnlock(def.key, unlocked)}
-                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 ${
+                            className={`p-3 rounded-xl border text-left ${
                               unlocked
-                                ? 'bg-emerald-950/40 border-emerald-500/45 text-emerald-100'
-                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                                ? 'bg-emerald-950/35 border-emerald-500/40 text-emerald-100'
+                                : 'bg-slate-900 border-slate-800 text-slate-400'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1.5">
@@ -1156,9 +1274,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               )}
                             </div>
                             <span className="text-[10px] block mt-1 text-slate-400">
-                              {busy ? 'Updating...' : unlocked ? 'Unlocked Free' : 'Locked — Click to Unlock'}
+                              {unlocked
+                                ? `Unlocked by ${effectiveActivePlan.toUpperCase()}`
+                                : `Locked (Requires ${def.minimumNormalPlan.toUpperCase()})`}
                             </span>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>

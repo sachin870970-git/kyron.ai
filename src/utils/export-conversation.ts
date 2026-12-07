@@ -1,4 +1,4 @@
-import { ChatSession } from '../types';
+import { ChatSession } from '../types/index.ts';
 
 function safeFileName(title: string): string {
   return (title || 'kyron-chat')

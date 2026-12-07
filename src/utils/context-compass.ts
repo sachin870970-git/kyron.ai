@@ -1,4 +1,4 @@
-import { AIMode, ContextCompassState, Message } from '../types';
+import { AIMode, ContextCompassState, Message } from '../types/index.ts';
 
 const TASK_LABELS: Record<AIMode, string> = {
   immediate: 'Rapid Q&A & Direct Execution',

@@ -1,4 +1,4 @@
-import { WatermarkConfig } from '../types';
+import { WatermarkConfig } from '../types/index.ts';
 
 export const DEFAULT_WATERMARK_CONFIG: WatermarkConfig = {
   enabled: true,

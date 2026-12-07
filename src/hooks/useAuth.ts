@@ -8,6 +8,9 @@ import {
   syncFirebaseUserProfileToFirestore,
   sendOwnerVerificationEmail,
 } from '../lib/firebase';
+import { parseOtpSendResponse, parseOtpVerifyResponse } from '../utils/otp-response';
+
+export { parseOtpSendResponse, parseOtpVerifyResponse };
 
 const STORAGE_KEY_AUTH_USER = 'ultimate_ai_auth_user_v3';
 const STORAGE_KEY_AUTH_SESSIONS = 'ultimate_ai_auth_sessions_v2';
@@ -18,6 +21,21 @@ export interface SendOtpResult {
   expiresInSeconds: number;
   resendCooldownSeconds: number;
   provider: string;
+}
+
+export interface OtpProviderStatusResult {
+  configured: boolean;
+  provider: string | null;
+  smtpConfigured?: boolean;
+  resendFallbackConfigured?: boolean;
+  tlsEnforced?: boolean;
+  fromDomain?: string | null;
+  testingMode?: boolean;
+  senderPermittedForAllRecipients?: boolean;
+  providerMode?: string | null;
+  missingEnvVars: string[];
+  sessionSecretConfigured?: boolean;
+  warnings?: string[];
 }
 
 export const DEFAULT_USER: UserAccount = {
@@ -86,9 +104,11 @@ export function useAuth() {
     return DEFAULT_USER;
   });
 
+  const [isAuthInitializing, setIsAuthInitializing] = useState(true);
   const [isFirebaseSignedIn, setIsFirebaseSignedIn] = useState(false);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [ownerVerificationRequired, setOwnerVerificationRequired] = useState(false);
+  const [needsDisplayNameSetup, setNeedsDisplayNameSetup] = useState(false);
 
   const [activeSessions, setActiveSessions] = useState<AuthSession[]>(() => {
     try {
@@ -122,6 +142,7 @@ export function useAuth() {
       const res = await fetch('/api/auth/session', {
         headers,
         credentials: 'same-origin',
+        cache: 'no-store',
       });
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (!res.ok || !contentType.includes('application/json')) return null;
@@ -146,7 +167,23 @@ export function useAuth() {
         }));
         return data.user;
       }
+      // Server explicitly confirmed no valid session exists: clear stale OTP/Firebase auth state
       setOwnerVerificationRequired(false);
+      try {
+        localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+      } catch {}
+      setUser((prev) => {
+        if (prev.authMethod === 'guest' && prev.isAuthenticated) {
+          return prev;
+        }
+        return {
+          ...DEFAULT_USER,
+          isAuthenticated: false,
+          authMethod: 'guest',
+          role: 'user',
+          sessionToken: undefined,
+        };
+      });
       return null;
     } catch {
       return null;
@@ -155,53 +192,52 @@ export function useAuth() {
 
   // Subscribe to real Firebase Auth state + resolve owner Admin strictly via server
   useEffect(() => {
+    let active = true;
     const unsubscribe = subscribeFirebaseAuth(async (fbUser) => {
-      if (fbUser) {
-        setIsFirebaseSignedIn(true);
-        setIsEmailVerified(Boolean(fbUser.emailVerified));
-        try {
-          localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
-        } catch {}
-        const email = fbUser.email || '';
-        const token = await getFreshIdToken(false).catch(() => null);
+      try {
+        if (fbUser) {
+          setIsFirebaseSignedIn(true);
+          setIsEmailVerified(Boolean(fbUser.emailVerified));
+          try {
+            localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
+          } catch {}
+          const email = fbUser.email || '';
+          const token = await getFreshIdToken(false).catch(() => null);
 
-        setUser((prev) => ({
-          ...prev,
-          id: fbUser.uid,
-          name: fbUser.displayName || email.split('@')[0] || 'KYRON User',
-          email,
-          avatar: fbUser.photoURL || '',
-          role: 'user', // Always default to 'user'; server /api/auth/session confirms owner Admin
-          isAuthenticated: true,
-          authMethod: 'firebase',
-          lastLoginAt: Date.now(),
-          sessionToken: token || undefined,
-        }));
+          setUser((prev) => ({
+            ...prev,
+            id: fbUser.uid,
+            name: fbUser.displayName || email.split('@')[0] || 'KYRON User',
+            email,
+            avatar: fbUser.photoURL || '',
+            role: 'user', // Always default to 'user'; server /api/auth/session confirms owner Admin
+            isAuthenticated: true,
+            authMethod: 'firebase',
+            lastLoginAt: Date.now(),
+            sessionToken: token || undefined,
+          }));
 
-        if (token) {
-          void syncSessionFromServer(token);
-        }
-        void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
-      } else {
-        setIsFirebaseSignedIn(false);
-        setIsEmailVerified(false);
-        setOwnerVerificationRequired(false);
-        const otpToken = readStoredOtpToken();
-        if (otpToken) {
-          void syncSessionFromServer(otpToken).then((serverUser) => {
-            if (!serverUser) {
-              try {
-                localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
-              } catch {}
-            }
-          });
+          if (token) {
+            await syncSessionFromServer(token);
+          }
+          void syncFirebaseUserProfileToFirestore(fbUser).catch(() => {});
         } else {
-          // Verify if cookie session exists on server
-          void syncSessionFromServer(null);
+          setIsFirebaseSignedIn(false);
+          setIsEmailVerified(false);
+          setOwnerVerificationRequired(false);
+          const otpToken = readStoredOtpToken();
+          await syncSessionFromServer(otpToken);
+        }
+      } finally {
+        if (active) {
+          setIsAuthInitializing(false);
         }
       }
     });
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [syncSessionFromServer]);
 
   useEffect(() => {
@@ -225,6 +261,7 @@ export function useAuth() {
     } catch {}
     setIsFirebaseSignedIn(true);
     setIsEmailVerified(Boolean(fbUser.emailVerified));
+    setNeedsDisplayNameSetup(false);
 
     const serverUser = await syncSessionFromServer(token);
     const isServerAdmin = Boolean(
@@ -251,50 +288,106 @@ export function useAuth() {
     return updatedUser;
   }, [user, syncSessionFromServer]);
 
+  const getEmailOtpStatus = useCallback(async (): Promise<OtpProviderStatusResult | null> => {
+    try {
+      const res = await fetch('/api/auth/otp/status', {
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !contentType.includes('application/json')) return null;
+      const data = await res.json();
+      if (!data || typeof data.configured !== 'boolean') return null;
+      return {
+        configured: Boolean(data.configured),
+        provider: typeof data.provider === 'string' ? data.provider : null,
+        smtpConfigured: Boolean(data.smtpConfigured),
+        resendFallbackConfigured: Boolean(data.resendFallbackConfigured),
+        tlsEnforced: Boolean(data.tlsEnforced),
+        fromDomain: typeof data.fromDomain === 'string' ? data.fromDomain : null,
+        testingMode: Boolean(data.testingMode),
+        senderPermittedForAllRecipients:
+          typeof data.senderPermittedForAllRecipients === 'boolean'
+            ? data.senderPermittedForAllRecipients
+            : undefined,
+        providerMode: typeof data.providerMode === 'string' ? data.providerMode : null,
+        missingEnvVars: Array.isArray(data.missingEnvVars) ? data.missingEnvVars : [],
+        sessionSecretConfigured: Boolean(data.sessionSecretConfigured),
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
   const sendEmailOtp = useCallback(async (email: string): Promise<SendOtpResult> => {
     const trimmed = email.trim().toLowerCase();
-    const res = await fetch('/api/auth/otp/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ email: trimmed }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.success) {
-      const err: any = new Error(data?.error || 'Unable to send verification code.');
-      err.code = data?.code;
-      err.retryAfterSeconds = data?.retryAfterSeconds;
-      err.missingEnvVars = data?.missingEnvVars;
+    let res: Response;
+    try {
+      res = await fetch('/api/auth/otp/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({ email: trimmed }),
+      });
+    } catch {
+      const err: any = new Error(
+        'Network error while reaching the verification server. Check your connection and try again, or use Continue with Google.'
+      );
+      err.code = 'OTP_NETWORK_ERROR';
       throw err;
     }
-    return {
-      email: data.email || trimmed,
-      expiresInSeconds: Number(data.expiresInSeconds) || 300,
-      resendCooldownSeconds: Number(data.resendCooldownSeconds) || 60,
-      provider: String(data.provider || 'email'),
-    };
+
+    const rawText = await res.text().catch(() => '');
+    return parseOtpSendResponse({
+      ok: res.ok,
+      status: res.status,
+      contentType: res.headers.get('content-type') || '',
+      redirected: res.redirected,
+      rawText,
+      fallbackEmail: trimmed,
+    });
   }, []);
 
   const verifyEmailOtp = useCallback(
     async (email: string, code: string, name?: string): Promise<UserAccount> => {
-      const res = await fetch('/api/auth/otp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          code: code.trim(),
-          name: name?.trim() || undefined,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success || !data?.user || !data?.sessionToken) {
-        const err: any = new Error(data?.error || 'Verification failed.');
-        err.code = data?.code;
-        err.attemptsRemaining = data?.attemptsRemaining;
-        err.retryAfterSeconds = data?.retryAfterSeconds;
+      let res: Response;
+      try {
+        res = await fetch('/api/auth/otp/verify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: JSON.stringify({
+            email: email.trim().toLowerCase(),
+            code: code.trim(),
+            name: name?.trim() || undefined,
+          }),
+        });
+      } catch {
+        const err: any = new Error(
+          'Network error while verifying your code. Please check your connection and try again.'
+        );
+        err.code = 'OTP_NETWORK_ERROR';
         throw err;
       }
+
+      const rawText = await res.text().catch(() => '');
+      const data = parseOtpVerifyResponse({
+        ok: res.ok,
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        redirected: res.redirected,
+        rawText,
+      });
 
       try {
         localStorage.setItem(STORAGE_KEY_OTP_TOKEN, data.sessionToken);
@@ -313,13 +406,57 @@ export function useAuth() {
         lastLoginAt: Date.now(),
         sessionToken: data.sessionToken,
       };
+      setIsEmailVerified(true);
+      setNeedsDisplayNameSetup(Boolean(data.needsDisplayName && !name?.trim()));
       setUser(updatedUser);
+      try {
+        localStorage.setItem(STORAGE_KEY_AUTH_USER, JSON.stringify(updatedUser));
+      } catch {}
       return updatedUser;
     },
     [user]
   );
 
+  const saveDisplayName = useCallback(
+    async (displayName: string) => {
+      const cleanName = displayName.trim().slice(0, 80);
+      if (!cleanName) return;
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch('/api/auth/profile', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({ displayName: cleanName }),
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          if (typeof data?.sessionToken === 'string' && data.sessionToken.startsWith('kyron_otp_v1.')) {
+            try {
+              localStorage.setItem(STORAGE_KEY_OTP_TOKEN, data.sessionToken);
+            } catch {}
+          }
+        }
+      } catch {}
+      setNeedsDisplayNameSetup(false);
+      setUser((prev) => ({
+        ...prev,
+        name: cleanName,
+      }));
+    },
+    [getAuthHeaders]
+  );
+
+  const dismissDisplayNameSetup = useCallback(() => {
+    setNeedsDisplayNameSetup(false);
+  }, []);
+
   const guestLogin = useCallback(() => {
+    setNeedsDisplayNameSetup(false);
     try {
       localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
     } catch {}
@@ -340,6 +477,7 @@ export function useAuth() {
   }, []);
 
   const logout = useCallback(async () => {
+    setNeedsDisplayNameSetup(false);
     try {
       localStorage.removeItem(STORAGE_KEY_OTP_TOKEN);
     } catch {}
@@ -407,18 +545,28 @@ export function useAuth() {
     setActiveSessions((prev) => prev.filter((s) => s.isCurrent));
   }, []);
 
+  const isAccountAuthenticated = Boolean(
+    user.isAuthenticated && (isFirebaseSignedIn || user.authMethod === 'email_otp')
+  );
+
   return {
     user,
+    isAuthInitializing,
     isFirebaseSignedIn,
     isEmailVerified,
     ownerVerificationRequired,
-    isVerifiedAccount: isFirebaseSignedIn || user.authMethod === 'email_otp',
+    isVerifiedAccount: isAccountAuthenticated,
+    isAccountAuthenticated,
+    needsDisplayNameSetup,
     activeSessions,
     getAuthHeaders,
     syncSessionFromServer,
     loginWithGoogle,
+    getEmailOtpStatus,
     sendEmailOtp,
     verifyEmailOtp,
+    saveDisplayName,
+    dismissDisplayNameSetup,
     resendVerificationEmail,
     guestLogin,
     logout,

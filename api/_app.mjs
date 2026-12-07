@@ -1736,8 +1736,9 @@ function verifyOtpSessionToken(token) {
 }
 
 // src/lib/firebase-admin.ts
-var FIREBASE_PROJECT_ID = firebase_applet_config_default.projectId;
-var FIRESTORE_DATABASE_ID = firebase_applet_config_default.firestoreDatabaseId;
+var CONFIGURED_FIREBASE_PROJECT_ID = firebase_applet_config_default.projectId;
+var FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID?.trim() || firebase_applet_config_default.projectId;
+var FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID?.trim() || firebase_applet_config_default.firestoreDatabaseId || "(default)";
 var AUTH_SESSION_COOKIE_NAME = "kyron_auth_session";
 var adminApp = null;
 var adminDb = null;
@@ -1745,8 +1746,10 @@ var adminAuth = null;
 var firestoreAvailable = null;
 var firestoreRetryAfterMs = 0;
 var credentialSource = "none";
+var effectiveProjectId = FIREBASE_PROJECT_ID;
 var lastInitError = null;
 var lastFirestoreFailureReason = null;
+var lastFirestoreFailureCode = null;
 var cachedCerts = {};
 var certsExpireAt = 0;
 var AUTHORIZED_OWNER_EMAIL = "kumarsachin870970@gmail.com";
@@ -1767,6 +1770,11 @@ async function checkIsOwnerAdmin(params) {
   }
   return true;
 }
+function isPlaceholderServiceAccountValue(raw) {
+  if (!raw || !raw.trim()) return true;
+  const trimmed = raw.trim();
+  return /^MY_|^YOUR_|^REPLACE_|^PLACEHOLDER/i.test(trimmed);
+}
 function parseServiceAccountFromEnv(raw) {
   const trimmed = raw.trim();
   let jsonText = trimmed;
@@ -1785,24 +1793,39 @@ function parseServiceAccountFromEnv(raw) {
   }
   return parsed;
 }
+function sanitizeFirestoreDiagnosticMessage(raw) {
+  const str = raw instanceof Error ? raw.message : String(raw || "Unknown Firestore error");
+  return str.replace(/ya29\.[a-zA-Z0-9_\-.]+/g, "[redacted-token]").replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, "[redacted-key]").slice(0, 320);
+}
+function isFirestoreConnectivityError(err) {
+  const anyErr = err;
+  const code = typeof anyErr?.code === "number" || typeof anyErr?.code === "string" ? anyErr.code : null;
+  const msg = sanitizeFirestoreDiagnosticMessage(err);
+  const upper = msg.toUpperCase();
+  const isUnavailable = code === 7 || code === 16 || code === 5 || code === 14 || code === 4 || code === "permission-denied" || code === "unauthenticated" || code === "unavailable" || code === "not-found" || msg.includes("Could not load the default credentials") || msg.includes("default credentials") || msg.includes("Getting metadata from plugin failed") || msg.includes("Could not refresh access token") || msg.includes("MetadataLookup") || msg.includes("Unable to detect a Project Id") || msg.includes("probe timeout") || upper.includes("PERMISSION_DENIED") || upper.includes("UNAUTHENTICATED") || upper.includes("DEADLINE_EXCEEDED");
+  return { isUnavailable, code, message: msg };
+}
 function initAdminApp() {
   if (adminApp) return adminApp;
   const existing = getApps();
   if (existing.length > 0) {
     adminApp = existing[0];
+    effectiveProjectId = adminApp.options.projectId || FIREBASE_PROJECT_ID;
     if (credentialSource === "none") {
-      credentialSource = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ? "service_account_json" : "application_default";
+      credentialSource = !isPlaceholderServiceAccountValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON) ? "service_account_json" : "application_default";
     }
     return adminApp;
   }
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (serviceAccountJson && serviceAccountJson.trim()) {
+  if (!isPlaceholderServiceAccountValue(serviceAccountJson)) {
     try {
       const parsed = parseServiceAccountFromEnv(serviceAccountJson);
+      const targetProjectId = parsed.project_id || FIREBASE_PROJECT_ID;
       adminApp = initializeApp({
         credential: cert(parsed),
-        projectId: parsed.project_id || FIREBASE_PROJECT_ID
+        projectId: targetProjectId
       });
+      effectiveProjectId = targetProjectId;
       credentialSource = "service_account_json";
       lastInitError = null;
       return adminApp;
@@ -1816,9 +1839,11 @@ function initAdminApp() {
       credential: applicationDefault(),
       projectId: FIREBASE_PROJECT_ID
     });
+    effectiveProjectId = FIREBASE_PROJECT_ID;
     credentialSource = "application_default";
   } catch (err) {
     credentialSource = "none";
+    effectiveProjectId = FIREBASE_PROJECT_ID;
     if (!lastInitError) {
       lastInitError = err?.message || "Missing Firebase Admin credentials";
     }
@@ -1832,13 +1857,13 @@ function getAdminFirestore() {
   try {
     const app2 = initAdminApp();
     if (!adminDb) {
-      adminDb = getFirestore(app2, FIRESTORE_DATABASE_ID);
+      adminDb = FIRESTORE_DATABASE_ID && FIRESTORE_DATABASE_ID !== "(default)" ? getFirestore(app2, FIRESTORE_DATABASE_ID) : getFirestore(app2);
       adminDb.settings({ ignoreUndefinedProperties: true });
     }
     return adminDb;
   } catch (err) {
-    lastInitError = err?.message || "Firestore init skipped";
-    console.warn("[Firebase Admin] Firestore initialization skipped:", err.message);
+    lastInitError = sanitizeFirestoreDiagnosticMessage(err);
+    console.warn("[Firebase Admin] Firestore initialization skipped:", lastInitError);
     return null;
   }
 }
@@ -1861,23 +1886,36 @@ function isFirestoreMarkedUnavailable() {
   }
   return true;
 }
-function markFirestoreAvailability(ok, reason) {
+function resetFirestoreAvailabilityForProbe() {
+  firestoreAvailable = null;
+  firestoreRetryAfterMs = 0;
+}
+function markFirestoreAvailability(ok, reason, code) {
   firestoreAvailable = ok;
   if (ok) {
     firestoreRetryAfterMs = 0;
     lastFirestoreFailureReason = null;
+    lastFirestoreFailureCode = null;
   } else {
     firestoreRetryAfterMs = Date.now() + 2e4;
-    if (reason) lastFirestoreFailureReason = reason;
+    if (reason) lastFirestoreFailureReason = sanitizeFirestoreDiagnosticMessage(reason);
+    if (code !== void 0) lastFirestoreFailureCode = code;
   }
 }
 function getFirebaseAdminDiagnosticState() {
   return {
     firestoreAvailable,
     credentialSource,
-    hasServiceAccountEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()),
+    hasServiceAccountEnv: !isPlaceholderServiceAccountValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+    configuredProjectId: CONFIGURED_FIREBASE_PROJECT_ID,
+    effectiveProjectId,
+    runtimeProjectId: process.env.GOOGLE_CLOUD_PROJECT?.trim() || process.env.GCLOUD_PROJECT?.trim() || null,
+    databaseId: FIRESTORE_DATABASE_ID,
+    isCloudRun: Boolean(process.env.K_SERVICE),
+    cloudRunService: process.env.K_SERVICE || null,
     lastInitError,
-    lastFirestoreFailureReason
+    lastFirestoreFailureReason,
+    lastFirestoreFailureCode
   };
 }
 async function fetchGooglePublicCerts() {
@@ -2190,7 +2228,11 @@ async function readChallenge(emailHash) {
           return rec;
         }
       }
-    } catch {
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
   return null;
@@ -2203,7 +2245,11 @@ async function writeChallenge(record) {
       if (db) {
         await db.collection("otp_challenges").doc(record.emailHash).set(record);
       }
-    } catch {
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
 }
@@ -2215,7 +2261,11 @@ async function deleteChallenge(emailHash) {
       if (db) {
         await db.collection("otp_challenges").doc(emailHash).delete();
       }
-    } catch {
+    } catch (err) {
+      const info = isFirestoreConnectivityError(err);
+      if (info.isUnavailable) {
+        markFirestoreAvailability(false, info.message, info.code);
+      }
     }
   }
 }
@@ -2794,7 +2844,7 @@ var memVoiceProviders = /* @__PURE__ */ new Map();
 var memVoiceHistory = [];
 var memAdminUnlocks = /* @__PURE__ */ new Map();
 var memDailyUsage = /* @__PURE__ */ new Map();
-var loggedFallbackWarning = false;
+var loggedFallbackKey = "";
 async function withFirestore(op, fallback) {
   if (isFirestoreMarkedUnavailable()) {
     return fallback();
@@ -2806,15 +2856,18 @@ async function withFirestore(op, fallback) {
   try {
     const result = await op(db);
     markFirestoreAvailability(true);
+    loggedFallbackKey = "";
     return result;
   } catch (err) {
-    const msg = err?.message || String(err);
-    if (msg.includes("Could not load the default credentials") || msg.includes("default credentials") || msg.includes("Getting metadata from plugin failed") || msg.includes("Could not refresh access token") || msg.includes("MetadataLookup") || msg.includes("UNAUTHENTICATED") || msg.includes("PERMISSION_DENIED") || msg.includes("Unable to detect a Project Id")) {
-      markFirestoreAvailability(false, msg);
-      if (!loggedFallbackWarning) {
-        loggedFallbackWarning = true;
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+      const diag = getFirebaseAdminDiagnosticState();
+      const logKey = `${diag.credentialSource}|${info.code}|${info.message}`;
+      if (loggedFallbackKey !== logKey) {
+        loggedFallbackKey = logKey;
         console.warn(
-          "[DB Repository] Firebase Admin credentials unavailable in this runtime; running local volatile mirror until FIREBASE_SERVICE_ACCOUNT_JSON is set."
+          `[DB Repository] Firestore fallback activated (source=${diag.credentialSource}, project=${diag.effectiveProjectId}, db=${diag.databaseId}, code=${info.code ?? "unknown"}): ${info.message}`
         );
       }
       return fallback();
@@ -2824,21 +2877,44 @@ async function withFirestore(op, fallback) {
 }
 function buildPersistenceDiagnostics() {
   const adminDiag = getFirebaseAdminDiagnosticState();
-  const isProduction = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+  const isCloudRun = adminDiag.isCloudRun;
+  const isProduction = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL) || isCloudRun;
   const firestoreConnected = adminDiag.firestoreAvailable === true && !isFirestoreMarkedUnavailable() && Boolean(getAdminFirestore());
-  const reason = firestoreConnected ? adminDiag.credentialSource === "service_account_json" ? "Connected to Cloud Firestore via FIREBASE_SERVICE_ACCOUNT_JSON." : "Connected to Cloud Firestore via Application Default Credentials." : adminDiag.lastInitError ? adminDiag.lastInitError : adminDiag.lastFirestoreFailureReason ? "Firestore Admin credentials unavailable or lacking database permissions in this runtime." : !adminDiag.hasServiceAccountEnv ? "FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not configured." : "Firestore connection check has not succeeded yet.";
-  const warning = !firestoreConnected ? isProduction ? "Running in temporary memory fallback mode in production. Set a valid FIREBASE_SERVICE_ACCOUNT_JSON server environment variable to persist subscriptions, orders, credits, and voice history across serverless invocations." : "Running in temporary local memory fallback mode. Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Cloud Firestore persistence." : void 0;
+  const isPermissionDenied = adminDiag.lastFirestoreFailureCode === 7 || adminDiag.lastFirestoreFailureCode === "permission-denied" || Boolean(adminDiag.lastFirestoreFailureReason?.toUpperCase().includes("PERMISSION_DENIED"));
+  const reason = firestoreConnected ? adminDiag.credentialSource === "service_account_json" ? `Connected to Cloud Firestore (${adminDiag.databaseId}) in project ${adminDiag.effectiveProjectId} via FIREBASE_SERVICE_ACCOUNT_JSON.` : `Connected to Cloud Firestore (${adminDiag.databaseId}) in project ${adminDiag.effectiveProjectId} via Application Default Credentials.` : adminDiag.lastInitError ? adminDiag.lastInitError : adminDiag.lastFirestoreFailureReason ? `Firestore error (${adminDiag.credentialSource}, project=${adminDiag.effectiveProjectId}, db=${adminDiag.databaseId}): ${adminDiag.lastFirestoreFailureReason}` : !adminDiag.hasServiceAccountEnv && adminDiag.credentialSource === "none" ? "FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not configured and Application Default Credentials are unavailable." : "Firestore connection check has not succeeded yet.";
+  let warning;
+  if (!firestoreConnected) {
+    if (isPermissionDenied && adminDiag.credentialSource === "application_default") {
+      warning = `Running in temporary memory fallback mode. Application Default Credentials reached Firestore (project "${adminDiag.effectiveProjectId}", database "${adminDiag.databaseId}"), but received PERMISSION_DENIED. Verify the Firebase project has been upgraded from Google-hosted Starter Tier (if applicable) in Google Cloud Console, that Cloud Firestore API (firestore.googleapis.com) is enabled, and that the runtime service account holds Cloud Datastore User (roles/datastore.user) without restrictive IAM conditions\u2014or configure FIREBASE_SERVICE_ACCOUNT_JSON for a user-owned project.`;
+    } else if (isProduction) {
+      warning = "Running in temporary memory fallback mode in production. Set a valid FIREBASE_SERVICE_ACCOUNT_JSON server environment variable (or grant Cloud Datastore User IAM to the runtime ADC service account) to persist subscriptions, orders, credits, and voice history across restarts.";
+    } else {
+      warning = "Running in temporary local memory fallback mode. Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Cloud Firestore persistence.";
+    }
+  }
   return {
     mode: firestoreConnected ? "firestore" : "memory_fallback",
     firestoreConnected,
     hasServiceAccountEnv: adminDiag.hasServiceAccountEnv,
     credentialSource: adminDiag.credentialSource,
     isProduction,
+    isCloudRun,
+    projectId: adminDiag.effectiveProjectId,
+    configuredProjectId: adminDiag.configuredProjectId,
+    runtimeProjectId: adminDiag.runtimeProjectId,
+    databaseId: adminDiag.databaseId,
+    failureCode: adminDiag.lastFirestoreFailureCode,
     reason,
     warning
   };
 }
-async function getPersistenceDiagnosticsAsync() {
+function getPersistenceDiagnostics() {
+  return buildPersistenceDiagnostics();
+}
+async function getPersistenceDiagnosticsAsync(forceProbe = false) {
+  if (forceProbe) {
+    resetFirestoreAvailabilityForProbe();
+  }
   const adminDiag = getFirebaseAdminDiagnosticState();
   if (adminDiag.firestoreAvailable === null && !isFirestoreMarkedUnavailable()) {
     const db = getAdminFirestore();
@@ -2848,19 +2924,112 @@ async function getPersistenceDiagnosticsAsync() {
         await Promise.race([
           db.collection("subscription_plans").limit(1).get(),
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("Could not load the default credentials (probe timeout)")), 2500);
+            timer = setTimeout(
+              () => reject(new Error("Could not load the default credentials (probe timeout)")),
+              2500
+            );
           })
         ]);
         markFirestoreAvailability(true);
       } catch (err) {
-        const msg = err?.message || String(err);
-        markFirestoreAvailability(false, msg);
+        const info = isFirestoreConnectivityError(err);
+        markFirestoreAvailability(false, info.message, info.code);
       } finally {
         if (timer) clearTimeout(timer);
       }
     }
   }
   return buildPersistenceDiagnostics();
+}
+async function verifyFirestoreReadWritePersistence() {
+  const startedAt = Date.now();
+  resetFirestoreAvailabilityForProbe();
+  const db = getAdminFirestore();
+  const diag = getFirebaseAdminDiagnosticState();
+  if (!db) {
+    return {
+      ok: false,
+      mode: "memory_fallback",
+      readOk: false,
+      writeOk: false,
+      deleteOk: false,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: null,
+      errorMessage: diag.lastInitError || "Firestore client unavailable.",
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const probeId = `persistence_probe_${Date.now()}_${crypto4.randomBytes(4).toString("hex")}`;
+  const probeRef = db.collection("_kyron_diagnostics").doc(probeId);
+  let writeOk = false;
+  let readOk = false;
+  let deleteOk = false;
+  let timer;
+  try {
+    await Promise.race([
+      (async () => {
+        await probeRef.set({
+          probeId,
+          nonce: probeId,
+          projectId: diag.effectiveProjectId,
+          databaseId: diag.databaseId,
+          createdAt: Timestamp.now()
+        });
+        writeOk = true;
+        const snap = await probeRef.get();
+        const data = snap.exists ? snap.data() : null;
+        readOk = Boolean(snap.exists && data?.nonce === probeId);
+        await probeRef.delete();
+        deleteOk = true;
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Firestore persistence probe timeout")), 4e3);
+      })
+    ]);
+    const ok = writeOk && readOk;
+    if (ok) {
+      markFirestoreAvailability(true);
+    }
+    return {
+      ok,
+      mode: ok ? "firestore" : "memory_fallback",
+      readOk,
+      writeOk,
+      deleteOk,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: null,
+      errorMessage: ok ? null : "Probe write/read mismatch.",
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  } catch (err) {
+    const info = isFirestoreConnectivityError(err);
+    markFirestoreAvailability(false, info.message, info.code);
+    if (writeOk && !deleteOk) {
+      await probeRef.delete().catch(() => void 0);
+    }
+    return {
+      ok: false,
+      mode: "memory_fallback",
+      readOk,
+      writeOk,
+      deleteOk,
+      latencyMs: Date.now() - startedAt,
+      projectId: diag.effectiveProjectId,
+      databaseId: diag.databaseId,
+      credentialSource: diag.credentialSource,
+      errorCode: info.code,
+      errorMessage: info.message,
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 async function getPlanCatalog() {
   return withFirestore(
@@ -7260,9 +7429,9 @@ async function recordToolAudit(entry) {
         await db.collection("agent_audit_logs").doc(fullEntry.auditId).set(JSON.parse(JSON.stringify(fullEntry)));
         markFirestoreAvailability(true);
       } catch (err) {
-        const msg = err?.message || String(err);
-        if (msg.includes("Could not load the default credentials") || msg.includes("UNAUTHENTICATED") || msg.includes("PERMISSION_DENIED") || msg.includes("Unable to detect a Project Id")) {
-          markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
         }
       }
     }
@@ -7395,7 +7564,10 @@ async function getUserMemorySettings(userId) {
           return structuredClone(loaded);
         }
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7435,7 +7607,10 @@ async function saveUserMemorySettings(userId, updates) {
         );
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7459,7 +7634,10 @@ async function recordMemoryActivity(userId, action, summary, memoryId) {
         await db.collection(COLLECTION_ACTIVITY).doc(entry.id).set(entry);
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7478,7 +7656,10 @@ async function listMemoryActivity(userId, limit = 20) {
     memActivityByUser.set(userId, items);
     return items.slice(0, limit);
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
     return memList.slice(0, limit);
   }
 }
@@ -7501,7 +7682,10 @@ async function hydrateUserMemoriesFromFirestore(userId) {
       }
     }
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
   }
   return Array.from(localMap.values());
 }
@@ -7548,7 +7732,10 @@ async function pruneExpiredFromFirestore(memoryIds) {
     await batch.commit();
     markFirestoreAvailability(true);
   } catch (err) {
-    markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
+    }
   }
 }
 async function getMemoryRecordById(userId, memoryId) {
@@ -7570,7 +7757,10 @@ async function getMemoryRecordById(userId, memoryId) {
         getUserMemMap(userId).set(rec.memoryId, rec);
         return structuredClone(rec);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7594,7 +7784,10 @@ async function saveMemoryRecord(record) {
         await db.collection(COLLECTION_RECORDS).doc(stored.memoryId).set(serializeRecordForFirestore(stored), { merge: true });
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7625,7 +7818,10 @@ async function touchMemoryAccess(userId, memoryIds) {
         await batch.commit();
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7670,7 +7866,10 @@ async function updateMemoryRecord(userId, memoryId, updates) {
         );
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7689,7 +7888,10 @@ async function deleteMemoryRecord(userId, memoryId) {
         await db.collection(COLLECTION_RECORDS).doc(memoryId).delete();
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -7716,7 +7918,10 @@ async function clearUserMemories(userId) {
         }
         markFirestoreAvailability(true);
       } catch (err) {
-        markFirestoreAvailability(false);
+        const info = isFirestoreConnectivityError(err);
+        if (info.isUnavailable) {
+          markFirestoreAvailability(false, info.message, info.code);
+        }
       }
     }
   }
@@ -10584,9 +10789,9 @@ async function persistRunState(run) {
     await db.collection("agent_runs").doc(run.runId).set(cleanSnapshot, { merge: true });
     markFirestoreAvailability(true);
   } catch (err) {
-    const msg = err?.message || String(err);
-    if (msg.includes("Could not load the default credentials") || msg.includes("UNAUTHENTICATED") || msg.includes("PERMISSION_DENIED") || msg.includes("Unable to detect a Project Id")) {
-      markFirestoreAvailability(false);
+    const info = isFirestoreConnectivityError(err);
+    if (info.isUnavailable) {
+      markFirestoreAvailability(false, info.message, info.code);
     }
   }
 }
@@ -11561,6 +11766,7 @@ Examples of human-like direct conversation:
   * Provide accurate, factual, grounded answers. If a detail is uncertain, state the exact reason cleanly.
   * Never invent non-existent APIs, libraries, or fake facts.`;
 var handleStatusCheck = (req, res) => {
+  const persistenceDiag = getPersistenceDiagnostics();
   res.json({
     status: "ok",
     assistant: "KYRON AI",
@@ -11571,7 +11777,14 @@ var handleStatusCheck = (req, res) => {
       groq: !!process.env.GROQ_API_KEY,
       openai: !!process.env.OPENAI_API_KEY
     },
-    runtime: process.env.VERCEL ? "vercel-serverless" : "node-server",
+    persistence: {
+      mode: persistenceDiag.mode,
+      firestoreConnected: persistenceDiag.firestoreConnected,
+      projectId: persistenceDiag.projectId,
+      databaseId: persistenceDiag.databaseId,
+      credentialSource: persistenceDiag.credentialSource
+    },
+    runtime: process.env.VERCEL ? "vercel-serverless" : process.env.K_SERVICE ? "cloud-run" : "node-server",
     quota: {
       metrics: quotaManager.getMetrics(),
       resetEstimate: quotaManager.getResetEstimate()
@@ -12611,7 +12824,7 @@ app.get("/api/admin/overview", async (req, res) => {
       getAvailableVoiceModels(),
       getAdminPaymentAudit(),
       getVoiceUsageHistory(void 0, 60),
-      getPersistenceDiagnosticsAsync(),
+      getPersistenceDiagnosticsAsync(true),
       getAdminUnlocks(admin.uid)
     ]);
     res.json({
@@ -12631,6 +12844,21 @@ app.get("/api/admin/overview", async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message || "Failed to load admin overview" });
+  }
+});
+app.post("/api/admin/persistence/test", async (req, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const probe = await verifyFirestoreReadWritePersistence();
+    const persistence = await getPersistenceDiagnosticsAsync(false);
+    res.json({
+      success: probe.ok,
+      probe,
+      persistence
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Failed to run Firestore persistence test" });
   }
 });
 app.post("/api/admin/unlock-feature", async (req, res) => {

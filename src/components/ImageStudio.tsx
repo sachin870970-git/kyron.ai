@@ -515,9 +515,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   };
 
   const handleLocked4kAction = () => {
-    if (isAdmin && onUnlock4k) {
-      void onUnlock4k();
-    } else if (onUpgradePrompt) {
+    if (onUpgradePrompt) {
       onUpgradePrompt();
     }
   };
@@ -813,9 +811,9 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                             <div className="text-[10px] text-slate-500">
                               {isLocked4k
                                 ? isUnlocking4k
-                                  ? 'Unlocking 4K...'
+                                  ? 'Activating Plan...'
                                   : isAdmin
-                                  ? 'Locked — Click to Unlock Free'
+                                  ? 'Select Plan to Unlock'
                                   : 'PRO Tier Required'
                                 : q.desc}
                             </div>

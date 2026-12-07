@@ -133,6 +133,8 @@ export interface PdfArtifact {
   fileName: string;
   downloadUrl: string;
   sizeBytes?: number;
+  pageCount?: number;
+  previewExcerpt?: string;
   createdAt: number;
 }
 
@@ -170,6 +172,11 @@ export interface ChatSession {
   customSystemPrompt?: string;
   isPinned?: boolean;
   compass?: ContextCompassState;
+}
+
+export interface UserConversationRecord extends ChatSession {
+  conversationId: string;
+  ownerUid: string;
 }
 
 export interface UserSettings {

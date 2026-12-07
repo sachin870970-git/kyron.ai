@@ -1,5 +1,5 @@
-import { detectPromptLanguage, PromptLanguage } from './language-detector';
-import { cleanTextForSpeech } from './ai-helpers';
+import { detectPromptLanguage, PromptLanguage } from './language-detector.ts';
+import { cleanTextForSpeech } from './ai-helpers.ts';
 
 export type SpeechLanguage = PromptLanguage; // 'english' | 'hinglish' | 'hindi'
 

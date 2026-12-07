@@ -89,10 +89,15 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
 
     let sessions = 0;
     try {
-      const s = localStorage.getItem('ultimate_ai_sessions_v1');
-      if (s) {
-        const parsed = JSON.parse(s);
-        if (Array.isArray(parsed)) sessions = parsed.length;
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && (key.startsWith('kyron_chats_v3_') || key === 'ultimate_ai_sessions_v1')) {
+          const s = localStorage.getItem(key);
+          if (s) {
+            const parsed = JSON.parse(s);
+            if (Array.isArray(parsed)) sessions += parsed.length;
+          }
+        }
       }
     } catch {}
 
@@ -135,6 +140,14 @@ export const PrivacyCenter: React.FC<PrivacyCenterProps> = ({
       setConfirmAction('chats');
       return;
     }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('kyron_chats_v3_')) {
+        keysToRemove.push(key);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
     localStorage.removeItem('ultimate_ai_sessions_v1');
     localStorage.removeItem('ultimate_ai_sessions_v2');
     calculateStorage();
